@@ -424,6 +424,12 @@ impl WriteHooks for ClusterHooks {
             if let (Ok(Some(from)), Ok(Some(to))) =
                 (child(parent, name), child(new_parent, new_name))
             {
+                // A file renamed over one open under the target's lock
+                // dropped its record: unbind the lock from it first, so the
+                // next file there (or the moved file's session, below)
+                // starts its own session (#29).
+                let displaced = self.locks.session(&to).map(|(f, _)| f);
+                unbind_if_removed(&self.locks, &self.repl, &to, displaced);
                 self.rekey(&from, &to);
             }
         }
@@ -479,9 +485,10 @@ impl WriteHooks for ClusterHooks {
     }
 }
 
-/// A remove took `file` (the session's file on `key`) away while other
-/// references keep the lock: a file created at the path next must start
-/// its own session, not write into the removed file's (#27).
+/// A remove or a rename over it took `file` (the session's file on `key`)
+/// away while other references keep the lock: a file created at the path
+/// next must start its own session, not write into the removed file's
+/// (#27, #29).
 fn unbind_if_removed(
     locks: &LockManager,
     repl: &Repl,
