@@ -18,6 +18,68 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-11-30 — Replication: origin answers gone for a dropped or tombstoned FileId (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
+surfaced while merging `origin/main` (including #27 leak b) into
+`bug/grokbot/#2`.
+
+After journal-first / session-final Data is already durable, leak b
+may drop the origin's record of that FileId without a tombstone (for
+example the leak-b test, which raw-deletes the backing file and then
+creates a new file at the path). A peer applying that Data retried
+forever: `no connected node has version …; retrying`.
+`later_replace_known` only skips if a later Remove or newer Data for
+the same FileId is already in the inbox; a later Create of a new
+FileId does not count, and no Remove was journaled because
+`snapshot_displaced` requires a backing `stat`. Main does not have
+this retry path, so the same test passed there. Durable seqs were not
+retracted.
+
+**Options** (recorded when the merge was stopped for a design choice):
+
+1. Tombstone even when the backing dest is already gone, and make the
+   skip see it (`displace_last_link` without requiring `stat`;
+   optionally treat a later Create as a replace). Uses the existing
+   skip path and does not retract a durable seq. Not enough alone if
+   the sender waits for an ack of Data before sending the following
+   entries, because the skip never sees the later op.
+2. Skip Data when no connected node has the version, instead of
+   retrying forever (perhaps after `freshness_timeout`). Simple, no
+   wire change. Risk: skipping Data that is only temporarily
+   unavailable, or hiding real data loss.
+3. The origin answers a pull for a dropped or tombstoned FileId (or a
+   version that no longer exists anywhere it can be served from) with
+   a definitive "gone". The peer skips that Data and continues.
+   Clearest protocol; works even if later journal entries are not yet
+   in the inbox; no retraction of a durable seq. Needs a
+   wire/response change.
+4. Retract unflushed Data when leak-b drops the record. Does not fix
+   this case: Data is already durable before the displacement.
+   Conflicts with "never retract a durable seq" for the usual case.
+
+**Choice.** Option 3, chosen by Claude.
+
+How it is implemented (not a further choice of options): `gone` is
+appended on `BlockDone` (protocol 7). Mixed 6/7 clusters already
+cannot connect: the handshake requires an exact protocol version
+match, and a v6 decoder would reject the trailing byte. An old v6
+peer therefore never sees the new field. The serving node sets `gone`
+only when it is not rebuilding and has no live index record (dropped,
+never known, or only a tombstone), not when a live record's backing
+cannot be opened. The applying peer still tries every other connected
+data peer first (`data_gone_at_the_origin_is_fetched_from_another_peer`).
+It skips only if the journal origin said gone and nobody else has the
+bytes. A gone or absent answer from a relay or any other peer is not
+enough to skip; `found == false && !gone` stays a retry.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`:
+8081c66 (wire), 2ea843c (origin), f508b47 (peer skip). The leak-b
+test `displaced_file_record_leaves_no_unsent_changes` covers the
+cluster case;
+`pull_is_gone_only_when_the_record_is_absent_or_a_tombstone` covers
+origin gone vs transient.
+
 ## 2026-11-30 — Locks: a lock left bound to a file a rename replaced (#29)
 
 **Issue:** [#29](https://github.com/oliverclaude/syncfs/issues/29)
