@@ -1156,8 +1156,7 @@ mod tests {
         let dropped = FileId([0xa2; 16]);
         let buried = FileId([0xa3; 16]);
         let unknown = FileId([0xa4; 16]);
-        std::fs::write(h.backing.path().join("live"), b"bytes
-").unwrap();
+        std::fs::write(h.backing.path().join("live"), b"x").unwrap();
         {
             let mut st = h.repl.state();
             st.index.insert(b"live", live);
@@ -1167,27 +1166,15 @@ mod tests {
             st.index.remove_path(b"dropped");
             st.index.bury(buried, ver(2));
         }
-        assert!(
-            !h.repl.pull_is_gone(&live),
-            "a live record is not gone"
-        );
+        assert!(!h.repl.pull_is_gone(&live), "a live record is not gone");
         // The backing file was removed but the index still names it.
         std::fs::remove_file(h.backing.path().join("live")).unwrap();
         assert!(
             !h.repl.pull_is_gone(&live),
             "a live record with no backing is transient, not gone"
         );
-        assert!(
-            h.repl.pull_is_gone(&dropped),
-            "a dropped record is gone"
-        );
-        assert!(
-            h.repl.pull_is_gone(&buried),
-            "a tombstone is gone"
-        );
-        assert!(
-            h.repl.pull_is_gone(&unknown),
-            "an unknown FileId is gone"
-        );
+        assert!(h.repl.pull_is_gone(&dropped), "a dropped record is gone");
+        assert!(h.repl.pull_is_gone(&buried), "a tombstone is gone");
+        assert!(h.repl.pull_is_gone(&unknown), "an unknown FileId is gone");
     }
 }
