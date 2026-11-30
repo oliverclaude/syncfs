@@ -695,7 +695,6 @@ pub(crate) struct Pulled {
     pub more: bool,
     /// Definitive: the sender has no record or only a tombstone.
     /// See [`Message::BlockDone`].
-    #[allow(dead_code)]
     pub gone: bool,
 }
 

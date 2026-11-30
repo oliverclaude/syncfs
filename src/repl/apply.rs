@@ -65,16 +65,24 @@ impl Repl {
     /// Makes the local copy of `id` (bound at its path) a whole copy of
     /// `source`'s, which must be at least `version` (keeping a diverged
     /// local change aside first).
-    fn copy_whole(&self, source: NodeId, id: FileId, version: Version) -> Applied {
+    fn copy_whole(
+        &self,
+        source: NodeId,
+        id: FileId,
+        version: Version,
+        source_is_origin: bool,
+    ) -> Applied {
         match self.copy_from(id, source, super::fresh::Copy::Relayed) {
             Ok(Some(v)) if v >= version => Ok(true),
             // Gone there, rebuilding, or still on an older copy: another
             // data peer may have the bytes (issue #2).
-            Ok(_) => self.fetch_elsewhere(source, id, version),
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::WouldBlock =>
-            {
-                self.fetch_elsewhere(source, id, version)
+            Ok(_) => self.fetch_elsewhere(source, id, version, false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // Transient (rebuilding / not available yet).
+                self.fetch_elsewhere(source, id, version, false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.fetch_elsewhere(source, id, version, source_is_origin)
             }
             Err(e) => Err(ApplyError::Retry(e)),
         }
@@ -286,7 +294,7 @@ impl Repl {
                     // The local content is not what the version changed
                     // the attributes of.
                     self.bind(*id, &p);
-                    return self.copy_whole(via, *id, *version);
+                    return self.copy_whole(via, *id, *version, via == origin);
                 }
                 self.backing.set_attrs(&p, attrs).map_err(skip)?;
                 if version.seq > 0 {
@@ -337,7 +345,7 @@ impl Repl {
             return Ok(false);
         };
         self.bind(id, &path);
-        self.copy_whole(via, id, version)
+        self.copy_whole(via, id, version, false)
     }
 
     fn apply_data(
@@ -361,7 +369,7 @@ impl Repl {
         let session_final = self.session_data_is_final(origin, id, version);
         if !self.has_base(&id, version, lineage) {
             self.bind(id, &path);
-            let r = self.copy_whole(origin, id, version);
+            let r = self.copy_whole(origin, id, version, true);
             if session_final {
                 // copy_whole uses range pulls, which do not take dirty
                 // marks; tell the origin to drop them.
@@ -390,10 +398,11 @@ impl Repl {
                 .map_err(ApplyError::Retry)?;
             restart = false;
             if !pulled.found {
-                // Gone at the origin (removed, or the path cannot be
-                // opened). Another data peer may still have the bytes.
+                // Not at this source. Another data peer may still have
+                // the bytes. Skip only if the origin said the FileId is
+                // definitively gone and nobody else has it.
                 self.bind(id, &path);
-                return self.fetch_elsewhere(origin, id, version);
+                return self.fetch_elsewhere(origin, id, version, pulled.gone);
             }
             if !pulled.more {
                 break pulled.size;
@@ -410,7 +419,7 @@ impl Repl {
             match self.whole_file_matches(origin, id, &path) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let r = self.copy_whole(origin, id, version);
+                    let r = self.copy_whole(origin, id, version, true);
                     self.discard(origin, id, version);
                     return r;
                 }
@@ -444,7 +453,7 @@ impl Repl {
             }
             match self.remote_hashes(p, id) {
                 Ok(remote) if remote.version.is_some_and(|v| v >= version) => {
-                    return Some(self.copy_whole(p, id, version));
+                    return Some(self.copy_whole(p, id, version, false));
                 }
                 Ok(_) => continue,
                 Err(e)
@@ -472,9 +481,17 @@ impl Repl {
 
     /// The origin (or relay) of this data has no bytes for `id`. Try every
     /// other connected data peer. If none have at least `version`, skip
-    /// only when a later Remove or newer Data for `id` is already queued;
-    /// otherwise retry, so the entry is not marked applied (issue #2).
-    fn fetch_elsewhere(&self, skip: NodeId, id: FileId, version: Version) -> Applied {
+    /// when a later Remove or newer Data for `id` is already queued, or
+    /// when `origin_gone` (the journal origin answered that this FileId
+    /// is definitively gone). Otherwise retry, so a transient miss does
+    /// not mark the entry applied (issue #2).
+    fn fetch_elsewhere(
+        &self,
+        skip: NodeId,
+        id: FileId,
+        version: Version,
+        origin_gone: bool,
+    ) -> Applied {
         for p in self.data_peers_up() {
             if p == skip {
                 continue;
@@ -497,6 +514,12 @@ impl Repl {
             }
         }
         if self.later_replace_known(id, version) {
+            return Ok(false);
+        }
+        if origin_gone {
+            log::info!(
+                "replication: skipping Data for {id} version {version:?}: the origin                  has no record of it and no connected node has the bytes"
+            );
             return Ok(false);
         }
         Err(ApplyError::Retry(io::Error::other(format!(
