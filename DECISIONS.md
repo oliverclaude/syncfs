@@ -18,6 +18,29 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-11-30 — Locks: a lock left bound to a file a rename replaced (#29)
+
+**Issue:** [#29](https://github.com/oliverclaude/syncfs/issues/29)
+
+The rename-over form of #27 leak a. A file is open for writing under
+its path lock, and a local rename puts another file at that path. The
+displaced file's record and session go, but the lock stayed bound to
+it, so the next write at the path reopened a session on a file with no
+path, and the new content might not replicate.
+
+**Choice.** Extend Option 2 of leak a (unbind, as `unbind_removed`
+does, and end the lock session there as 385fb8e does) to the
+rename-over path, approved by Claude when he picked #29. No new
+options were raised. The unbind runs in `after()` for the rename,
+before the write locks under the old path are re-keyed: a file that was
+itself open for writing and is renamed over the open file then moves
+its session to the target key instead of being blocked by the
+displaced file's binding. An exchange (`RENAME_EXCHANGE`) drops no
+file, so the unbind does nothing there.
+
+**Status.** Implemented on `bug/grokbot/#29`: 784a03f (tests), d0c3206
+(fix). Not yet merged (PR to `main`, awaiting Claude's approval).
+
 ## 2026-11-28 — Replication: unsent changes left for a dropped file (#27, leak b)
 
 **Issue:** [#27](https://github.com/oliverclaude/syncfs/issues/27)
