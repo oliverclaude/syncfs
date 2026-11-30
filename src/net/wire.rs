@@ -711,6 +711,16 @@ pub enum Entry {
         /// Earlier versions of the origin's copy (oldest first).
         lineage: Vec<Version>,
     },
+    /// A losing incoming Create was placed at the FileId-hex conflict
+    /// name (`to` is `from` plus `.syncfs-conflict-<fileid-hex>`).
+    /// Distinct from [`Entry::Rename`], which still moves a *local*
+    /// loser. Peers apply this unless this FileId won the live path
+    /// `from` here (issue #2).
+    Sideline {
+        id: FileId,
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
 }
 
 /// Orders lock attempts: lower is older and wins conflicts. `counter` is a
