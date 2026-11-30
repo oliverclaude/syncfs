@@ -733,6 +733,137 @@ fn locks_unlink_of_a_file_replaced_while_waiting_removes_the_new_file() {
     assert_eq!(c.node(2).status("stats").unwrap()["conflict_copies"], 0);
 }
 
+/// A SIGKILLed mount whose entry-invalidation thread is stuck in the
+/// kernel behind a directory lock that a waiting unlink holds must not
+/// hang (issue #3): the watchdog aborts the FUSE connection, the unlink
+/// fails, the process exits and the mount answers ENOTCONN.
+#[test]
+fn killed_mount_with_a_stuck_invalidation_is_aborted() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Daemon],
+        &["--lock-lease-timeout", "1s", "--lock-wait", "10s"],
+    );
+    let inval = c.node(2).dir.join("hold-inval");
+    c.node(2)
+        .env
+        .push(("SYNCFS_TEST_HOLD_INVAL".into(), inval.display().to_string()));
+    for n in &c.nodes {
+        if n.kind == Kind::Mount {
+            std::fs::create_dir_all(n.backing().join("d")).unwrap();
+            std::fs::write(n.backing().join("d/f"), b"x").unwrap();
+            std::fs::write(n.backing().join("d/g"), b"x").unwrap();
+        }
+    }
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    // Node 2's kernel knows d, so applying the removal of d/g queues an
+    // invalidation, which is held back.
+    std::fs::metadata(m2.join("d")).unwrap();
+    std::fs::write(&inval, b"1").unwrap();
+    std::fs::remove_file(m1.join("d/g")).unwrap();
+    let b2 = c.node(2).backing();
+    eventually("d/g removed on node 2", || {
+        match b2.join("d/g").try_exists()? {
+            true => Err(std::io::Error::other("still there")),
+            false => Ok(()),
+        }
+    });
+    // Node 2's unlink holds d's lock in its kernel while it waits for f's.
+    let _w = open_rw(&m1.join("d/f")).unwrap();
+    let f2 = m2.join("d/f");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::remove_file(&f2));
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    if let Ok(r) = rx.try_recv() {
+        panic!("unlink did not wait: {r:?}");
+    }
+    // Released, the invalidation blocks in the kernel behind that lock.
+    std::fs::remove_file(&inval).unwrap();
+    let pid = c.node(2).child.as_ref().unwrap().id();
+    eventually("syncfs-inval-e is stuck in the kernel", || {
+        thread_state(pid, "syncfs-inval-e")
+            .filter(|&s| s == 'D')
+            .map(|_| ())
+            .ok_or_else(|| std::io::Error::other("not in D"))
+    });
+    c.node(2).signal(libc::SIGKILL);
+    let t = Instant::now();
+    let limit = Duration::from_secs(5);
+    let mut child = c.node(2).child.take().unwrap();
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if t.elapsed() > limit {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !exited {
+        // Release it so that the test can clean up, then fail.
+        abort_fuse(&m2);
+        let _ = child.wait();
+    }
+    let unlink = rx.recv_timeout(Duration::from_secs(5));
+    // A name the kernel has not cached needs the (gone) daemon.
+    let after = errno(std::fs::metadata(m2.join("never-looked-up")));
+    for (cmd, arg) in [("fusermount3", "-uz"), ("umount", "-l")] {
+        if !is_mounted(&m2) {
+            break;
+        }
+        let _ = Command::new(cmd)
+            .arg(arg)
+            .arg(&m2)
+            .stderr(Stdio::null())
+            .status();
+    }
+    assert!(exited, "killed node 2 did not exit within {limit:?}");
+    eprintln!("killed node exited {:?} after SIGKILL", t.elapsed());
+    let e = errno(unlink.expect("unlink still waiting"));
+    assert!(
+        matches!(e, Some(libc::ENOTCONN) | Some(libc::ECONNABORTED)),
+        "unlink: {e:?}"
+    );
+    assert_eq!(after, Some(libc::ENOTCONN));
+}
+
+/// The state letter of `pid`'s thread named `comm`, if there is one.
+fn thread_state(pid: u32, comm: &str) -> Option<char> {
+    for t in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+        let dir = t.ok()?.path();
+        let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        if name.trim_end() != comm {
+            continue;
+        }
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        return stat.rsplit_once(") ")?.1.chars().next();
+    }
+    None
+}
+
+/// Aborts the FUSE connection of the mount at `mnt` through
+/// /sys/fs/fuse/connections; false if it cannot.
+fn abort_fuse(mnt: &std::path::Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let want = mnt.to_string_lossy();
+    let dev = info.lines().rev().find_map(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        (f.get(4) == Some(&&*want)).then(|| f.get(2).map(|d| d.to_string()))?
+    });
+    let Some(minor) = dev.as_deref().and_then(|d| d.split(':').nth(1)) else {
+        return false;
+    };
+    std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1").is_ok()
+}
+
 /// A rename whose source a peer replaced while this node waited for the
 /// lock must move the file that is there now, not the kernel's cached
 /// dentry for the old one (issue #4). Apply on node 2 is held until the
@@ -2585,4 +2716,250 @@ fn reload_sighup_rereads_yaml_without_unmounting() {
     // SIGTERM still unmounts.
     c.node(2).stop();
     assert!(!is_mounted(&c.node(2).mnt()));
+}
+
+/// A file created at a path whose previous file was unlinked while still
+/// open under the same write lock gets its own session: its content
+/// replicates and no session is left on the removed file (#27).
+#[test]
+fn file_created_where_an_open_file_was_unlinked_replicates() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::remove_file(m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    let s = c.node(1).status("replication").unwrap();
+    assert!(
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| !x["path"].is_null()),
+        "session on a removed file: {}",
+        s["sessions"]
+    );
+    drop(a);
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the new file", || {
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"new file")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{:?}", String::from_utf8_lossy(&got))))
+    });
+}
+
+/// A file whose index entry went stale (its file left the backing
+/// directory without a record, as in a crash window) loses its record when
+/// a new file takes the path. Its unsent changes and any session go with it:
+/// nothing is left for a file that no longer exists (#27, leak b).
+#[test]
+fn displaced_file_record_leaves_no_unsent_changes() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    // Node 2 cannot pull: node 1's change to f stays unsent for it.
+    c.node(2).signal(libc::SIGSTOP);
+    let m1 = c.node(1).mnt();
+    std::fs::write(m1.join("f"), b"changed\n").unwrap();
+    eventually("node 1 holds an unsent change for node 2", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["dirty_files"] == 1 && r["open_sessions"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r.to_string()))
+    });
+    // The index still names f's file; the backing directory no longer has
+    // it. Past the kernel's entry cache, a new file takes the path.
+    std::fs::remove_file(c.node(1).backing().join("f")).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    std::fs::write(m1.join("f"), b"").unwrap();
+    eventually("nothing left for the displaced file", || {
+        let r = c.node(1).status("replication").unwrap();
+        let pathless = r["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["path"].is_null());
+        (r["dirty_files"] == 0 && !pathless)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r.to_string()))
+    });
+    c.node(2).signal(libc::SIGCONT);
+    in_sync(&c, 1);
+}
+
+/// A node killed in the middle of a write resends the change after its
+/// restart (the file is a suspect) and, once its peers have it, keeps no
+/// unsent changes: the resend is cleared when the peers acknowledge it, also
+/// for a peer that was away while it was sent (#27, leak b).
+#[test]
+fn write_killed_mid_session_leaves_no_unsent_changes() {
+    require_fuse!();
+    use std::io::Write;
+    let mut c = lock_cluster(&[Kind::Mount, Kind::Mount, Kind::Mount], "5s", &["f"]);
+    // Node 1 flushes its store rarely: the write's entries die with it.
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_FLUSH_INTERVAL_MS".into(), "60000".into()));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let m1 = c.node(1).mnt();
+    let mut f = open_rw(&m1.join("f")).unwrap();
+    f.write_all(b"written before the crash\n").unwrap();
+    f.sync_all().unwrap();
+    c.node(1).kill();
+    drop(f);
+    // Node 3 is away while node 1 resends the change.
+    c.node(3).signal(libc::SIGSTOP);
+    c.node(1).env.clear();
+    c.node(1).start();
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the resent change", || {
+        let r = c.node(1).status("replication").unwrap();
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"written before the crash\n" && r["suspects"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{got:?} {r}")))
+    });
+    c.node(3).signal(libc::SIGCONT);
+    c.converge("node 3 back");
+    wait_same_tree(&c, 1, 3);
+    let r = in_sync(&c, 1);
+    assert_eq!(r["dirty_files"], 0, "{r:#}");
+    in_sync(&c, 3);
+}
+
+/// A file unlinked while open under its write lock, with the path taken by
+/// a new file, leaves no lock marker on the removed file once the handle
+/// closes: a peer's later entries for it would wait for the session to end
+/// forever, and the peer's journal stall (#27).
+#[test]
+fn unlinked_open_file_does_not_stay_locked_here() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::remove_file(m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    drop(a);
+    eventually("no file is still locked on node 1", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
+    });
+}
+
+/// A file renamed over a file that is open under its write lock: the
+/// displaced file's record goes, so the lock must not stay bound to it. The
+/// next write at the path starts its own session and replicates (#29, the
+/// rename-over form of #27 leak a).
+#[test]
+fn file_renamed_over_an_open_file_replicates() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    // g gets its own record, so the rename moves a known file over f.
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    let s = c.node(1).status("replication").unwrap();
+    assert!(
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| !x["path"].is_null()),
+        "session on a displaced file: {}",
+        s["sessions"]
+    );
+    drop(a);
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the new file", || {
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"new file")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{:?}", String::from_utf8_lossy(&got))))
+    });
+}
+
+/// A file displaced by a rename while open under its write lock leaves no
+/// lock marker once the handle closes, or peers' entries for it wait for
+/// the session forever (#29).
+#[test]
+fn file_displaced_by_rename_while_open_does_not_stay_locked_here() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    // g gets its own record, so the rename moves a known file over f.
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    drop(a);
+    eventually("no file is still locked on node 1", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
+    });
+}
+
+/// A file open for writing renamed over another open file: its session
+/// moves to the target path, which the displaced file's session must not
+/// block, so its later writes replicate (#29).
+#[test]
+fn open_file_renamed_over_an_open_file_replicates() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    let mut b = open_rw(&m1.join("g")).unwrap();
+    b.write_all(b"B").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    b.write_all(b"B").unwrap();
+    let s = c.node(1).status("replication").unwrap();
+    assert!(
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| !x["path"].is_null()),
+        "session on a displaced file: {}",
+        s["sessions"]
+    );
+    drop(b);
+    drop(a);
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the moved file's writes", || {
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"BB")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{:?}", String::from_utf8_lossy(&got))))
+    });
+    eventually("no file is still locked on node 1", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
+    });
 }

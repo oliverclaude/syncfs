@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn generic_mount_options_ignored() {
-        let o = parse("defaults,rw,noauto,nofail,_netdev,user,users,user=henk,x-systemd.automount,x-systemd.requires=network-online.target,comment=hi,,").unwrap();
+        let o = parse("defaults,rw,noauto,nofail,_netdev,user,users,user=claude,x-systemd.automount,x-systemd.requires=network-online.target,comment=hi,,").unwrap();
         assert_eq!(o, MountOptions::default());
     }
 

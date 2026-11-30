@@ -18,6 +18,134 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-11-30 — Locks: a lock left bound to a file a rename replaced (#29)
+
+**Issue:** [#29](https://github.com/oliverclaude/syncfs/issues/29)
+
+The rename-over form of #27 leak a. A file is open for writing under
+its path lock, and a local rename puts another file at that path. The
+displaced file's record and session go, but the lock stayed bound to
+it, so the next write at the path reopened a session on a file with no
+path, and the new content might not replicate.
+
+**Choice.** Extend Option 2 of leak a (unbind, as `unbind_removed`
+does, and end the lock session there as 385fb8e does) to the
+rename-over path, approved by Claude when he picked #29. No new
+options were raised. The unbind runs in `after()` for the rename,
+before the write locks under the old path are re-keyed: a file that was
+itself open for writing and is renamed over the open file then moves
+its session to the target key instead of being blocked by the
+displaced file's binding. An exchange (`RENAME_EXCHANGE`) drops no
+file, so the unbind does nothing there.
+
+**Status.** Implemented on `bug/grokbot/#29`: 784a03f (tests), d0c3206
+(fix). Merged to `main` via
+[PR #31](https://github.com/oliverclaude/syncfs/pull/31) (merge commit
+f0c18a3).
+
+## 2026-11-28 — Replication: unsent changes left for a dropped file (#27, leak b)
+
+**Issue:** [#27](https://github.com/oliverclaude/syncfs/issues/27)
+
+Two gaps left dirty marks that nothing could send or clear. (1) The
+index drops a file's record when its last path goes without a
+tombstone (another file recorded at a stale path, a directory renamed
+over, stale paths after a rebuild); none of those paths cleared the
+file's unsent changes or session. (2) The after-crash resend of a
+suspect file was not registered for clearing on acknowledgement, so a
+peer that got it relayed or copied the whole file left its marks.
+
+**Options.** For (1):
+- Option 1: the index records every record it drops, and one central
+  place clears their unsent changes and sessions. Covers every path,
+  also ones added later.
+- Option 2: each caller that records a path clears the file it
+  displaced. Explicit, but a future caller can forget it.
+- Option 3: a displaced file becomes a tombstone instead of being
+  deleted. Changes replication behaviour for displaced files; the
+  riskiest.
+
+For (2):
+- 2a: register the resend for clearing on acknowledgement, as the crash
+  comparison and conflict copies do.
+- 2b: leave it; rely on (1) once the record goes. Marks stay while the
+  file exists.
+
+Both regression tests were asked for: a deterministic stale-index test
+and a test that kills a node mid-write.
+
+**Choice.** Option 1 and 2a, with both tests, chosen by Claude. The
+reasons are the trade-offs above, as they were offered; no other reason
+was recorded.
+
+**Status.** Implemented on `bug/grokbot/#27-leak-b`: c8583ef (tests),
+4301caa and b979f79 (Option 1; the clearing runs at each store flush),
+48c32f8 (2a). Merged to `main` via
+[PR #30](https://github.com/oliverclaude/syncfs/pull/30) (merge commit
+fe91bbd).
+
+Also on this branch, no new choice: the unbind of leak a (2cf074d,
+already on `main`) left the removed file's lock marker (`locked_here`)
+up, because the later release no longer names the file. A peer's
+entries for that file then waited for the session forever, and a node
+stalled with `journal_unacked`. 385fb8e ends the lock session at the
+unbind (test in 3ff0e40). The rename-over variant of leak a (a lock
+still bound to a file a rename replaced; the 125 s pathless session) is
+found but not fixed; extending Option 2 to it needs Claude's approval.
+(Later fixed as #29; see the 2026-11-30 entry.)
+
+## 2026-11-27 — Locks: a file created where a locked file was removed (#27, leak a)
+
+**Issue:** [#27](https://github.com/oliverclaude/syncfs/issues/27)
+
+Found by the trace (option B below). A file is open for writing under
+its path lock, then removed and a new file created at the same path
+while the lock is still held. The lock stayed bound to the removed
+file, so the new file got no session of its own: its content never
+replicated, and a session with no path stayed open on the removed
+file.
+
+**Options.** Option 1: rebind when the new file joins: when a file
+joins a held path lock tied to a different, deleted file, end the old
+session and rebind the lock to the new file with a fresh version (needs
+a new lock-manager call; writes via the old deleted handle would count
+against the new file, causing extra resends). Option 2: unbind at the
+delete. When a local delete removes the
+lock's file, clear the lock's file and version so the next file
+created under the held lock starts its own session through the
+existing path.
+
+**Choice.** Option 2, chosen by Claude. (No reason was recorded.)
+
+**Status.** Implemented on `bug/grokbot/#27` in 2cf074d (the fix plus
+the regression test `file_created_where_an_open_file_was_unlinked_replicates`).
+Merged to `main` (`--no-ff`, merge commit 3c0b465, with #27 kept open
+for leak b). The
+removed file's version is no longer reported by
+the lock release when other references keep the lock; it settles
+through the holders of its tombstone instead.
+
+## 2026-11-27 — Replication: leaked sessions and dirty marks (#27)
+
+**Issue:** [#27](https://github.com/oliverclaude/syncfs/issues/27)
+
+A node stays out of sync with matching trees because it keeps a write
+session or dirty marks for a file that no longer has a path, and
+nothing ends or clears them.
+
+**Options.** A: a periodic clean-up on each store flush that ends the
+sessions and drops the marks of pathless files not locked here (logged
+as a warning). B: trace each leak with debug logging and fix it where
+it starts. C: make `in_sync` ignore pathless sessions and marks. Also
+offered: A plus B's logging.
+
+**Choice.** B. (No reason was recorded.)
+
+**Status.** Merged. The trace logging (e877bd9) and the leak a fix
+went to `main` in merge commit 3c0b465; the leak b fix went in via
+[PR #30](https://github.com/oliverclaude/syncfs/pull/30) (merge commit
+fe91bbd). See the entries above.
+
 ## 2026-11-26 — Replication: journal-first Create, Rename and Unlink (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
@@ -48,7 +176,7 @@ journaling before the syscall raised three choices.
    append and syscall still needs a recovery redo (or the compensate is
    written on restart).
 
-**Choice.** 3. A not-yet-flushed in-memory entry may still be retracted
+**Choice.** 3, chosen by Claude. A not-yet-flushed in-memory entry may still be retracted
 if `flush_now` fails before the seq is committed (peers never saw it).
 
 **Unclean start.** After a crash between the durable append and the
@@ -80,7 +208,7 @@ agree on opposite outcomes. Options recorded then:
    the entry without acking yet, so this can still undo or still
    complete in the opposite case.
 
-**Choice.** 3. If the redo fails, compensate. A crash after a successful
+**Choice.** 3, chosen by Claude. If the redo fails, compensate. A crash after a successful
 syscall, with the inflight marker still set, is treated as already
 done, not compensated. A peer may have received the entry without
 acking yet, and the ack set can be stale across a crash, so this can
@@ -111,7 +239,7 @@ the inode is created, and `Mutation::Create` previously carried only
    hole, for creates). Incomplete against the brief, but splits the
    work if Create metadata should stay post-syscall.
 
-**Choice.** 2.
+**Choice.** 2, chosen by Claude.
 
 **Status.** Implemented on `bug/grokbot/#2`. Decided, not yet merged.
 
@@ -140,7 +268,7 @@ Options recorded then:
    currently sits at a conflict-copy path (completing a diverted
    `Create`). Normal rename-over still A1-buries.
 
-**Choice.** 3.
+**Choice.** 3, chosen by Claude.
 
 **Status.** Implemented on `bug/grokbot/#2`. Decided, not yet merged.
 
@@ -174,7 +302,7 @@ was known also deadlocked apply on empty files that never get a
 A related hole in the same runs: directory `Create` `AlreadyExists` had
 been changed to Retry and stalled later journal entries.
 
-**Choice.** 1 plus 3, and Skip for directories. The name uses the full
+**Choice.** 1 plus 3, and Skip for directories, chosen by Claude. The name uses the full
 16-byte lowercase FileId hex. A local loser is journaled as a `Rename`
 to that path. Directory `Create` `AlreadyExists` is Skip again, as
 before the two-FileId change, so `applied` advances.
@@ -199,7 +327,7 @@ rule open. Options recorded when implementing the two-FileId case:
 2. The greater `FileId` wins.
 3. The lower creator node id wins, with `FileId` as the last tie-break.
 
-**Choice.** 1. An existing rule (`diverged` / incoming-wins for the
+**Choice.** 1, chosen by Claude. An existing rule (`diverged` / incoming-wins for the
 same FileId) does not apply to two different FileIds. The chosen
 order is the one `Version` already uses elsewhere. A missing version
 loses to any real version; `FileId` breaks a remaining tie.
@@ -349,7 +477,7 @@ re-check which seeds pass reliably and add the short fault soak as a
 blocking CI job. The issue stays open. (The lettered alternatives to
 C were not written down on the issue.)
 
-**Status.** Held. #5 is fixed; #2 and #3 are still open. The job is
+**Status.** Held. #3 and #5 are fixed; #2 is still open. The job is
 not in CI yet.
 
 ## 2026-11-19 to 2026-11-22 — Process
@@ -450,9 +578,10 @@ handoff or freshness fallback.
 
 **Status.** The rename `ESTALE` is in main (ae2c039, #4). The soak
 excuse is in main (d5be362 and follow-ups, #5). The watchdog is
-decided, not yet implemented; #3 is still open. The soak harness
-already aborts a hung mount's FUSE connection after 30 s as a
-stopgap, so the run fails instead of hanging.
+implemented (0a1a3fd, with the test a987e3c and README 20baaa2, #3):
+a killed mount now exits and answers `ENOTCONN` within about 200 ms.
+The soak harness's 30 s abort stays as a backstop, e.g. for a
+process-group kill that takes the watchdog down too.
 
 ## 2026-11-19 — Rename races return ESTALE
 

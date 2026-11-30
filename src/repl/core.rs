@@ -117,6 +117,25 @@ fn applied_key(origin: NodeId) -> Vec<u8> {
     format!("applied.{origin}").into_bytes()
 }
 
+impl State {
+    /// Clears what is left of the files whose index record was dropped
+    /// (see [`Index::take_dropped`](super::files::Index::take_dropped)):
+    /// their unsent changes and their sessions. Nothing can send or end
+    /// them for a file without a record (#27).
+    pub(crate) fn settle_dropped(&mut self) {
+        for id in self.index.take_dropped() {
+            if self.dirty.has(&id) {
+                super::trace::marks("cleared", id, None, None, "record dropped");
+                self.dirty.forget(id);
+            }
+            if let Some(x) = self.sessions.remove(&id) {
+                super::trace::session("closed", id, Some(x.version), None, "record dropped");
+                self.window_drop.insert(id);
+            }
+        }
+    }
+}
+
 /// `peer` acknowledged this node's journal up to `seq`: trims the journal,
 /// drops the marks of what it pulled, and, for every session-final entry
 /// up to `seq` (in `awaiting`), the marks of that version and older it did
@@ -550,6 +569,11 @@ impl Repl {
         self.state().index.id_at(path)
     }
 
+    /// Whether `id` has a path here (it is not removed or unknown).
+    pub fn has_path(&self, id: &FileId) -> bool {
+        self.state().index.path_of(id).is_some()
+    }
+
     pub fn local_version(&self, id: &FileId) -> Option<Version> {
         self.state().index.version(id)
     }
@@ -599,6 +623,13 @@ impl Repl {
                 superseded: None,
             },
         );
+        super::trace::session(
+            "opened",
+            id,
+            Some(version),
+            st.index.path_of(&id),
+            "begin_change",
+        );
         st.index.set_version(id, version);
         st.window_drop.remove(&id);
         let new = st.window.insert(id);
@@ -637,6 +668,13 @@ impl Repl {
                 last_sent: Instant::now(),
                 superseded,
             },
+        );
+        super::trace::session(
+            "opened",
+            id,
+            Some(version),
+            st.index.path_of(&id),
+            "begin_remove",
         );
         st.window_drop.remove(&id);
         let new = st.window.insert(id);
@@ -828,7 +866,15 @@ impl Repl {
                         s.index.note_lineage(id, v);
                     }
                     s.dirty.forget(id);
-                    s.sessions.remove(&id);
+                    if s.sessions.remove(&id).is_some() {
+                        super::trace::session(
+                            "closed",
+                            id,
+                            Some(version),
+                            Some(&path),
+                            "local remove (tombstone)",
+                        );
+                    }
                     s.window_drop.insert(id);
                     let lineage = s.index.lineage(&id);
                     let seq = self.append(
@@ -851,7 +897,15 @@ impl Repl {
                 if let Some(id) = id {
                     if s.index.rec(&id).is_none() {
                         s.dirty.forget(id);
-                        s.sessions.remove(&id);
+                        if let Some(x) = s.sessions.remove(&id) {
+                            super::trace::session(
+                                "closed",
+                                id,
+                                Some(x.version),
+                                Some(&path),
+                                "local remove (last link)",
+                            );
+                        }
                     }
                 }
                 self.append(
@@ -891,7 +945,15 @@ impl Repl {
                     if let Some(r) = replaced.filter(|r| Some(*r) != id) {
                         if s.index.rec(&r).is_none() {
                             s.dirty.forget(r);
-                            s.sessions.remove(&r);
+                            if let Some(x) = s.sessions.remove(&r) {
+                                super::trace::session(
+                                    "closed",
+                                    r,
+                                    Some(x.version),
+                                    Some(&to),
+                                    "local rename over it",
+                                );
+                            }
                         }
                     }
                 }
@@ -1034,7 +1096,14 @@ impl Repl {
             st.awaiting.insert(seq, (id, version));
             st.holders.entry((id, version)).or_default().insert(self.me);
         }
-        if st.sessions.remove(&id).is_some() {
+        if let Some(x) = st.sessions.remove(&id) {
+            super::trace::session(
+                "closed",
+                id,
+                Some(x.version),
+                st.index.path_of(&id),
+                "end_session",
+            );
             st.window_drop.insert(id);
         }
         drop(st);
@@ -1044,6 +1113,7 @@ impl Repl {
     /// Changes for the next flush.
     fn batch(&self) -> Batch {
         let mut st = self.state();
+        st.settle_dropped();
         // Long sessions: send what they changed so far now and then.
         let now = Instant::now();
         let due: Vec<FileId> = st
@@ -1073,6 +1143,11 @@ impl Repl {
             }
         }
         let mut ops: Vec<Op> = st.index.take_changed();
+        if log::log_enabled!(target: "syncfs::trace", log::Level::Debug) {
+            for id in st.dirty.changed() {
+                super::trace::row(*id, st.index.path_of(id), st.dirty.has(id));
+            }
+        }
         ops.extend(st.dirty.take_changed());
         let (jops, upto) = st.journal.take_changed();
         ops.extend(jops);
@@ -1203,6 +1278,7 @@ impl Repl {
             "journal_durable": st.journal.durable(),
             "journal_queue": st.journal.queued(),
             "open_sessions": st.sessions.len(),
+            "locked_files": st.locked_here.len(),
             "sessions": st
                 .sessions
                 .iter()
