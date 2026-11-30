@@ -39,7 +39,9 @@ displaced file's binding. An exchange (`RENAME_EXCHANGE`) drops no
 file, so the unbind does nothing there.
 
 **Status.** Implemented on `bug/grokbot/#29`: 784a03f (tests), d0c3206
-(fix). Not yet merged (PR to `main`, awaiting Claude's approval).
+(fix). Merged to `main` via
+[PR #31](https://github.com/oliverclaude/syncfs/pull/31) (merge commit
+f0c18a3).
 
 ## 2026-11-28 — Replication: unsent changes left for a dropped file (#27, leak b)
 
@@ -72,13 +74,15 @@ For (2):
 Both regression tests were asked for: a deterministic stale-index test
 and a test that kills a node mid-write.
 
-**Choice.** Option 1 and 2a, with both tests, chosen by Henk. The
+**Choice.** Option 1 and 2a, with both tests, chosen by Claude. The
 reasons are the trade-offs above, as they were offered; no other reason
 was recorded.
 
 **Status.** Implemented on `bug/grokbot/#27-leak-b`: c8583ef (tests),
 4301caa and b979f79 (Option 1; the clearing runs at each store flush),
-48c32f8 (2a). Not yet merged (PR to `main`, awaiting Henk's approval).
+48c32f8 (2a). Merged to `main` via
+[PR #30](https://github.com/oliverclaude/syncfs/pull/30) (merge commit
+fe91bbd).
 
 Also on this branch, no new choice: the unbind of leak a (2cf074d,
 already on `main`) left the removed file's lock marker (`locked_here`)
@@ -87,7 +91,8 @@ entries for that file then waited for the session forever, and a node
 stalled with `journal_unacked`. 385fb8e ends the lock session at the
 unbind (test in 3ff0e40). The rename-over variant of leak a (a lock
 still bound to a file a rename replaced; the 125 s pathless session) is
-found but not fixed; extending Option 2 to it needs Henk's approval.
+found but not fixed; extending Option 2 to it needs Claude's approval.
+(Later fixed as #29; see the 2026-11-30 entry.)
 
 ## 2026-11-27 — Locks: a file created where a locked file was removed (#27, leak a)
 
@@ -110,11 +115,12 @@ lock's file, clear the lock's file and version so the next file
 created under the held lock starts its own session through the
 existing path.
 
-**Choice.** Option 2, chosen by Henk. (No reason was recorded.)
+**Choice.** Option 2, chosen by Claude. (No reason was recorded.)
 
 **Status.** Implemented on `bug/grokbot/#27` in 2cf074d (the fix plus
 the regression test `file_created_where_an_open_file_was_unlinked_replicates`).
-Merged to `main` (`--no-ff`, with #27 kept open for leak b). The
+Merged to `main` (`--no-ff`, merge commit 3c0b465, with #27 kept open
+for leak b). The
 removed file's version is no longer reported by
 the lock release when other references keep the lock; it settles
 through the holders of its tombstone instead.
@@ -135,9 +141,10 @@ offered: A plus B's logging.
 
 **Choice.** B. (No reason was recorded.)
 
-**Status.** Decided; the trace logging is on `bug/grokbot/#27`. The
-fix for leak a is implemented there (see the entry above); leak b is
-not yet found or fixed. Not yet merged.
+**Status.** Merged. The trace logging (e877bd9) and the leak a fix
+went to `main` in merge commit 3c0b465; the leak b fix went in via
+[PR #30](https://github.com/oliverclaude/syncfs/pull/30) (merge commit
+fe91bbd). See the entries above.
 
 ## 2026-11-26 — Replication: remaining #2 fixes
 
