@@ -72,13 +72,13 @@ For (2):
 Both regression tests were asked for: a deterministic stale-index test
 and a test that kills a node mid-write.
 
-**Choice.** Option 1 and 2a, with both tests, chosen by Henk. The
+**Choice.** Option 1 and 2a, with both tests, chosen by Claude. The
 reasons are the trade-offs above, as they were offered; no other reason
 was recorded.
 
 **Status.** Implemented on `bug/grokbot/#27-leak-b`: c8583ef (tests),
 4301caa and b979f79 (Option 1; the clearing runs at each store flush),
-48c32f8 (2a). Not yet merged (PR to `main`, awaiting Henk's approval).
+48c32f8 (2a). Not yet merged (PR to `main`, awaiting Claude's approval).
 
 Also on this branch, no new choice: the unbind of leak a (2cf074d,
 already on `main`) left the removed file's lock marker (`locked_here`)
@@ -87,7 +87,7 @@ entries for that file then waited for the session forever, and a node
 stalled with `journal_unacked`. 385fb8e ends the lock session at the
 unbind (test in 3ff0e40). The rename-over variant of leak a (a lock
 still bound to a file a rename replaced; the 125 s pathless session) is
-found but not fixed; extending Option 2 to it needs Henk's approval.
+found but not fixed; extending Option 2 to it needs Claude's approval.
 
 ## 2026-11-27 — Locks: a file created where a locked file was removed (#27, leak a)
 
@@ -110,7 +110,7 @@ lock's file, clear the lock's file and version so the next file
 created under the held lock starts its own session through the
 existing path.
 
-**Choice.** Option 2, chosen by Henk. (No reason was recorded.)
+**Choice.** Option 2, chosen by Claude. (No reason was recorded.)
 
 **Status.** Implemented on `bug/grokbot/#27` in 2cf074d (the fix plus
 the regression test `file_created_where_an_open_file_was_unlinked_replicates`).
