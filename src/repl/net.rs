@@ -366,6 +366,17 @@ impl Repl {
         (PULL_BYTES / self.block_size).max(1)
     }
 
+    /// Whether a `BlockPull` for `file` should be answered as
+    /// definitively gone: this node has no live record of the FileId
+    /// (it was dropped or never known) or only a tombstone. A rebuild,
+    /// or a live record whose backing cannot be opened, is not gone.
+    pub(crate) fn pull_is_gone(&self, file: &FileId) -> bool {
+        if self.rebuild_missing(file) {
+            return false;
+        }
+        self.state().index.rec(file).is_none()
+    }
+
     fn serve_pull(&self, peer: NodeId, req: u64, file: FileId, mode: PullMode) {
         // A rebuilding node has nothing to serve of a file it lacks.
         let lacking = self.rebuild_missing(&file);
@@ -432,6 +443,7 @@ impl Repl {
             }
             _ => false,
         };
+        let gone = self.pull_is_gone(&file);
         self.net.send(
             peer,
             Message::BlockDone {
@@ -441,7 +453,7 @@ impl Repl {
                 size,
                 version,
                 more,
-                gone: false,
+                gone: gone && !found,
             },
         );
     }
