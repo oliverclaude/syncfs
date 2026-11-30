@@ -216,6 +216,33 @@ impl Repl {
                 }
                 Ok(true)
             }
+            Entry::Sideline { id, from, to } => {
+                // Incoming-loser B4 move. Distinct from Rename (local
+                // loser). Skip, do not Retry, when the FileId is not
+                // here (its Create may still be in another origin's
+                // journal) or when it won the live path `from`.
+                let Some(src) = self.local_path(Some(*id), from) else {
+                    return Ok(false);
+                };
+                if src.as_slice() == to.as_slice() {
+                    return Ok(false);
+                }
+                if src.as_slice() == from.as_slice() {
+                    return Ok(false);
+                }
+                if self.state().index.get(to).is_some_and(|d| d != *id) {
+                    return Ok(false);
+                }
+                let moved = self.backing.stat(&src).ok();
+                self.backing.rename(&src, to, 0).map_err(skip)?;
+                self.invalidate_entry(&src);
+                self.invalidate_entry(to);
+                self.note_moved(&src, moved.as_ref());
+                let mut st = self.state();
+                st.index.rename(&src, to);
+                self.cv.notify_all();
+                Ok(true)
+            }
             Entry::Rename {
                 id,
                 from,
@@ -792,6 +819,19 @@ mod tests {
         })
     }
 
+    fn journaled_sideline(h: &Harness, id: FileId, from: &[u8], to: &[u8]) -> bool {
+        h.repl.state().journal.entries().any(|(_, rec)| {
+            matches!(
+                &rec.entry,
+                Entry::Sideline {
+                    id: fid,
+                    from: f,
+                    to: t,
+                } if *fid == id && f == from && t == to
+            )
+        })
+    }
+
     /// A Create at a path another FileId already has must not Retry just
     /// because the incoming file has no version: an unversioned file
     /// loses to a real Version and is kept under the FileId conflict
@@ -823,6 +863,11 @@ mod tests {
             std::fs::read(h.backing.path().join("f")).unwrap(),
             b"local\n"
         );
+        assert!(
+            journaled_sideline(&h, y, b"f", &name),
+            "unversioned incoming loser must journal a Sideline"
+        );
+        assert!(!journaled_rename(&h, y, b"f", &name));
     }
 
     /// Two FileIds at one path: the greater Version wins the path, and
@@ -897,9 +942,19 @@ mod tests {
             .path()
             .join(String::from_utf8_lossy(&name).as_ref())
             .exists());
-        let st = h.repl.state();
-        assert_eq!(st.index.get(b"f"), Some(x));
-        assert_eq!(st.index.get(&name), Some(y));
+        {
+            let st = h.repl.state();
+            assert_eq!(st.index.get(b"f"), Some(x));
+            assert_eq!(st.index.get(&name), Some(y));
+        }
+        assert!(
+            journaled_sideline(&h, y, b"f", &name),
+            "incoming loser must journal a Sideline to the FileId conflict name"
+        );
+        assert!(
+            !journaled_rename(&h, y, b"f", &name),
+            "incoming loser must not use Rename (that path is for a local loser)"
+        );
         assert!(!h.backing.path().join("f.syncfs-conflict-2-1-2").exists());
     }
 
@@ -988,6 +1043,124 @@ mod tests {
         let st = h.repl.state();
         assert_eq!(st.index.get(b"f"), None);
         assert_eq!(st.index.get(&name), Some(x));
+    }
+
+    /// 0x5 r1 shape: the incoming FileId lost on one node and a Sideline
+    /// was journaled, but on this peer it occupies the live path (it won
+    /// here). Apply must leave it at `from` (issue #2).
+    #[test]
+    fn apply_of_a_sideline_keeps_the_file_at_the_live_path_where_it_won() {
+        let h = start();
+        let y = FileId([0xa2; 16]);
+        std::fs::write(h.backing.path().join("f"), b"winner\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", y);
+            st.index.take_version(y, ver_at(1, 3, 3), &[]);
+        }
+        let name = conflict(b"f", y);
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    2,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"f".to_vec(),
+                        to: name.clone(),
+                    },
+                ),
+                Ok(false)
+            ),
+            "Sideline must not move a FileId that won the live path"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"winner\n"
+        );
+        assert!(!h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref())
+            .exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(y));
+        assert_eq!(st.index.get(&name), None);
+    }
+
+    /// 0x1 shape: the loser sits at a nested conflict-copy path on this
+    /// peer, not at the live path and not at the canonical FileId name.
+    /// Sideline must move it to the FileId-hex name (issue #2).
+    #[test]
+    fn apply_of_a_sideline_moves_a_nested_loser_to_the_fileid_name() {
+        let h = start();
+        let x = FileId([0x2f; 16]);
+        let y = FileId([0x04; 16]);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        std::fs::write(h.backing.path().join("b/f0"), b"live\n").unwrap();
+        let x_name = conflict(b"b/f0", x);
+        let y_name = conflict(b"b/f0", y);
+        let nested = conflict(&x_name, y);
+        let nested_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&nested).as_ref());
+        std::fs::write(&nested_path, b"loser\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"b/f0", FileId([0x3a; 16]));
+            st.index.insert(&nested, y);
+        }
+        assert!(
+            matches!(
+                h.repl.apply(
+                    1,
+                    1,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"b/f0".to_vec(),
+                        to: y_name.clone(),
+                    },
+                ),
+                Ok(true)
+            ),
+            "Sideline must move a loser off a nested conflict path"
+        );
+        let dest = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&y_name).as_ref());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"loser\n");
+        assert!(!nested_path.exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(&y_name), Some(y));
+        assert_eq!(st.index.get(&nested), None);
+        assert_ne!(st.index.get(b"b/f0"), Some(y));
+    }
+
+    /// Sideline of a FileId this node does not have must not Retry and
+    /// stall later journal entries (the Create may still be in another
+    /// origin's journal).
+    #[test]
+    fn apply_of_a_sideline_for_an_unknown_file_is_skipped() {
+        let h = start();
+        let y = FileId([0xa3; 16]);
+        let name = conflict(b"f", y);
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    2,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"f".to_vec(),
+                        to: name,
+                    },
+                ),
+                Ok(false)
+            ),
+            "missing FileId must Skip, not Retry"
+        );
     }
 
     /// Directory Create AlreadyExists must Skip (advancing applied) rather

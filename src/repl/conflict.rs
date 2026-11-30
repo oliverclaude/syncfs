@@ -240,7 +240,9 @@ impl Repl {
     /// then node, then disk; an unversioned file loses to any real
     /// Version; FileId breaks a tie) and keep the loser as a conflict
     /// copy named `path.syncfs-conflict-<fileid-hex>`, same FileId, and
-    /// journal a Rename when the local file is the one moved (issue #2).
+    /// journal a Rename when the local file is the one moved, or a
+    /// Sideline when the incoming file is created at the FileId name
+    /// (issue #2).
     ///
     /// Does not skip: skipping would still advance `applied` and leave
     /// two FileIds at one path. Does not retry only because a version
@@ -288,6 +290,14 @@ impl Repl {
             }
             let mut st = self.state();
             st.index.insert(&name, id);
+            self.append(
+                &mut st,
+                Entry::Sideline {
+                    id,
+                    from: path.to_vec(),
+                    to: name,
+                },
+            );
             drop(st);
             self.cv.notify_all();
             Ok(true)
