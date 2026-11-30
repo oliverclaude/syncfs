@@ -441,6 +441,7 @@ impl Repl {
                 size,
                 version,
                 more,
+                gone: false,
             },
         );
     }
@@ -638,6 +639,7 @@ impl Repl {
                     size,
                     version,
                     more,
+                    gone,
                     ..
                 } => {
                     done = Some((
@@ -647,6 +649,7 @@ impl Repl {
                             size,
                             version,
                             more,
+                            gone,
                         },
                     ));
                 }
@@ -678,6 +681,10 @@ pub(crate) struct Pulled {
     #[allow(dead_code)]
     pub version: Option<Version>,
     pub more: bool,
+    /// Definitive: the sender has no record or only a tombstone.
+    /// See [`Message::BlockDone`].
+    #[allow(dead_code)]
+    pub gone: bool,
 }
 
 /// Answers to one request; unregisters on drop.

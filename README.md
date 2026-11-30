@@ -367,7 +367,7 @@ no gossip.
 ### Wire format
 
 Every connection starts with an 8-byte preamble in each direction:
-`SYNCFS` and the protocol version as a big-endian u16 (currently 6). The
+`SYNCFS` and the protocol version as a big-endian u16 (currently 7). The
 preamble never changes, so nodes on different protocol versions recognise
 the mismatch, log it and close. After the preamble come frames:
 

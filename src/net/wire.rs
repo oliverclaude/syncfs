@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::config::NodeId;
 
 pub const MAGIC: [u8; 6] = *b"SYNCFS";
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const PREAMBLE_LEN: usize = 8;
 /// Largest payload: a 16 MiB block (the largest `block_size`) plus headroom.
 pub const MAX_FRAME_LEN: u32 = 32 << 20;
@@ -272,6 +272,11 @@ pub enum Message {
     /// End of the answer to a `BlockPull`. `more`: dirty blocks are left,
     /// pull again. `blocks`: how many `BlockData` came before it (they may
     /// arrive after it when the bulk lane opened during the answer).
+    /// `gone` (protocol 7): the sender has no record of this FileId (it
+    /// was dropped or never known) or only a tombstone, so it will not
+    /// serve those bytes later. Distinct from `found == false && !gone`,
+    /// which is transient (rebuilding, or the backing file could not be
+    /// opened while a live record still exists).
     BlockDone {
         req: u64,
         blocks: u64,
@@ -279,6 +284,7 @@ pub enum Message {
         size: u64,
         version: Option<Version>,
         more: bool,
+        gone: bool,
     },
     /// Asks for the block hashes of `file` from block `from` on.
     HashRequest {
