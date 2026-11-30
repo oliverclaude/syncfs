@@ -2481,3 +2481,109 @@ fn unlinked_open_file_does_not_stay_locked_here() {
             .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
     });
 }
+
+/// A file renamed over a file that is open under its write lock: the
+/// displaced file's record goes, so the lock must not stay bound to it. The
+/// next write at the path starts its own session and replicates (#29, the
+/// rename-over form of #27 leak a).
+#[test]
+fn file_renamed_over_an_open_file_replicates() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    // g gets its own record, so the rename moves a known file over f.
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    let s = c.node(1).status("replication").unwrap();
+    assert!(
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| !x["path"].is_null()),
+        "session on a displaced file: {}",
+        s["sessions"]
+    );
+    drop(a);
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the new file", || {
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"new file")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{:?}", String::from_utf8_lossy(&got))))
+    });
+}
+
+/// A file displaced by a rename while open under its write lock leaves no
+/// lock marker once the handle closes, or peers' entries for it wait for
+/// the session forever (#29).
+#[test]
+fn file_displaced_by_rename_while_open_does_not_stay_locked_here() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    // g gets its own record, so the rename moves a known file over f.
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    std::fs::write(m1.join("f"), b"new file").unwrap();
+    drop(a);
+    eventually("no file is still locked on node 1", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
+    });
+}
+
+/// A file open for writing renamed over another open file: its session
+/// moves to the target path, which the displaced file's session must not
+/// block, so its later writes replicate (#29).
+#[test]
+fn open_file_renamed_over_an_open_file_replicates() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    std::fs::write(m1.join("g"), b"g\n").unwrap();
+    let mut a = open_rw(&m1.join("f")).unwrap();
+    a.write_all(b"A").unwrap();
+    let mut b = open_rw(&m1.join("g")).unwrap();
+    b.write_all(b"B").unwrap();
+    std::fs::rename(m1.join("g"), m1.join("f")).unwrap();
+    b.write_all(b"B").unwrap();
+    let s = c.node(1).status("replication").unwrap();
+    assert!(
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| !x["path"].is_null()),
+        "session on a displaced file: {}",
+        s["sessions"]
+    );
+    drop(b);
+    drop(a);
+    let b2 = c.node(2).backing();
+    eventually("node 2 has the moved file's writes", || {
+        let got = std::fs::read(b2.join("f"))?;
+        (got == b"BB")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(format!("{:?}", String::from_utf8_lossy(&got))))
+    });
+    eventually("no file is still locked on node 1", || {
+        let r = c.node(1).status("replication").unwrap();
+        (r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
+    });
+}
