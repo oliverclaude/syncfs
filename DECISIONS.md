@@ -18,6 +18,49 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-11-30 — Replication: journal a Sideline for a losing incoming Create (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
+classic #2 on the 5187abf official soak (0x1 r1, 0x2 r3, 0x5 r1,
+0x5 r2): `apply_create_at_taken_path` placed a *losing incoming*
+Create at the FileId-hex conflict name with no journal entry, so
+peers where that FileId still occupied the live path never moved it
+aside. A local loser was already journaled as `Rename`.
+
+**Options** (recorded when reusing `Rename` for the incoming-loser
+move was stopped):
+
+1. Reuse `Rename` and skip the apply when `from` is still occupied.
+   Occupancy of `from` cannot tell a local loser that is waiting to be
+   moved from a winner that must stay. Would break or weaken
+   `apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name`.
+2. Reuse `Rename` and skip when the winner rule says this FileId won
+   `from`. `version_for` can be unknown at apply time (the 0x5 r1
+   hole), so the same rule would mis-fire.
+3. A new journal entry type, `Sideline { id, from, to }`, used only
+   for a losing incoming Create's move-aside. Local-loser `Rename`
+   stays as it is. Needs a protocol change (a new `Entry` variant).
+
+**Choice.** Option 3, chosen by Claude.
+
+How it is implemented (not a further choice of options): `Sideline`
+is appended after `Entry::Data` (postcard discriminant 7) and folded
+into the existing unreleased `PROTOCOL_VERSION` 7 bump on
+`bug/grokbot/#2` (`main` is still 6; 7 has not been tagged or
+released). Peers apply `Sideline` so the FileId ends up at the
+conflict name `to`, unless it already occupies the live path `from`
+on this node (it won here — leave it). If the FileId is not here
+(its `Create` may still be in another origin's journal), or `to` is
+taken by a different FileId, apply returns `Ok(false)` (skip, not
+`Retry`) so later journal entries are not stalled.
+
+A 5187abf daemon and a post-`Sideline` daemon would both handshake
+as protocol 7 and then fail to decode `Entry` if a `Sideline`
+appears. Mixed tips of this unreleased branch already require a
+rebuild; the version was not bumped to 8.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-11-30 — Replication: origin answers gone for a dropped or tombstoned FileId (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
