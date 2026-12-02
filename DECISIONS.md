@@ -18,6 +18,49 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-02 — Replication: move a FileId back to the peer's journaled name after a crash (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC2
+(unclean-stop reconcile). Option 3 as first stated ("reconcile by
+FileId as well as by path") was not a single approach; the options
+below were recorded when that design was stopped.
+
+**Options:**
+
+1. Journal `Rename` from the peer's path to the local path (complete an
+   unrecorded local rename). Tradeoff: a lost hard-link name can be
+   dropped; if both nodes have unrecorded opposite renames, the first
+   to compare wins.
+2. Journal `Rename` from the local path to the peer's path (the peer's
+   last-journaled name wins; this node moves back). Tradeoff: the
+   journal is source of truth, but the crashed node's last unrecorded
+   rename is undone.
+3. Keep both names and do not invent a FileId: `Link` / `restore` the
+   missing name; the current "lost rename leaves both names" policy
+   stays. Tradeoff: extra names can accumulate; unrecorded renames are
+   not completed.
+4. A path only here publishes the FileId already in the index
+   (`FileId::random()` only when there is no record); optionally
+   journal size-0 `Data`. This is RC2 option 1, needed by the 0x1
+   publish-a-new-id trace. Tradeoff: does not move a FileId that lives
+   at different paths, and does not force a skipped compare to run.
+
+**Choice.** Option 2, chosen by Claude. Option 4 and a forced compare
+were not chosen and are not implemented here.
+
+How it is implemented (not a further choice of options): when the
+same-positions compare finds the same FileId at one local path `from`
+and one different peer path `to`, and `to` is not occupied here, this
+node renames `from` to `to` and journals `Rename`. It does not
+publish a new FileId and does not keep both names. Same path with
+different FileIds stays under B4. The existing reconcile loop still
+compares with the first same-positions peer and then returns; this
+change uses that peer's name. Hard links, several names for one
+FileId, or a dest occupied locally are left on the existing path-only
+path (those rules were not chosen).
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-11-30 — Replication: journal a Sideline for a losing incoming Create (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
