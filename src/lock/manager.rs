@@ -271,7 +271,7 @@ struct Inner {
     renewer: Mutex<Option<std::thread::JoinHandle<()>>>,
     chain: std::sync::OnceLock<Chain>,
     /// Called after a local hold's lease lapses and is dropped.
-    on_lapse: std::sync::OnceLock<Box<dyn Fn(Option<(FileId, Version)>) + Send + Sync>>,
+    on_lapse: std::sync::OnceLock<Box<LapseFn>>,
 }
 
 /// How a node takes part in lock handoff (see [`super::handoff`]): its
@@ -284,6 +284,9 @@ pub struct Chain {
 
 /// Waits until this node applied each `(origin, head)`'s journal up to it.
 pub type WaitFn = dyn Fn(&[(NodeId, u64)]) -> Applied + Send + Sync;
+
+/// Called after a local hold's lease lapses and the hold is dropped.
+pub type LapseFn = dyn Fn(Option<(FileId, Version)>) + Send + Sync;
 
 /// What [`WaitFn`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -407,7 +410,7 @@ impl LockManager {
     }
 
     /// Called when a local hold's lease lapses and the hold is dropped.
-    pub fn set_on_lapse(&self, f: Box<dyn Fn(Option<(FileId, Version)>) + Send + Sync>) {
+    pub fn set_on_lapse(&self, f: Box<LapseFn>) {
         let _ = self.inner.on_lapse.set(f);
     }
 
