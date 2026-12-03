@@ -18,6 +18,66 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-03 — Replication: last-link Remove follows the FileId; a node without a record stops being a holder (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1
+option 4, for 0x5 r3 in the 0f40c74 official soak. One node had the
+FileId only in its FileId conflict copy. A path-only unversioned
+`Remove` of the live path did not reach that copy. The other nodes had
+no record of the file but stayed listed as holders and committed
+holders of its version.
+
+**Options** recorded for option 4 (2026-12-03, after option 3 was
+implemented):
+
+- Following the FileId vs hard links: an unversioned `Remove` is also
+  sent when one of several hard links is unlinked, and a peer cannot
+  tell that from a last-link drop. (a) Follow to every path anyway
+  (breaks hard links); (b) follow only to conflict-copy paths of the
+  FileId; (c) follow only when the live path no longer names the FileId
+  here; (d) add a last-link flag to `Remove` (protocol change).
+- Dropping a holder: `VersionHolders` receivers only added holders, so a
+  smaller set never removed one. (a) A sender missing from the set it
+  sent is dropping its own holding (same message, new meaning);
+  (b) receivers replace their set with the sent one; (c) a new message
+  (protocol change); (d) clear this node's own table only, without a
+  broadcast.
+
+**Choice.** 1(d) and 2(a), chosen by Claude.
+
+1. `Entry::Remove` gains `last_link` (an appended field inside the
+   unreleased protocol 7; the exact-version handshake is unchanged).
+   Origins set it when the remove left the file without a link:
+   tombstone Removes, an unversioned Remove that dropped the record,
+   the last-link drop in `displace_last_link`, and the compensation of
+   a file Create. Unlinking one of several hard links, and directory
+   removes, leave it false. A peer applying an unversioned Remove with
+   the flag removes every indexed path of the FileId, conflict copies
+   included, and drops the record. The Remove's path goes too only if it
+   names that FileId or nothing: a file of another FileId there stays.
+   Without the flag only the path goes.
+2. A node clears itself from the holders and committed holders of files
+   it has no record of (not even a tombstone) by broadcasting the
+   existing `VersionHolders` for each listed version without itself,
+   unless nobody would be left. Receivers, this node included, treat
+   "sender missing from the set it sent" as the sender dropping its own
+   holding and remove only the sender, never the last holder. A sender
+   in its set still adds holders. The check runs in the placement loop
+   (at the start, and after records were dropped).
+
+How it is implemented (not further choices of options):
+- `Entry` is the last field of the stored journal and relay records,
+  and the flag is the last field of `Remove`, so a `Remove` stored before
+  the flag existed lacks one trailing byte. `Record::decode` loads it as
+  `last_link: false`, which keeps the old path-only behaviour.
+- `holders` (the acknowledgement bookkeeping) is not kept over a
+  restart, so an acknowledgement could announce a set without the
+  origin, which receivers would now read as a drop. `on_ack` therefore
+  includes this node while it has a record of the file and leaves it
+  out when it has none.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-12-03 — Replication: newest version takes the live path from its FileId conflict copy (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1 in
@@ -36,7 +96,8 @@ when the FileId is the version winner; 2. move a FileId conflict copy
 back when the live path later becomes free; 3. a live "winner takes the
 path" reconcile by Version; 4. for 0x5 r3, an unversioned Remove /
 last-link drop follows the FileId, and a node without a FileRec does not
-stay a committed holder. Options 3 and 4 were chosen.
+stay a committed holder. Options 3 and 4 were chosen (4 is the entry
+above).
 
 For option 3, these forks were recorded and decided:
 
