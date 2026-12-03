@@ -497,10 +497,16 @@ pub(crate) fn suspect_loop(weak: Weak<Repl>) {
         }
         let next = {
             let st = r.state();
+            if r.stopping() {
+                return;
+            }
             if let Some(id) = st.suspects.iter().next().copied() {
                 Some(id)
             } else {
-                drop(r.cv.wait(st));
+                // wait_timeout, not wait: shutdown notifies without
+                // holding `st`, so an unbounded wait can miss the wakeup
+                // and hang the join.
+                drop(r.cv.wait_timeout(st, Duration::from_millis(500)));
                 None
             }
         };
