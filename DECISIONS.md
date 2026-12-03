@@ -18,6 +18,55 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-03 — Replication: newest version takes the live path from its FileId conflict copy (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1 in
+the 0f40c74 official soak (classic #2 runs 0x2 r2, 0x5 r1, 0x5 r3). Two
+FileIds that met at one path left the loser at
+`path.syncfs-conflict-<fileid-hex>`, but nodes disagreed. 0x2 r2: the
+same FileId held the live path on one node and sat only in its conflict
+copy (live path free) on the others. 0x5 r1: the winner was swapped
+across nodes (a Sideline is skipped where the loser still holds the live
+path). This entry is RC1 option 3; option 4 (0x5 r3) is not implemented
+here.
+
+**Options** recorded for RC1 (from the diagnosis; 1 and 2 were not
+chosen): 1. tighten the Sideline guard so `src == from` is skipped only
+when the FileId is the version winner; 2. move a FileId conflict copy
+back when the live path later becomes free; 3. a live "winner takes the
+path" reconcile by Version; 4. for 0x5 r3, an unversioned Remove /
+last-link drop follows the FileId, and a node without a FileRec does not
+stay a committed holder. Options 3 and 4 were chosen.
+
+For option 3, these forks were recorded and decided:
+
+- When it runs: when `caught_up()` first holds and when apply drains
+  peer lag; a live loop like `suspect_loop`; or after every applied
+  namespace entry and once after catch-up. **Chosen:** a live background
+  loop, bounded `wait_timeout`, that runs while caught up and wakes
+  whenever a peer's namespace entry was applied.
+- What is recorded: a local-only deterministic rearrange; journal the
+  existing `Rename`; or a new journal entry (protocol change).
+  **Chosen:** local only, no journal, no protocol change.
+- Locks and sessions: skip and log; rearrange anyway; or rekey the lock
+  or session. **Chosen:** skip and log if `locked_here` or a session
+  exists for either file; retry on the next pass.
+- Ties: treat equal Versions like unknown; or break ties by FileId.
+  **Chosen:** equal or unknown version: do nothing and log.
+
+**Choice.** Option 3 with those forks, chosen by Claude. A pass
+(`src/repl/place.rs`) compares each FileId conflict copy with its live
+path. If the copy's Version is newer (seq, then node, then disk), the
+live file moves to its own FileId conflict name and the copy takes the
+live path. If the live path is free, the copy moves back. Both moves
+use `RENAME_NOREPLACE`. A pair is also left alone if replication is
+writing either file, a local namespace change is in flight, or either
+file has other links or is not a regular file. Unknown or equal
+versions are looked at again on the next namespace entry, or after 10 s,
+because a Data entry can make a version known without waking the loop.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-12-03 — Locks: always clear locked_here on lease lapse (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), journal
