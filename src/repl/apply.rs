@@ -449,10 +449,50 @@ impl Repl {
             return Ok(false);
         }
         let Some(path) = self.local_path(Some(id), hint) else {
+            // `hint` is another FileId's here.
+            if !self.state().index.has_record(&id) {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(hint)
+                );
+            }
             self.discard(origin, id, version);
             return Ok(false);
         };
         let session_final = self.session_data_is_final(origin, id, version);
+        // A FileId this node has no record of (not even a tombstone) has no
+        // base, whatever `same_base` says for a missing local version: its
+        // dirty blocks cannot be applied to a file that is not here. If its
+        // path is free, bind it and copy the whole file. The same holds for
+        // a record without a version whose file is missing (a copy that
+        // failed after binding), so a retry does not fall back to the dirty
+        // pull and skip. If another file is at the path, keep the current
+        // behaviour and log (issue #2, 0x5 r3 and 0x6 r1 root f0).
+        let unknown_here = {
+            let st = self.state();
+            st.index.tombstone(&id).is_none()
+                && (!st.index.has_record(&id) || st.index.version(&id).is_none_or(|v| v.seq == 0))
+        };
+        if unknown_here {
+            let indexed = self.state().index.get(&path);
+            // An unindexed file at the path (a change not recorded here)
+            // is another file too.
+            let taken = indexed.is_some_and(|k| k != id)
+                || (indexed.is_none() && self.backing.exists(&path));
+            if taken {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(&path)
+                );
+            } else if !self.backing.exists(&path) {
+                self.bind(id, &path);
+                let r = self.copy_whole(origin, id, version, true);
+                if session_final {
+                    self.discard(origin, id, version);
+                }
+                return r;
+            }
+        }
         if !self.has_base(&id, version, lineage) {
             self.bind(id, &path);
             let r = self.copy_whole(origin, id, version, true);
