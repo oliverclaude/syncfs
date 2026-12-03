@@ -466,9 +466,9 @@ impl Repl {
             }),
         });
         let lapse = Arc::downgrade(&repl);
-        repl.locks.set_on_lapse(Box::new(move |file| {
+        repl.locks.set_on_lapse(Box::new(move |id, version| {
             if let Some(r) = lapse.upgrade() {
-                if let Some((id, version)) = file {
+                if let Some(id) = id {
                     r.on_lease_lapsed(id, version);
                 }
             }
@@ -1118,44 +1118,50 @@ impl Repl {
         self.cv.notify_all();
     }
 
-    /// A local lock's lease lapsed: close the matching write session
-    /// without journaling, keep the un-journaled `begin_change` version
-    /// in the index, and mark the FileId suspect so a later resend
-    /// publishes the backing after the network heals.
-    pub(crate) fn on_lease_lapsed(&self, id: FileId, version: Version) {
+    /// A local lock's lease lapsed: always drop one `locked_here` count
+    /// for the FileId (even when there is no write session, e.g. while
+    /// `ensure_fresh` is still running). If a matching write session
+    /// exists, close it without journaling, keep the un-journaled
+    /// `begin_change` version in the index, and mark the FileId suspect
+    /// so a later resend publishes the backing after the network heals.
+    /// A later `session_closed` (release after `drop_held`, or settle)
+    /// is a no-op once the count is already gone; another genuine
+    /// holder's count is left in place.
+    pub(crate) fn on_lease_lapsed(&self, id: FileId, version: Option<Version>) {
         let mut st = self.state();
-        let abandon = st.sessions.get(&id).is_some_and(|s| s.version == version);
-        if !abandon {
-            drop(st);
-            return;
-        }
-        st.sessions.remove(&id);
-        super::trace::session(
-            "closed",
-            id,
-            Some(version),
-            st.index.path_of(&id),
-            "lease lapsed",
-        );
-        if st.index.path_of(&id).is_some() {
-            st.window_drop.remove(&id);
-            if st.window.insert(id) {
-                st.window_add.insert(id);
+        let abandon = version.is_some_and(|v| st.sessions.get(&id).is_some_and(|s| s.version == v));
+        if abandon {
+            let version = version.expect("abandon requires a version");
+            st.sessions.remove(&id);
+            super::trace::session(
+                "closed",
+                id,
+                Some(version),
+                st.index.path_of(&id),
+                "lease lapsed",
+            );
+            if st.index.path_of(&id).is_some() {
+                st.window_drop.remove(&id);
+                if st.window.insert(id) {
+                    st.window_add.insert(id);
+                }
+                st.suspects.insert(id);
+                if st.dirty.has(&id) {
+                    st.dirty.forget(id);
+                }
+            } else {
+                st.window_drop.insert(id);
             }
-            st.suspects.insert(id);
-            if st.dirty.has(&id) {
-                st.dirty.forget(id);
-            }
-        } else {
-            st.window_drop.insert(id);
         }
+        // Always one decrement: do not clear a live holder's remaining
+        // count, and do not underflow if the count is already gone.
         if let Some(n) = st.locked_here.get_mut(&id) {
-            *n -= 1;
+            *n = n.saturating_sub(1);
             if *n == 0 {
                 st.locked_here.remove(&id);
             }
         }
-        let flush = st.window_add.contains(&id);
+        let flush = abandon && st.window_add.contains(&id);
         drop(st);
         self.cv.notify_all();
         if flush {

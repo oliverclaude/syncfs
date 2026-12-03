@@ -286,7 +286,8 @@ pub struct Chain {
 pub type WaitFn = dyn Fn(&[(NodeId, u64)]) -> Applied + Send + Sync;
 
 /// Called after a local hold's lease lapses and the hold is dropped.
-pub type LapseFn = dyn Fn(Option<(FileId, Version)>) + Send + Sync;
+/// The FileId is passed even when the hold has no version yet.
+pub type LapseFn = dyn Fn(Option<FileId>, Option<Version>) + Send + Sync;
 
 /// What [`WaitFn`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -1354,17 +1355,17 @@ impl Inner {
                     // lease: leave the hold and the write session.
                     continue;
                 }
-                let (file, already) = {
+                let (file, version, already) = {
                     let h = st.held.get_mut(&key).expect("held");
                     let already = h.lapsed_logged;
                     h.lapsed_logged = true;
-                    (h.file.zip(h.version), already)
+                    (h.file, h.version, already)
                 };
                 if !already {
                     log::warn!("locks: lease on {key} lapsed (no quorum renewed it)");
                     st.counters.lapsed += 1;
                 }
-                lapsed.push((key, file));
+                lapsed.push((key, file, version));
                 continue;
             }
             let req = st.req();
@@ -1385,14 +1386,14 @@ impl Inner {
             });
         }
         let mut out = self.pump(&mut st, q);
-        for (key, _) in &lapsed {
+        for (key, _, _) in &lapsed {
             out.extend(self.drop_held(&mut st, key, 0));
         }
         drop(st);
         self.send(out);
         if let Some(cb) = self.on_lapse.get() {
-            for (_, file) in lapsed {
-                cb(file);
+            for (_, file, version) in lapsed {
+                cb(file, version);
             }
         }
     }

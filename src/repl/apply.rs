@@ -1383,7 +1383,7 @@ mod tests {
             matches!(h.repl.apply(2, 2, &older), Err(ApplyError::Retry(_))),
             "a session still blocks apply"
         );
-        h.repl.on_lease_lapsed(id, ver(2));
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
         {
             let st = h.repl.state();
             assert!(st.sessions.is_empty(), "the lapsed session is closed");
@@ -1412,5 +1412,127 @@ mod tests {
         );
         assert!(!h.backing.path().join("f").exists());
         assert!(h.repl.state().index.tombstone(&id).is_some());
+    }
+
+    fn locked_here_retry(err: &ApplyError) -> bool {
+        matches!(err, ApplyError::Retry(e) if e.to_string().contains("locked here"))
+    }
+
+    fn in_sync(repl: &Repl) -> bool {
+        let st = repl.state();
+        let lagging = st.journal.lag().values().any(|&n| n > 0);
+        st.dirty.files() == 0 && !lagging && st.sessions.is_empty()
+    }
+
+    /// The 0x2 r1 journal-lag pattern: acquire_content has called
+    /// session_opened and is still in ensure_fresh (no begin_change, no
+    /// write session) when the lease lapses. After heal, a newer peer
+    /// Data must apply; locked_here must not keep it retrying.
+    #[test]
+    fn lapse_during_ensure_fresh_allows_peer_data_and_in_sync() {
+        let h = start();
+        let id = FileId([0x60; 16]);
+        std::fs::write(h.backing.path().join("f"), b"v1").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        // acquire_content increments locked_here, then waits in
+        // ensure_fresh; begin_change has not run yet.
+        h.repl.session_opened(id);
+        let newer = Entry::Data {
+            id,
+            path: b"f".to_vec(),
+            version: Version {
+                seq: 2,
+                node: 2,
+                disk: 1,
+            },
+            size: 3,
+            attrs: Attrs::default(),
+            lineage: vec![ver(1)],
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &newer), Err(e) if locked_here_retry(&e)),
+            "ensure_fresh's locked_here still blocks apply"
+        );
+        // The hold already has a FileId (and maybe a version) when the
+        // lease lapses; there is no matching write session.
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
+        {
+            let st = h.repl.state();
+            assert!(st.sessions.is_empty(), "no write session was opened");
+            assert!(
+                !st.locked_here.contains_key(&id),
+                "lapse must clear locked_here even without a write session"
+            );
+            assert!(
+                !st.suspects.contains(&id),
+                "no write session: do not mark suspect"
+            );
+        }
+        let applied = h.repl.apply(2, 2, &newer);
+        assert!(
+            !matches!(&applied, Err(e) if locked_here_retry(e)),
+            "peer Data must not stay stuck on locked_here after the lapse"
+        );
+        assert!(in_sync(&h.repl), "in_sync becomes true after the lapse");
+        // A later release_ref after drop_held must not underflow.
+        h.repl.session_closed(id);
+        assert!(
+            !h.repl.state().locked_here.contains_key(&id),
+            "a later session_closed is a no-op, not an underflow"
+        );
+        assert!(in_sync(&h.repl));
+    }
+
+    /// Lapse decrements locked_here once: it must not drop another
+    /// genuine holder's count, and a second close (later release or
+    /// settle) must not underflow.
+    #[test]
+    fn lapse_does_not_underflow_or_clear_another_holders_locked_here() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        std::fs::write(h.backing.path().join("f"), b"x").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        h.repl.session_opened(id);
+        h.repl.session_opened(id);
+        assert_eq!(h.repl.state().locked_here.get(&id).copied(), Some(2));
+
+        // Version missing (a hold can lapse before one is announced).
+        h.repl.on_lease_lapsed(id, None);
+        assert_eq!(
+            h.repl.state().locked_here.get(&id).copied(),
+            Some(1),
+            "a live holder's refcount must remain"
+        );
+        let probe = Entry::Attr {
+            id,
+            path: b"f".to_vec(),
+            version: ver(1),
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &probe), Err(e) if locked_here_retry(&e)),
+            "the remaining holder still blocks apply"
+        );
+
+        // The remaining holder ends; further closes/lapses are no-ops.
+        h.repl.session_closed(id);
+        assert!(!h.repl.state().locked_here.contains_key(&id));
+        h.repl.session_closed(id);
+        h.repl.on_lease_lapsed(id, None);
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
+        assert!(!h.repl.state().locked_here.contains_key(&id));
+        assert!(
+            !matches!(h.repl.apply(2, 2, &probe), Err(e) if locked_here_retry(&e)),
+            "after the last holder ends, apply is not blocked on locked_here"
+        );
     }
 }
