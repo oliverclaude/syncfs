@@ -291,6 +291,7 @@ impl Model {
                     dir: false,
                     version: None,
                     lineage: Vec::new(),
+                    last_link: false,
                 },
             );
             t.b_made = true;

@@ -806,6 +806,7 @@ impl Repl {
                     dir: false,
                     version: Some(version),
                     lineage,
+                    last_link: true,
                 },
             );
             st.awaiting.insert(seq, (id, version));
@@ -822,6 +823,7 @@ impl Repl {
                     dir: false,
                     version: None,
                     lineage: Vec::new(),
+                    last_link: true,
                 },
             );
         }
@@ -916,6 +918,7 @@ impl Repl {
                             dir: false,
                             version: Some(version),
                             lineage,
+                            last_link: true,
                         },
                     );
                     s.awaiting.insert(seq, (id, version));
@@ -925,6 +928,7 @@ impl Repl {
                     return Ok(());
                 }
                 let id = s.index.remove_path(&path);
+                let last_link = !is_dir && id.is_some_and(|id| s.index.rec(&id).is_none());
                 if let Some(id) = id {
                     if s.index.rec(&id).is_none() {
                         s.dirty.forget(id);
@@ -947,6 +951,7 @@ impl Repl {
                         dir: is_dir,
                         version: None,
                         lineage: Vec::new(),
+                        last_link,
                     },
                 );
             }

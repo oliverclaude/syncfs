@@ -22,6 +22,36 @@ pub struct Record {
     pub entry: Entry,
 }
 
+impl Record {
+    /// Decodes a stored record. A `Remove` stored before it had
+    /// `last_link` (the entry is the record's last field, the flag the
+    /// entry's last) lacks the trailing byte: it decodes as not known to
+    /// be the last link, so peers remove only its path, as before.
+    pub fn decode(v: &[u8]) -> std::io::Result<Record> {
+        match decode::<Record>(v) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let mut old = v.to_vec();
+                old.push(0);
+                match decode::<Record>(&old) {
+                    Ok(r)
+                        if matches!(
+                            r.entry,
+                            Entry::Remove {
+                                last_link: false,
+                                ..
+                            }
+                        ) =>
+                    {
+                        Ok(r)
+                    }
+                    _ => Err(e),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
     /// Next sequence number to assign.
@@ -56,7 +86,8 @@ impl Journal {
             let Ok(seq) = <[u8; 8]>::try_from(k.as_slice()) else {
                 continue;
             };
-            j.entries.insert(u64::from_be_bytes(seq), decode(&v)?);
+            j.entries
+                .insert(u64::from_be_bytes(seq), Record::decode(&v)?);
         }
         let stored_next: u64 = meta_next.map(|b| decode(&b)).transpose()?.unwrap_or(1);
         let last = j.entries.keys().next_back().copied().unwrap_or(0);
@@ -230,6 +261,7 @@ mod tests {
             dir: false,
             version: None,
             lineage: Vec::new(),
+            last_link: false,
         }
     }
 
@@ -289,5 +321,68 @@ mod tests {
         j.committed(upto);
         assert_eq!(j.retract_undurable(), 0);
         assert_eq!(j.last(), 1);
+    }
+
+    /// A Remove stored before `last_link` existed still loads (as not the
+    /// last link); other damage is still an error.
+    #[test]
+    fn records_stored_before_last_link_still_decode() {
+        #[derive(Serialize)]
+        enum OldEntry {
+            _Create,
+            _Link,
+            Remove {
+                id: Option<FileId>,
+                path: Vec<u8>,
+                dir: bool,
+                version: Option<crate::net::wire::Version>,
+                lineage: Vec<crate::net::wire::Version>,
+            },
+        }
+        #[derive(Serialize)]
+        struct OldRecord {
+            deps: Vec<(NodeId, u64)>,
+            entry: OldEntry,
+        }
+        let old = encode(&OldRecord {
+            deps: vec![(2, 7)],
+            entry: OldEntry::Remove {
+                id: Some(FileId([9; 16])),
+                path: b"a/f".to_vec(),
+                dir: false,
+                version: None,
+                lineage: Vec::new(),
+            },
+        });
+        assert!(
+            decode::<Record>(&old).is_err(),
+            "the new layout has one more byte"
+        );
+        let r = Record::decode(&old).unwrap();
+        assert_eq!(r.deps, vec![(2, 7)]);
+        assert_eq!(
+            r.entry,
+            Entry::Remove {
+                id: Some(FileId([9; 16])),
+                path: b"a/f".to_vec(),
+                dir: false,
+                version: None,
+                lineage: Vec::new(),
+                last_link: false,
+            }
+        );
+        let new = Record {
+            deps: vec![],
+            entry: Entry::Remove {
+                id: None,
+                path: b"x".to_vec(),
+                dir: false,
+                version: None,
+                lineage: Vec::new(),
+                last_link: true,
+            },
+        };
+        assert_eq!(Record::decode(&encode(&new)).unwrap(), new);
+        assert!(Record::decode(&old[..old.len() - 3]).is_err());
     }
 }

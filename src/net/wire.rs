@@ -679,6 +679,10 @@ pub enum Entry {
         /// tombstone) and the copy's earlier versions.
         version: Option<Version>,
         lineage: Vec<Version>,
+        /// The origin removed the file's last link (its record is gone
+        /// there): a peer removes every path of `id`, conflict copies
+        /// included. Otherwise only `path` goes (one of several links).
+        last_link: bool,
     },
     Rename {
         id: Option<FileId>,

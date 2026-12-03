@@ -298,6 +298,7 @@ impl Repl {
                     dir: false,
                     version: Some(version),
                     lineage: lineage.clone(),
+                    last_link: true,
                 },
             );
             st.awaiting.insert(seq, (id, version));
@@ -305,6 +306,7 @@ impl Repl {
             (Some(id), Some(version), lineage, seq)
         } else {
             let id = st.index.remove_path(&path);
+            let last_link = !dir && id.is_some_and(|id| st.index.rec(&id).is_none());
             if let Some(id) = id {
                 if st.index.rec(&id).is_none() {
                     st.dirty.forget(id);
@@ -319,6 +321,7 @@ impl Repl {
                     dir,
                     version: None,
                     lineage: Vec::new(),
+                    last_link,
                 },
             );
             (id, None, Vec::new(), seq)
@@ -511,6 +514,8 @@ impl Repl {
                             dir,
                             version: None,
                             lineage: Vec::new(),
+                            // The create's file has no other link.
+                            last_link: !dir,
                         },
                     );
                     if let Some(d) = displaced_of(&inflight.op) {

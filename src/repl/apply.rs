@@ -179,6 +179,7 @@ impl Repl {
                 dir: false,
                 version: Some(version),
                 lineage,
+                ..
             } => {
                 let _g = self.hold(*id);
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
@@ -753,6 +754,7 @@ mod tests {
             dir: false,
             version: Some(v),
             lineage: Vec::new(),
+            last_link: true,
         };
         assert!(
             matches!(h.repl.apply(2, 2, &rem), Ok(false)),
@@ -1412,6 +1414,7 @@ mod tests {
             dir: false,
             version: Some(ver(3)),
             lineage: Vec::new(),
+            last_link: true,
         };
         assert!(
             matches!(h.repl.apply(2, 2, &rem), Ok(true)),
