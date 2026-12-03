@@ -18,6 +18,40 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-04 — Replication: Data for a FileId unknown here copies the whole file if the path is free (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), group A
+from the 780c782 classic #2 trace (0x5 r3: n1/n2 skipped the winner
+23b4e05b at b/f3; 0x6 r1: n3 skipped root f0, fa51ac59). A Data entry for
+a FileId this node has no record of, and no tombstone for, went to the
+dirty-pull branch, because `same_base` returns true for a missing local
+version. The dirty pull failed with ENOENT and the entry was skipped.
+Nothing repaired it while the node ran.
+
+**Options** recorded for group A (2026-12-03 23:49 SAST):
+
+1. In `apply_data`, treat "no local record of id and no tombstone" as no
+   base: bind and `copy_whole`. Guard: only if the path is free or
+   already indexed to this id; otherwise leave it for the compare.
+2. Same as 1, but create the copy at the FileId-hex conflict name when
+   the live path holds another FileId, so placement can then pick the
+   winner.
+3. A live "missing FileId" repair in the placement loop, fetching from
+   a holder named in VersionInfo.
+
+**Choice.** Group A option 1, chosen by Claude (4 Dec, 00:22 SAST).
+Group B (1 + 3) and group C (1) are left for later.
+
+In `apply_data`, a FileId with no record and no tombstone, whose file
+is missing, is bound and copied whole if its path is free or already
+maps to this FileId. The same applies to a record without a version
+whose file is missing (a copy that failed after binding), so a retry
+copies too instead of falling back to the dirty pull. If another file
+is at the path (indexed to another FileId, or an unindexed file on
+disk), the current behaviour is kept and the case is logged.
+
+Decided, not yet merged.
+
 ## 2026-12-03 — Replication: last-link Remove follows the FileId; a node without a record stops being a holder (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1
