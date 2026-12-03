@@ -1992,4 +1992,120 @@ mod tests {
         h.repl.on_ack(2, 1);
         assert_eq!(table_info(&h, x).holders, [1, 2]);
     }
+
+    fn unknown_data(id: FileId, path: &[u8], seq: u64) -> Entry {
+        Entry::Data {
+            id,
+            path: path.to_vec(),
+            version: Version {
+                seq,
+                node: 3,
+                disk: 3,
+            },
+            size: 25,
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        }
+    }
+
+    fn skipped_enoent(r: &Applied) -> bool {
+        matches!(r, Err(ApplyError::Skip(e)) if e.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn show(r: &Applied) -> String {
+        match r {
+            Ok(b) => format!("Ok({b})"),
+            Err(ApplyError::Skip(e)) => format!("Skip({e})"),
+            Err(ApplyError::Retry(e)) => format!("Retry({e})"),
+        }
+    }
+
+    /// 0x5 r3: n1/n2 had no record of the winner 23b4e05b and live b/f3
+    /// was free when its Data (seq 1 node 3) arrived. It was skipped with
+    /// ENOENT. It must not be skipped: the whole file is copied (here no
+    /// peer is connected, so the entry is retried instead).
+    #[test]
+    fn data_for_an_unknown_file_at_a_free_path_is_not_skipped() {
+        let h = start();
+        let winner = FileId([0x23; 16]);
+        let r = h.repl.apply(3, 3, &unknown_data(winner, b"b/f3", 1));
+        assert!(
+            !skipped_enoent(&r),
+            "Data for a FileId unknown here must not be skipped: {}",
+            show(&r)
+        );
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+    }
+
+    /// 0x6 r1 root f0: same shape at a root path.
+    #[test]
+    fn data_for_an_unknown_root_file_is_not_skipped() {
+        let h = start();
+        let f0 = FileId([0xfa; 16]);
+        let r = h.repl.apply(2, 2, &unknown_data(f0, b"f0", 1));
+        assert!(
+            !skipped_enoent(&r),
+            "Data for a FileId unknown here must not be skipped: {}",
+            show(&r)
+        );
+    }
+
+    /// A retry after a failed copy has bound the FileId (record without a
+    /// version, file still missing): it must still copy the whole file.
+    #[test]
+    fn retry_after_binding_an_unknown_file_is_not_skipped() {
+        let h = start();
+        let id = FileId([0x24; 16]);
+        h.repl.state().index.insert(b"f", id);
+        let r = h.repl.apply(3, 3, &unknown_data(id, b"f", 1));
+        assert!(!skipped_enoent(&r), "{}", show(&r));
+    }
+
+    /// The path is another FileId's here (indexed): left untouched.
+    #[test]
+    fn data_for_an_unknown_file_leaves_a_taken_path_untouched() {
+        let h = start();
+        let other = FileId([0xd3; 16]);
+        let unknown = FileId([0x23; 16]);
+        std::fs::write(h.backing.path().join("f"), b"other\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", other);
+            st.index.take_version(
+                other,
+                Version {
+                    seq: 1,
+                    node: 1,
+                    disk: 1,
+                },
+                &[],
+            );
+        }
+        let r = h.repl.apply(3, 3, &unknown_data(unknown, b"f", 1));
+        assert!(matches!(r, Ok(false)), "{}", show(&r));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"other\n"
+        );
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(other));
+        assert!(!st.index.has_record(&unknown));
+    }
+
+    /// An unindexed file sits at the path (not recorded here): left
+    /// untouched, current behaviour.
+    #[test]
+    fn data_for_an_unknown_file_leaves_an_unindexed_file_untouched() {
+        let h = start();
+        let unknown = FileId([0x25; 16]);
+        std::fs::write(h.backing.path().join("g"), b"unrecorded\n").unwrap();
+        let r = h.repl.apply(3, 3, &unknown_data(unknown, b"g", 1));
+        // No connected node to pull from: retried, not applied.
+        assert!(!matches!(r, Ok(true)), "{}", show(&r));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("g")).unwrap(),
+            b"unrecorded\n"
+        );
+        assert_eq!(h.repl.state().index.get(b"g"), None);
+    }
 }
