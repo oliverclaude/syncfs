@@ -228,6 +228,9 @@ pub struct Repl {
     /// makes changes wait (see `rejoin`).
     pub(crate) pause_limit: LiveDuration,
     pub(crate) rebuild: Mutex<super::rebuild::Rebuild>,
+    /// Bumped when a peer's namespace entry was applied (or skipped): the
+    /// placement loop looks at the conflict copies again (see `place`).
+    pub(crate) placement_gen: AtomicU64,
     this: std::sync::OnceLock<Weak<Repl>>,
     /// Drops the kernel's cached attributes and data of a backing file.
     invalidator: std::sync::OnceLock<Invalidator>,
@@ -420,6 +423,7 @@ impl Repl {
                 }),
                 ..Default::default()
             }),
+            placement_gen: AtomicU64::new(0),
             this: std::sync::OnceLock::new(),
             invalidator: std::sync::OnceLock::new(),
             stats: std::sync::OnceLock::new(),
@@ -570,6 +574,25 @@ impl Repl {
         }
         b.insert(id);
         BusyGuard { repl: self, id }
+    }
+
+    /// Like [`hold`](Self::hold) for both files, but gives up instead of
+    /// waiting if replication is writing either of them.
+    pub(crate) fn try_hold_both(
+        &self,
+        a: FileId,
+        b: Option<FileId>,
+    ) -> Option<(BusyGuard<'_>, Option<BusyGuard<'_>>)> {
+        let mut busy = lock(&self.busy);
+        if busy.contains(&a) || b.is_some_and(|b| busy.contains(&b)) {
+            return None;
+        }
+        busy.insert(a);
+        let b = b.filter(|b| *b != a).map(|b| {
+            busy.insert(b);
+            BusyGuard { repl: self, id: b }
+        });
+        Some((BusyGuard { repl: self, id: a }, b))
     }
 
     /// The id of the file at `path` (adopting it if new to the index).

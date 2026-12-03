@@ -9,7 +9,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::NodeId;
-use crate::net::wire::{Attrs, BlockHash, FileId, FileMeta, Message, Presence, PullMode, Version};
+use crate::net::wire::{
+    Attrs, BlockHash, Entry, FileId, FileMeta, Message, Presence, PullMode, Version,
+};
 
 use super::backing::{hash_block, Backing};
 use super::core::{lock, Repl};
@@ -69,6 +71,13 @@ pub(crate) fn start(repl: &Arc<Repl>) {
             .name("syncfs-repl-suspects".into())
             .spawn(move || super::fresh::suspect_loop(weak))
             .expect("spawning the suspect checker"),
+    );
+    let weak = Arc::downgrade(repl);
+    threads.push(
+        std::thread::Builder::new()
+            .name("syncfs-repl-place".into())
+            .spawn(move || super::place::placement_loop(weak))
+            .expect("spawning the placement checker"),
     );
 }
 
@@ -831,6 +840,17 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             }
             st.applied.insert(origin, seq);
             st.applied_changed = true;
+            if matches!(
+                q.entry,
+                Entry::Create { .. }
+                    | Entry::Link { .. }
+                    | Entry::Remove { .. }
+                    | Entry::Rename { .. }
+                    | Entry::Sideline { .. }
+            ) {
+                r.placement_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             st.relay.keep(
                 origin,
                 seq,

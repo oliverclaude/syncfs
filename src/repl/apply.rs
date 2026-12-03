@@ -1542,4 +1542,193 @@ mod tests {
             "after the last holder ends, apply is not blocked on locked_here"
         );
     }
+
+    fn read(h: &Harness, p: &[u8]) -> Option<Vec<u8>> {
+        std::fs::read(h.backing.path().join(String::from_utf8_lossy(p).as_ref())).ok()
+    }
+
+    fn put(h: &Harness, p: &[u8], id: FileId, v: Option<Version>, body: &[u8]) {
+        let full = h.backing.path().join(String::from_utf8_lossy(p).as_ref());
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, body).unwrap();
+        let mut st = h.repl.state();
+        st.index.insert(p, id);
+        if let Some(v) = v {
+            st.index.take_version(id, v, &[]);
+        }
+    }
+
+    fn place(h: &Harness) -> crate::repl::place::Pass {
+        h.repl.place_winners(&mut std::collections::HashSet::new())
+    }
+
+    fn journal_len(h: &Harness) -> usize {
+        h.repl.state().journal.entries().count()
+    }
+
+    /// 0x2 r2 shape (n1/n2): the FileId that holds the live path on n3
+    /// sits only in its FileId conflict copy here, and the live path is
+    /// free. The placement pass moves it back, without journaling.
+    #[test]
+    fn placement_moves_a_conflict_copy_back_to_a_free_live_path() {
+        let h = start();
+        let x = FileId([0x57; 16]);
+        let side = conflict(b"f0", x);
+        put(&h, &side, x, Some(ver_at(1, 3, 3)), b"payload\n");
+        let before = journal_len(&h);
+        place(&h);
+        assert_eq!(read(&h, b"f0").as_deref(), Some(&b"payload\n"[..]));
+        assert_eq!(read(&h, &side), None);
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f0"), Some(x));
+        assert_eq!(st.index.get(&side), None);
+        assert_eq!(st.index.version(&x), Some(ver_at(1, 3, 3)));
+        drop(st);
+        assert_eq!(
+            journal_len(&h),
+            before,
+            "the move is local: nothing journaled"
+        );
+    }
+
+    /// 0x2 r2 shape (n3): the FileId already holds the live path.
+    #[test]
+    fn placement_leaves_a_file_that_holds_its_live_path() {
+        let h = start();
+        let x = FileId([0x57; 16]);
+        put(&h, b"f0", x, Some(ver_at(1, 3, 3)), b"payload\n");
+        let pass = place(&h);
+        assert_eq!(pass.moved, 0);
+        assert_eq!(read(&h, b"f0").as_deref(), Some(&b"payload\n"[..]));
+        assert_eq!(h.repl.state().index.get(b"f0"), Some(x));
+    }
+
+    /// 0x5 r1 shape (n2/n3): the lesser version holds the live path and
+    /// the greater one sits in its FileId conflict copy. The newest takes
+    /// the live path and the other goes to its own FileId conflict name,
+    /// which is where n1 already has them.
+    #[test]
+    fn placement_swaps_a_newer_conflict_copy_onto_the_live_path() {
+        let h = start();
+        let lesser = FileId([0x2b; 16]);
+        let greater = FileId([0x33; 16]);
+        let g_side = conflict(b"a/f3", greater);
+        let l_side = conflict(b"a/f3", lesser);
+        put(&h, b"a/f3", lesser, Some(ver_at(1, 2, 2)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(2, 1, 1)), b"greater\n");
+        let before = journal_len(&h);
+        place(&h);
+        assert_eq!(read(&h, b"a/f3").as_deref(), Some(&b"greater\n"[..]));
+        assert_eq!(read(&h, &l_side).as_deref(), Some(&b"lesser\n"[..]));
+        assert_eq!(read(&h, &g_side), None);
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"a/f3"), Some(greater));
+        assert_eq!(st.index.get(&l_side), Some(lesser));
+        assert_eq!(st.index.get(&g_side), None);
+        assert_eq!(st.index.version(&greater), Some(ver_at(2, 1, 1)));
+        assert_eq!(st.index.version(&lesser), Some(ver_at(1, 2, 2)));
+        drop(st);
+        assert_eq!(
+            journal_len(&h),
+            before,
+            "the swap is local: nothing journaled"
+        );
+        // n1's placement: already right, and a second pass changes nothing.
+        assert_eq!(place(&h), crate::repl::place::Pass::default());
+        assert_eq!(read(&h, b"a/f3").as_deref(), Some(&b"greater\n"[..]));
+    }
+
+    /// Version order is seq, then node, then disk: a copy with the same
+    /// seq and node but a greater disk is newer.
+    #[test]
+    fn placement_orders_versions_by_disk_last() {
+        let h = start();
+        let a = FileId([0x41; 16]);
+        let b = FileId([0x42; 16]);
+        let b_side = conflict(b"f", b);
+        put(&h, b"f", a, Some(ver_at(3, 2, 1)), b"a\n");
+        put(&h, &b_side, b, Some(ver_at(3, 2, 7)), b"b\n");
+        place(&h);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(b));
+        assert_eq!(h.repl.state().index.get(&conflict(b"f", a)), Some(a));
+    }
+
+    /// An unknown version or equal versions: nothing moves.
+    #[test]
+    fn placement_leaves_unknown_and_equal_versions_alone() {
+        let h = start();
+        let live = FileId([0x51; 16]);
+        let copy = FileId([0x52; 16]);
+        let side = conflict(b"u", copy);
+        put(&h, b"u", live, None, b"live\n");
+        put(&h, &side, copy, Some(ver_at(9, 1, 1)), b"copy\n");
+        let tie_live = FileId([0x61; 16]);
+        let tie_copy = FileId([0x62; 16]);
+        let tie_side = conflict(b"t", tie_copy);
+        put(&h, b"t", tie_live, Some(ver_at(2, 1, 1)), b"live\n");
+        put(&h, &tie_side, tie_copy, Some(ver_at(2, 1, 1)), b"copy\n");
+        let unknown_copy = FileId([0x71; 16]);
+        let unknown_side = conflict(b"n", unknown_copy);
+        put(&h, &unknown_side, unknown_copy, None, b"copy\n");
+        let pass = place(&h);
+        assert_eq!(pass.moved, 0);
+        assert_eq!((pass.deferred, pass.waiting), (0, 3));
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"u"), Some(live));
+        assert_eq!(st.index.get(&side), Some(copy));
+        assert_eq!(st.index.get(b"t"), Some(tie_live));
+        assert_eq!(st.index.get(&tie_side), Some(tie_copy));
+        assert_eq!(st.index.get(b"n"), None);
+        assert_eq!(st.index.get(&unknown_side), Some(unknown_copy));
+        drop(st);
+        assert_eq!(read(&h, b"u").as_deref(), Some(&b"live\n"[..]));
+        assert_eq!(read(&h, b"n"), None);
+    }
+
+    /// Either file locked here or in a session: skipped, then moved on a
+    /// later pass once the lock is gone.
+    #[test]
+    fn placement_skips_a_locked_pair_and_retries() {
+        let h = start();
+        let lesser = FileId([0x81; 16]);
+        let greater = FileId([0x82; 16]);
+        let g_side = conflict(b"k", greater);
+        put(&h, b"k", lesser, Some(ver_at(1, 1, 1)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(5, 1, 1)), b"greater\n");
+        h.repl.state().locked_here.insert(lesser, 1);
+        let pass = place(&h);
+        assert_eq!((pass.moved, pass.deferred), (0, 1));
+        assert_eq!(h.repl.state().index.get(b"k"), Some(lesser));
+        h.repl.state().locked_here.remove(&lesser);
+        h.repl.state().locked_here.insert(greater, 1);
+        assert_eq!(place(&h).moved, 0);
+        assert_eq!(h.repl.state().index.get(b"k"), Some(lesser));
+        h.repl.state().locked_here.remove(&greater);
+        place(&h);
+        assert_eq!(h.repl.state().index.get(b"k"), Some(greater));
+    }
+
+    /// The background loop runs a pass when a namespace entry was applied.
+    #[test]
+    fn placement_loop_wakes_on_an_applied_namespace_entry() {
+        let h = start();
+        let lesser = FileId([0x91; 16]);
+        let greater = FileId([0x92; 16]);
+        let g_side = conflict(b"w", greater);
+        put(&h, b"w", lesser, Some(ver_at(1, 1, 1)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(4, 1, 1)), b"greater\n");
+        h.repl
+            .placement_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        h.repl.cv.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.repl.state().index.get(b"w") != Some(greater) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the loop did not place the newest version"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(read(&h, b"w").as_deref(), Some(&b"greater\n"[..]));
+    }
 }

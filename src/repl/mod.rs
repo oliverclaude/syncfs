@@ -15,6 +15,7 @@ pub mod marker;
 #[cfg(test)]
 mod model;
 pub mod net;
+pub mod place;
 pub mod prepare;
 pub mod ranges;
 pub mod rebuild;
