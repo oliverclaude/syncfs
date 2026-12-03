@@ -1260,6 +1260,63 @@ fn locks_quorum_loss_is_erofs_while_reads_work() {
     eprintln!("writable {:?} after the voters came back", t.elapsed());
 }
 
+/// A lease lapse during a partition (the 0x2 r2 / 0x5 r2 pattern) must
+/// close the write session without journaling, then after the network
+/// heals the un-journaled bytes reach peers and in_sync becomes true.
+#[test]
+fn lease_lapse_during_a_partition_closes_the_session_and_replicates_after_heal() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::Mount;
+    let mut c = lock_cluster(&[Mount, Mount, Mount], "2s", &["f"]);
+    let mnt = c.node(1).mnt();
+    let mut open = open_rw(&mnt.join("f")).unwrap();
+    open.write_all(b"before-lapse\n").unwrap();
+    open.flush().unwrap();
+    open.sync_all().unwrap();
+
+    c.node(2).signal(libc::SIGSTOP);
+    c.node(3).signal(libc::SIGSTOP);
+    eventually("quorum lost", || {
+        let p = c.node(1).peers().unwrap();
+        (p["have_quorum"] == false)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still quorum"))
+    });
+    eventually("lease lapsed and session closed", || {
+        let locks = c.node(1).status("locks").unwrap();
+        let r = c.node(1).status("replication").unwrap();
+        let lapsed = locks["counters"]["lapsed"].as_u64().unwrap_or(0);
+        let sessions = r["open_sessions"].as_u64().unwrap_or(1);
+        (lapsed >= 1 && sessions == 0 && r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| {
+                std::io::Error::other(format!("lapsed={lapsed} sessions={sessions} {r}"))
+            })
+    });
+    let r = c.node(1).status("replication").unwrap();
+    assert_eq!(r["open_sessions"], 0, "{r:#}");
+    assert_eq!(
+        std::fs::read(c.node(1).backing().join("f")).unwrap(),
+        b"before-lapse\n"
+    );
+
+    c.node(2).signal(libc::SIGCONT);
+    c.node(3).signal(libc::SIGCONT);
+    in_sync(&c, 1);
+    in_sync(&c, 2);
+    in_sync(&c, 3);
+    wait_same_tree(&c, 1, 2);
+    wait_same_tree(&c, 1, 3);
+    for id in 1..=3u16 {
+        assert_eq!(
+            std::fs::read(c.node(id).backing().join("f")).unwrap(),
+            b"before-lapse\n",
+            "node {id} missing bytes written before the lapse"
+        );
+    }
+}
+
 /// Every entry of a backing tree (but the hidden `.syncfs`): type, mode,
 /// size, content or target, and `user.*` xattrs.
 fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {

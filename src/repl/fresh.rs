@@ -495,8 +495,18 @@ pub(crate) fn suspect_loop(weak: Weak<Repl>) {
         if r.stopping() {
             return;
         }
-        let next = r.state().suspects.iter().next().copied();
-        let Some(id) = next else { return };
+        let next = {
+            let st = r.state();
+            if let Some(id) = st.suspects.iter().next().copied() {
+                Some(id)
+            } else {
+                drop(r.cv.wait(st));
+                None
+            }
+        };
+        let Some(id) = next else {
+            continue;
+        };
         r.resolve_suspect(id, false);
         if r.state().suspects.contains(&id) {
             drop(r);

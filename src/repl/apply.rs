@@ -1350,4 +1350,67 @@ mod tests {
         assert!(h.repl.pull_is_gone(&buried), "a tombstone is gone");
         assert!(h.repl.pull_is_gone(&unknown), "an unknown FileId is gone");
     }
+
+    /// A lease lapse keeps the un-journaled begin_change version: an
+    /// older waiting peer Data is no longer blocked on locked_here and
+    /// is discarded as superseded, while a later Remove applies.
+    #[test]
+    fn lapsed_session_supersedes_older_peer_data_and_allows_a_newer_remove() {
+        let h = start();
+        let id = FileId([0x5c; 16]);
+        std::fs::write(
+            h.backing.path().join("f"),
+            b"local
+",
+        )
+        .unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        h.repl.begin_change(id, ver(2)).unwrap();
+        h.repl.session_opened(id);
+        let older = Entry::Data {
+            id,
+            path: b"f".to_vec(),
+            version: ver(1),
+            size: 4,
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &older), Err(ApplyError::Retry(_))),
+            "a session still blocks apply"
+        );
+        h.repl.on_lease_lapsed(id, ver(2));
+        {
+            let st = h.repl.state();
+            assert!(st.sessions.is_empty(), "the lapsed session is closed");
+            assert!(!st.locked_here.contains_key(&id), "locked_here is cleared");
+            assert_eq!(st.index.version(&id), Some(ver(2)));
+            assert!(st.suspects.contains(&id), "the FileId is marked suspect");
+            assert_eq!(
+                st.counters.entries_made, 0,
+                "a lapse does not journal Data/Attr"
+            );
+        }
+        assert!(
+            matches!(h.repl.apply(2, 2, &older), Ok(false)),
+            "older peer Data is superseded and discarded"
+        );
+        let rem = Entry::Remove {
+            id: Some(id),
+            path: b"f".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &rem), Ok(true)),
+            "a newer Remove still applies"
+        );
+        assert!(!h.backing.path().join("f").exists());
+        assert!(h.repl.state().index.tombstone(&id).is_some());
+    }
 }
