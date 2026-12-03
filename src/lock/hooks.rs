@@ -542,8 +542,11 @@ fn unbind_if_removed(
     };
     if !repl.has_path(&file) && locks.unbind_removed(key, file) {
         log::debug!("locks: {key}: {file} was removed under the held lock; unbound");
-        // The release will not name the file again: end its lock session
-        // here, or peers' entries for it wait for the session forever.
+        // The last FUSE release will not name the file again, so close the
+        // write session here. end_session journals nothing for a removed
+        // file; session_closed clears locked_here so peer applies are not
+        // blocked for the rest of the hold.
+        repl.end_session(file);
         repl.session_closed(file);
     }
 }
@@ -564,5 +567,182 @@ fn release(locks: &LockManager, repl: &Repl, key: &Key) {
     locks.finish_release(key);
     if let Some(file) = file {
         repl.session_closed(file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::config::{resolve, Config, Environment, Mode, PartialConfig, Peer};
+    use crate::lock::manager::LockError;
+    use crate::lock::{LockManager, Settings};
+    use crate::net::wire::{Entry, FileId, Version};
+    use crate::net::Network;
+    use crate::repl::core::Repl;
+    use crate::repl::store::{Flusher, Store};
+
+    fn cfg(port: u16, state: &std::path::Path) -> Config {
+        let p = PartialConfig {
+            node_id: Some(1),
+            mode: Some(Mode::Daemon),
+            cluster_name: Some("test".into()),
+            listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+            peers: Some(vec![Peer {
+                id: 1,
+                address: format!("127.0.0.1:{port}"),
+            }]),
+            state_dir: Some(state.to_path_buf()),
+            heartbeat_interval: Some("100ms".parse().unwrap()),
+            lock_lease_timeout: Some("1s".parse().unwrap()),
+            lock_wait: Some("1s".parse().unwrap()),
+            ..Default::default()
+        };
+        let env = Environment {
+            is_root: false,
+            home: Some("/tmp".into()),
+            xdg_state_home: None,
+            cwd: "/".into(),
+        };
+        resolve(p, &env).unwrap().config
+    }
+
+    struct Harness {
+        repl: Arc<Repl>,
+        _backing: tempfile::TempDir,
+        _state: tempfile::TempDir,
+        _net: Network,
+        locks: LockManager,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.repl.shutdown();
+            self.locks.shutdown();
+            self._net.shutdown();
+        }
+    }
+
+    fn start() -> Harness {
+        let state = tempfile::tempdir().unwrap();
+        let backing = tempfile::tempdir().unwrap();
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        drop(sock);
+        let cfg = cfg(port, state.path());
+        let store = Store::open(state.path()).unwrap();
+        let flusher = Flusher::new(Arc::new(store));
+        let net = Network::start(&cfg).unwrap();
+        let locks = LockManager::start(Settings::from_config(&cfg), net.clone());
+        let repl = Repl::start(
+            &cfg,
+            backing.path(),
+            1,
+            Arc::clone(&flusher),
+            net.clone(),
+            locks.clone(),
+            None,
+        )
+        .unwrap();
+        Harness {
+            repl,
+            _backing: backing,
+            _state: state,
+            _net: net,
+            locks,
+        }
+    }
+
+    fn acquire_file(locks: &LockManager, key: &Key, file: FileId) -> crate::lock::Acquired {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ctx = FileCtx {
+            file,
+            local: Some(Version {
+                seq: 1,
+                node: 1,
+                disk: 1,
+            }),
+        };
+        loop {
+            match locks.acquire_file(key, Some(ctx), false) {
+                Ok(a) => return a,
+                Err(LockError::NoQuorum | LockError::Busy(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("acquire failed: {e}"),
+            }
+        }
+    }
+
+    /// #27/#29 leave the last FUSE reference holding the lock after the
+    /// file is gone. Closing the session then must not wait for a later
+    /// `settle_dropped` flush (a remove can stay unflushed), and must not
+    /// journal Data/Attr for the removed file.
+    #[test]
+    fn unbind_after_removal_ends_the_session_without_a_settle_flush() {
+        let h = start();
+        let id = FileId([0x27; 16]);
+        let key = Key::new(b"f");
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(
+                id,
+                Version {
+                    seq: 1,
+                    node: 1,
+                    disk: 1,
+                },
+                &[],
+            );
+        }
+
+        let first = acquire_file(&h.locks, &key, id);
+        assert!(first.new_session, "first acquire starts a session");
+        h.locks.ready(&key);
+        let version = first.version.expect("file session has a version");
+        h.repl.begin_change(id, version).unwrap();
+        h.repl.session_opened(id);
+
+        // A second reference keeps the lock after unbind (as #27/#29 do).
+        let second = acquire_file(&h.locks, &key, id);
+        assert!(!second.new_session, "second acquire joins the same session");
+
+        {
+            let st = h.repl.state();
+            assert!(st.sessions.contains_key(&id), "session is open");
+            assert!(st.locked_here.contains_key(&id), "lock is held here");
+        }
+
+        // Take the FileId out of the index without flushing a Remove or
+        // running settle_dropped, so the only closer is unbind_if_removed.
+        h.repl.state().index.remove_path(b"f");
+        assert!(!h.repl.has_path(&id));
+
+        unbind_if_removed(&h.locks, &h.repl, &key, Some(id));
+
+        {
+            let st = h.repl.state();
+            assert!(
+                !st.sessions.contains_key(&id),
+                "unbind must end the session without waiting for a flush"
+            );
+            assert!(
+                !st.locked_here.contains_key(&id),
+                "unbind must clear locked_here"
+            );
+            assert_eq!(
+                st.counters.entries_made, 0,
+                "nothing is journaled for a removed file"
+            );
+            assert!(
+                !st.journal.entries().any(|(_, rec)| {
+                    matches!(&rec.entry, Entry::Data { .. } | Entry::Attr { .. })
+                }),
+                "no Data/Attr may be journaled for a removed file"
+            );
+        }
     }
 }
