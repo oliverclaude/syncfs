@@ -18,6 +18,64 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-03 — Locks: close a leftover write session when the lock goes away (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), leftover
+sessions after the f0f167c official soak (0x2 r2, 0x5 r2): a lease lapse
+during a partition Stall or Cut left `st.sessions` and `locked_here`
+set, so `in_sync` stayed false and a peer Data waited on the local lock.
+A related unbind path (`unbind_if_removed`) already cleared `locked_here`
+but did not end the session unless a later `settle_dropped` flush ran.
+
+Claude first chose leftover-session fix option 1 (end the write session
+whenever the lock goes away: unbound, dropped, or the lease expires or
+is lost; clear `locked_here` consistently). Options 2–4 of that list
+were not chosen and are not implemented here.
+
+**Options** for a lease lapse while the file still exists (what to
+journal, and how that orders against a waiting apply):
+
+1. Call the existing `end_session` (journal current backing contents as
+   Data/Attr if `data`/`meta` and the path still exists), then
+   `session_closed`. Tradeoff: a mid-write can go out half-finished; a
+   later write on the still-open fd is outside that session.
+2. Close the session and clear `locked_here` without journaling
+   (abandon uncommitted bytes). Tradeoff: a write that already hit the
+   backing may never replicate unless something else resends it.
+3. (C) Close without journaling and mark the FileId suspect so a later
+   compare/resend publishes the backing after the network heals.
+   Tradeoff: recovers content, but is a recovery path, not only
+   `end_session`.
+
+A related question: on lapse, also `drop_held` (stop `LockRenew`; the
+next write does `ensure` and starts a new session), or leave the
+expired hold in `st.held` and keep renewing after the partition heals.
+
+**Options** for the resend version vs a waiting peer Data, once (C) and
+`drop_held` were chosen:
+
+1. Keep the un-journaled `begin_change` version in the index. An older
+   waiting peer Data is superseded and discarded; the suspect resend
+   publishes the current backing at that local version. A newer peer
+   version (for example a later Remove) still applies.
+2. Roll the index version back to what it was before the lapsed
+   session, then let the peer Data apply, then mark suspect. Tradeoff:
+   the resend may publish the peer's content (losing un-journaled local
+   bytes) unless it is given a new version after apply.
+3. Leave the index version, but make `superseded` ignore an
+   un-journaled local version so the peer Data can apply. Tradeoff:
+   changes `superseded` for every apply, not only lapse; last writer is
+   still racy unless apply and resolve are ordered.
+
+**Choice.** C + `drop_held` + version option 1, chosen by Claude. The
+unbind half is included: `end_session` + `session_closed` when
+`unbind_removed` / `unbind_if_removed` succeeds (nothing is journaled
+for a removed file). Suspects reuse `st.suspects` and the durable
+Window; `suspect_loop` waits on the condition variable instead of
+returning when the set is empty.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-12-02 — Replication: move a FileId back to the peer's journaled name after a crash (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC2
