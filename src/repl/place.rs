@@ -59,6 +59,9 @@ enum Outcome {
     Waiting(&'static str),
 }
 
+/// A version and the nodes listed as holding it.
+type Holding = (Version, Vec<crate::config::NodeId>);
+
 /// No-replace renames: never overwrite a file that appeared meanwhile.
 const NOREPLACE: u32 = libc::RENAME_NOREPLACE;
 
@@ -235,6 +238,68 @@ impl Repl {
         Outcome::Moved(2)
     }
 
+    /// Tells every voter that this node no longer holds the files it has
+    /// no record of (not even a tombstone) but is still listed as holding
+    /// in its own versions table (issue #2, 0x5 r3): a `VersionHolders`
+    /// without this node, per listed version, which also clears the local
+    /// table. Never for a version this node is the only holder of.
+    /// Returns how many announcements were sent.
+    pub(crate) fn drop_holdings_without_record(&self) -> usize {
+        if self.rebuilding.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let me = self.me;
+        let listed: Vec<(FileId, Vec<Holding>)> = {
+            let table = self.locks.versions();
+            let t = super::core::lock(&table);
+            t.files()
+                .filter_map(|(f, i)| {
+                    let mut out = Vec::new();
+                    if let Some(l) = i.latest.filter(|_| i.holders.contains(&me)) {
+                        out.push((l, i.holders.clone()));
+                    }
+                    if let Some(c) = i.committed.filter(|_| i.committed_holders.contains(&me)) {
+                        if out.iter().all(|(v, _)| *v != c) {
+                            out.push((c, i.committed_holders.clone()));
+                        }
+                    }
+                    (!out.is_empty()).then_some((*f, out))
+                })
+                .collect()
+        };
+        let gone: Vec<_> = {
+            let mut st = self.state();
+            let st = &mut *st;
+            listed
+                .into_iter()
+                .filter(|(f, _)| !st.index.has_record(f))
+                .inspect(|(f, _)| {
+                    for ((id, _), h) in st.holders.iter_mut() {
+                        if id == f {
+                            h.remove(&me);
+                        }
+                    }
+                })
+                .collect()
+        };
+        let mut sent = 0;
+        for (file, versions) in gone {
+            for (version, holders) in versions {
+                let rest: Vec<_> = holders.into_iter().filter(|h| *h != me).collect();
+                if rest.is_empty() {
+                    continue; // the last holder stays
+                }
+                log::info!(
+                    "replication: no record of {file} here; no longer a holder of version {}",
+                    fmt(version)
+                );
+                self.announce_holders(file, version, rest);
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     fn after_move(&self, from: &[u8], moved: Option<&rustix::fs::Stat>, to: &[u8]) {
         self.invalidate_entry(from);
         self.invalidate_entry(to);
@@ -246,9 +311,10 @@ fn fmt(v: Version) -> String {
     format!("seq {} node {} disk {}", v.seq, v.node, v.disk)
 }
 
-/// Runs [`Repl::place_winners`] while the node is caught up: at the start,
+/// Runs [`Repl::drop_holdings_without_record`] and
+/// [`Repl::place_winners`] while the node is caught up: at the start,
 /// whenever a peer's namespace entry was applied, and again after a pass
-/// that left something for later.
+/// that left something for later (and after records were dropped).
 pub(crate) fn placement_loop(weak: Weak<Repl>) {
     let mut seen = u64::MAX;
     let mut retry = false;
@@ -278,6 +344,7 @@ pub(crate) fn placement_loop(weak: Weak<Repl>) {
             continue;
         }
         seen = gen;
+        r.drop_holdings_without_record();
         let pass = r.place_winners(&mut logged);
         drop(r);
         if pass.deferred > 0 {

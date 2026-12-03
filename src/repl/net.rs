@@ -315,7 +315,7 @@ impl Repl {
         }
     }
 
-    fn on_ack(&self, peer: NodeId, seq: u64) {
+    pub(crate) fn on_ack(&self, peer: NodeId, seq: u64) {
         let mut announce = Vec::new();
         {
             let mut st = self.state();
@@ -329,8 +329,18 @@ impl Repl {
             );
             let peers: Vec<NodeId> = st.journal.peers().collect();
             for (s, id, v) in done {
+                // This node holds what it journaled while it has a record
+                // of the file (`holders` is not kept over a restart, so add
+                // it again); without one it no longer does, and the set
+                // sent without it says so (see `on_holders_from`).
+                let here = st.index.has_record(&id);
                 let h = st.holders.entry((id, v)).or_default();
-                if h.insert(peer) {
+                let me_changed = if here {
+                    h.insert(self.me)
+                } else {
+                    h.remove(&self.me)
+                };
+                if h.insert(peer) || me_changed {
                     announce.push((id, v, h.iter().copied().collect::<Vec<_>>()));
                 }
                 if peers.iter().all(|p| h.contains(p)) {

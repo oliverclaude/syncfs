@@ -824,7 +824,7 @@ impl Inner {
                 file,
                 version,
                 holders,
-            } => lock(&self.versions).on_holders(file, version, &holders),
+            } => lock(&self.versions).on_holders_from(from, file, version, &holders),
             // Requester side.
             Message::LockGrant {
                 req,

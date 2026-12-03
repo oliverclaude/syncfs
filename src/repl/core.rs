@@ -122,8 +122,11 @@ impl State {
     /// (see [`Index::take_dropped`](super::files::Index::take_dropped)):
     /// their unsent changes and their sessions. Nothing can send or end
     /// them for a file without a record (#27).
-    pub(crate) fn settle_dropped(&mut self) {
-        for id in self.index.take_dropped() {
+    /// Returns how many records were dropped.
+    pub(crate) fn settle_dropped(&mut self) -> usize {
+        let dropped = self.index.take_dropped();
+        let n = dropped.len();
+        for id in dropped {
             if self.dirty.has(&id) {
                 super::trace::marks("cleared", id, None, None, "record dropped");
                 self.dirty.forget(id);
@@ -133,6 +136,7 @@ impl State {
                 self.window_drop.insert(id);
             }
         }
+        n
     }
 }
 
@@ -1200,7 +1204,10 @@ impl Repl {
     /// Changes for the next flush.
     fn batch(&self) -> Batch {
         let mut st = self.state();
-        st.settle_dropped();
+        if st.settle_dropped() > 0 {
+            // This node may still be listed as holding them.
+            self.placement_gen.fetch_add(1, Ordering::SeqCst);
+        }
         // Long sessions: send what they changed so far now and then.
         let now = Instant::now();
         let due: Vec<FileId> = st

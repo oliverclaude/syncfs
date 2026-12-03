@@ -1890,4 +1890,66 @@ mod tests {
         assert_eq!(read(&h, &side), None);
         assert_eq!(h.repl.state().index.get(b"f"), Some(y));
     }
+    fn table_info(h: &Harness, f: FileId) -> crate::net::wire::VersionInfo {
+        let t = h.repl.locks.versions();
+        let t = crate::repl::core::lock(&t);
+        t.get(&f).cloned().unwrap_or_default()
+    }
+
+    fn table_holders(h: &Harness, f: FileId, v: Version, holders: &[crate::config::NodeId]) {
+        let t = h.repl.locks.versions();
+        crate::repl::core::lock(&t).on_holders(f, v, holders);
+    }
+
+    /// 0x5 r3 shape (n1/n2): this node (1) has no record of the file but
+    /// is still a holder and committed holder of its version. It drops
+    /// itself, locally and for the voters, and only itself.
+    #[test]
+    fn a_node_without_a_record_stops_being_a_holder() {
+        let h = start();
+        let x = FileId([0xfa; 16]);
+        let v = ver_at(4, 3, 3);
+        table_holders(&h, x, v, &[1, 2, 3]);
+        assert_eq!(table_info(&h, x).committed_holders, [1, 2, 3]);
+        assert_eq!(h.repl.drop_holdings_without_record(), 1);
+        let i = table_info(&h, x);
+        assert_eq!(i.holders, [2, 3]);
+        assert_eq!(i.committed_holders, [2, 3]);
+        assert_eq!(i.committed, Some(v));
+        assert_eq!(h.repl.drop_holdings_without_record(), 0, "done once");
+    }
+
+    /// The only holder, or a node that still has a record (a live file or
+    /// a tombstone), stays a holder.
+    #[test]
+    fn a_holder_with_a_record_or_alone_stays() {
+        let h = start();
+        let alone = FileId([0xa1; 16]);
+        table_holders(&h, alone, ver_at(2, 1, 1), &[1]);
+        let live = FileId([0xa2; 16]);
+        put(&h, b"f", live, Some(ver_at(3, 1, 1)), b"x\n");
+        table_holders(&h, live, ver_at(3, 1, 1), &[1, 2]);
+        let buried = FileId([0xa3; 16]);
+        h.repl.state().index.bury(buried, ver_at(5, 2, 2));
+        table_holders(&h, buried, ver_at(5, 2, 2), &[1, 2]);
+        assert_eq!(h.repl.drop_holdings_without_record(), 0);
+        assert_eq!(table_info(&h, alone).committed_holders, [1]);
+        assert_eq!(table_info(&h, live).holders, [1, 2]);
+        assert_eq!(table_info(&h, buried).holders, [1, 2]);
+    }
+
+    /// After a restart `holders` is empty while `awaiting` is rebuilt: an
+    /// acknowledgement must still announce this node (it has the file),
+    /// or voters would read the set as this node dropping its copy.
+    #[test]
+    fn an_ack_after_a_restart_still_announces_this_node() {
+        let h = start();
+        let x = FileId([0xb1; 16]);
+        let v = ver_at(6, 1, 1);
+        put(&h, b"f", x, Some(v), b"x\n");
+        table_holders(&h, x, v, &[1]);
+        h.repl.state().awaiting.insert(1, (x, v));
+        h.repl.on_ack(2, 1);
+        assert_eq!(table_info(&h, x).holders, [1, 2]);
+    }
 }
