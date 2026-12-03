@@ -1098,4 +1098,28 @@ mod tests {
             "already-done rename must not be compensated: {entries:?}"
         );
     }
+    /// Unlinking one of two hard links journals a Remove that is not the
+    /// last link; unlinking the other then is.
+    #[test]
+    fn remove_says_whether_it_was_the_last_link() {
+        let h = start();
+        create_and_confirm(&h, b"f", b"hello");
+        let id = h.repl().state().index.get(b"f").unwrap();
+        std::fs::hard_link(h.backing_path().join("f"), h.backing_path().join("g")).unwrap();
+        h.repl().state().index.insert(b"g", id);
+        h.repl().prepare_remove(b"f".to_vec(), false).unwrap();
+        h.repl().clear_inflight().unwrap();
+        h.repl().prepare_remove(b"g".to_vec(), false).unwrap();
+        h.repl().clear_inflight().unwrap();
+        let flags: Vec<(Vec<u8>, bool)> = journal_entries(&h)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Remove {
+                    path, last_link, ..
+                } => Some((path, last_link)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![(b"f".to_vec(), false), (b"g".to_vec(), true)]);
+    }
 }

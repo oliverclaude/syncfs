@@ -88,6 +88,54 @@ impl Repl {
         }
     }
 
+    /// The origin removed the last link of `id` (at `path` there): every
+    /// path of `id` here goes, FileId conflict copies included (issue #2,
+    /// 0x5 r3), and `path` itself if no file here is indexed there. A
+    /// file of another FileId at `path` stays. The caller holds `id`.
+    fn remove_every_link(&self, id: FileId, path: &[u8]) -> Applied {
+        let (mut paths, known) = {
+            let st = self.state();
+            let paths = st
+                .index
+                .rec(&id)
+                .map(|r| r.paths.clone())
+                .unwrap_or_default();
+            (paths, st.index.get(path))
+        };
+        if known.is_none() && !paths.iter().any(|p| p == path) {
+            paths.push(path.to_vec());
+        }
+        let mut removed = false;
+        for p in &paths {
+            match self.backing.remove(p, false) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(skip(e)),
+            }
+            self.invalidate_entry(p);
+            if p.as_slice() != path {
+                log::info!(
+                    "replication: {id} was removed at {}; removing its link {} too",
+                    String::from_utf8_lossy(path),
+                    String::from_utf8_lossy(p)
+                );
+            }
+        }
+        let mut st = self.state();
+        for p in &paths {
+            if st.index.get(p) == Some(id) {
+                st.index.remove_path(p);
+                removed = true;
+            }
+        }
+        if st.index.rec(&id).is_none() {
+            st.dirty.forget(id);
+        }
+        drop(st);
+        self.cv.notify_all();
+        Ok(removed)
+    }
+
     fn discard(&self, origin: NodeId, file: FileId, version: Version) {
         // Fire and forget: the answer has no listener.
         self.net.send(
@@ -193,6 +241,16 @@ impl Repl {
                 }
                 self.remove_local(*id, *version, lineage).map_err(skip)?;
                 Ok(true)
+            }
+            Entry::Remove {
+                id: Some(id),
+                path,
+                dir: false,
+                last_link: true,
+                ..
+            } => {
+                let _g = self.hold(*id);
+                self.remove_every_link(*id, path)
             }
             Entry::Remove { id, path, dir, .. } => {
                 let known = self.state().index.get(path);
@@ -1733,5 +1791,103 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(read(&h, b"w").as_deref(), Some(&b"greater\n"[..]));
+    }
+
+    fn unversioned_remove(id: FileId, path: &[u8], last_link: bool) -> Entry {
+        Entry::Remove {
+            id: Some(id),
+            path: path.to_vec(),
+            dir: false,
+            version: None,
+            lineage: Vec::new(),
+            last_link,
+        }
+    }
+
+    /// 0x5 r3 shape (n3): the FileId lives only in its FileId conflict
+    /// copy here; the origin removed its last link at the live path. The
+    /// copy goes too, and the record with it.
+    #[test]
+    fn last_link_remove_follows_the_fileid_into_its_conflict_copy() {
+        let h = start();
+        let x = FileId([0xfa; 16]);
+        let side = conflict(b"a/f3", x);
+        put(&h, &side, x, Some(ver_at(4, 3, 3)), b"sidecar\n");
+        let applied = h.repl.apply(1, 1, &unversioned_remove(x, b"a/f3", true));
+        assert!(matches!(applied, Ok(true)));
+        assert_eq!(read(&h, &side), None, "the conflict copy must go");
+        let st = h.repl.state();
+        assert_eq!(st.index.get(&side), None);
+        assert!(st.index.rec(&x).is_none(), "no record is left");
+    }
+
+    /// The origin removed the last link at the live path; here the file
+    /// also has a FileId conflict copy link: both go. Another FileId at
+    /// an unrelated path stays.
+    #[test]
+    fn last_link_remove_takes_every_path_of_the_fileid() {
+        let h = start();
+        let x = FileId([0xe1; 16]);
+        let other = FileId([0xe2; 16]);
+        put(&h, b"f", x, Some(ver_at(2, 1, 1)), b"x\n");
+        let side = conflict(b"f", x);
+        std::fs::hard_link(
+            h.backing.path().join("f"),
+            h.backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
+        )
+        .unwrap();
+        h.repl.state().index.insert(&side, x);
+        put(&h, b"g", other, Some(ver_at(1, 1, 1)), b"other\n");
+        assert!(matches!(
+            h.repl.apply(2, 2, &unversioned_remove(x, b"f", true)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f"), None);
+        assert_eq!(read(&h, &side), None);
+        assert_eq!(read(&h, b"g").as_deref(), Some(&b"other\n"[..]));
+        let st = h.repl.state();
+        assert!(st.index.rec(&x).is_none());
+        assert_eq!(st.index.get(b"g"), Some(other));
+    }
+
+    /// Removing one of several hard links (not the last): only that path
+    /// goes; the other link keeps the file and its record on this peer.
+    #[test]
+    fn non_last_link_remove_keeps_the_other_links() {
+        let h = start();
+        let x = FileId([0xd1; 16]);
+        put(&h, b"f", x, Some(ver_at(3, 1, 1)), b"shared\n");
+        std::fs::hard_link(h.backing.path().join("f"), h.backing.path().join("h")).unwrap();
+        h.repl.state().index.insert(b"h", x);
+        assert!(matches!(
+            h.repl.apply(2, 2, &unversioned_remove(x, b"f", false)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f"), None);
+        assert_eq!(read(&h, b"h").as_deref(), Some(&b"shared\n"[..]));
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"h"), Some(x));
+        assert_eq!(st.index.version(&x), Some(ver_at(3, 1, 1)));
+    }
+
+    /// A last-link Remove whose path names another FileId here leaves
+    /// that file alone (it still removes the FileId's own paths).
+    #[test]
+    fn last_link_remove_leaves_another_file_at_the_path() {
+        let h = start();
+        let x = FileId([0xc1; 16]);
+        let y = FileId([0xc2; 16]);
+        let side = conflict(b"f", x);
+        put(&h, b"f", y, Some(ver_at(5, 2, 2)), b"winner\n");
+        put(&h, &side, x, Some(ver_at(1, 1, 1)), b"loser\n");
+        assert!(matches!(
+            h.repl.apply(1, 1, &unversioned_remove(x, b"f", true)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f").as_deref(), Some(&b"winner\n"[..]));
+        assert_eq!(read(&h, &side), None);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(y));
     }
 }
