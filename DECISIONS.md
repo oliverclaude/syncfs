@@ -18,6 +18,53 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-03 — Locks: always clear locked_here on lease lapse (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), journal
+lag after the 875105f official soak (0x2 r1 and the hundreds-unacked
+shape): a lease lapsed while `acquire_content` / `ensure_fresh` was
+still running, so there was no matching write session.
+`on_lease_lapsed` returned early, `drop_held` had already removed the
+hold, and the later FUSE `release_ref` found the key not held and
+skipped `session_closed`. `locked_here` stayed set, `open_sessions`
+was 0, and a peer Data retried on "the file is locked here" until
+healing timed out.
+
+**Options** (from the diagnosis; 2–4 were not chosen and are not
+implemented here):
+
+1. Always clear `locked_here` on lapse, even when there is no matching
+   write session (and pass a FileId to the callback when version is
+   missing). Keep the existing no-journal + suspect path when a write
+   session does match. Tradeoff: a local op still in `ensure_fresh`
+   can race with peer apply after the exclusive lease is already gone
+   (arguably correct). Must not underflow a live refcount if another
+   reference still holds a real lock.
+2. Do not `drop_held` until the last FUSE release, but still close a
+   matching write session on lapse (partial revert of `drop_held`).
+   Tradeoff: apply stays blocked until FUSE actually releases; a stuck
+   fd never clears `locked_here`. Risk of reawakening "renewals kept
+   alive" if lapsed holds remain in the table and get renewed.
+3. If `release_ref` finds the key is not held (post-`drop_held`), still
+   `session_closed` for that path's FileId when `locked_here` is set.
+   Tradeoff: needs a reliable FileId after the hold is gone; easy to
+   double-close if lapse already decremented a write session, or to
+   close the wrong id if the path was rebound.
+4. Teach `apply` not to wait on `locked_here` unless the lock manager
+   still holds the file (treat a lapsed/missing hold as stale).
+   Tradeoff: does not fix the leaked counter; a wrong "is it held?"
+   check would apply under a live local session. `in_sync` would still
+   ignore the leak unless that is also changed.
+
+**Choice.** Option 1, chosen by Claude. Lapse decrements `locked_here`
+once for the FileId (saturating; a second close after `drop_held` or
+settle is a no-op). A live holder's remaining count is left in place.
+The callback receives the FileId even when the hold has no version
+yet. Write-session lapse is unchanged (no journal, suspect, keep the
+un-journaled `begin_change` version).
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
 ## 2026-12-03 — Locks: close a leftover write session when the lock goes away (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), leftover
