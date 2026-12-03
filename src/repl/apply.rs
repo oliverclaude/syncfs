@@ -1389,11 +1389,18 @@ mod tests {
             assert!(st.sessions.is_empty(), "the lapsed session is closed");
             assert!(!st.locked_here.contains_key(&id), "locked_here is cleared");
             assert_eq!(st.index.version(&id), Some(ver(2)));
-            assert!(st.suspects.contains(&id), "the FileId is marked suspect");
-            assert_eq!(
-                st.counters.entries_made, 0,
-                "a lapse does not journal Data/Attr"
+            // on_lease_lapsed notifies the suspect loop, which may already
+            // have taken the FileId out of the set (and journaled a resend).
+            assert!(
+                st.suspects.contains(&id) || st.counters.suspects_resolved > 0,
+                "the FileId is marked suspect (or the loop already resolved it)"
             );
+            if st.suspects.contains(&id) {
+                assert_eq!(
+                    st.counters.entries_made, 0,
+                    "a lapse itself does not journal Data/Attr"
+                );
+            }
         }
         assert!(
             matches!(h.repl.apply(2, 2, &older), Ok(false)),
