@@ -333,7 +333,43 @@ impl Repl {
                     }
                 }
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
-                self.backing.rename(&src, to, *flags).map_err(skip)?;
+                if let Err(e) = self.backing.rename(&src, to, *flags) {
+                    // The FileId is indexed here but its file is missing
+                    // (a stale record): the move cannot happen, but the
+                    // record can still be moved to `to`, so a later Data
+                    // for it copies there. Only if `to` is free (issue #2,
+                    // 0x4 r1).
+                    let stale = known.filter(|id| {
+                        let st = self.state();
+                        st.index.has_record(id) && st.index.tombstone(id).is_none()
+                    });
+                    if let (true, Some(id)) = (
+                        e.kind() == io::ErrorKind::NotFound
+                            && *flags & libc::RENAME_EXCHANGE == 0
+                            && !self.backing.exists(&src),
+                        stale,
+                    ) {
+                        let indexed = self.state().index.get(to);
+                        let taken = indexed.is_some_and(|k| k != id)
+                            || (indexed.is_none() && self.backing.exists(to));
+                        if taken {
+                            log::info!(
+                                "replication: not moving the record of {id}: {} is another file here",
+                                String::from_utf8_lossy(to)
+                            );
+                        } else {
+                            self.state().index.rename(&src, to);
+                            log::info!(
+                                "replication: {} of {id} is missing here; its record now names {}",
+                                String::from_utf8_lossy(&src),
+                                String::from_utf8_lossy(to)
+                            );
+                            self.cv.notify_all();
+                            return Ok(true);
+                        }
+                    }
+                    return Err(skip(e));
+                }
                 self.invalidate_entry(&src);
                 self.invalidate_entry(to);
                 // The kernel may still reach both files under their old
@@ -2107,5 +2143,81 @@ mod tests {
             b"unrecorded\n"
         );
         assert_eq!(h.repl.state().index.get(b"g"), None);
+    }
+
+    fn rename_entry(id: FileId, from: &[u8], to: &[u8]) -> Entry {
+        Entry::Rename {
+            id: Some(id),
+            from: from.to_vec(),
+            to: to.to_vec(),
+            flags: 0,
+        }
+    }
+
+    /// 0x4 r1, option 2: n3 had FileId 61680b0a recorded at c/f1 with no
+    /// file there. n2's Rename c/f1 -> f3 (entry 3170) was skipped with
+    /// ENOENT and the record stayed at c/f1. The record must move to f3
+    /// when f3 is free.
+    #[test]
+    fn rename_of_a_stale_record_moves_it_to_a_free_path() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"c/f1", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        let st = h.repl.state();
+        assert_eq!(
+            st.index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"f3".to_vec())
+        );
+        assert_eq!(st.index.get(b"c/f1"), None);
+        assert_eq!(st.index.version(&id), Some(ver(1)));
+    }
+
+    /// Option 2 guard: `to` holds another file (here unindexed): the
+    /// record stays, current behaviour (skip).
+    #[test]
+    fn rename_of_a_stale_record_leaves_a_busy_target_untouched() {
+        let h = start();
+        let id = FileId([0x62; 16]);
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        std::fs::write(h.backing.path().join("f3"), b"other\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"c/f1", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(skipped_enoent(&r), "{}", show(&r));
+        let st = h.repl.state();
+        assert_eq!(
+            st.index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"c/f1".to_vec())
+        );
+        drop(st);
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f3")).unwrap(),
+            b"other\n"
+        );
+    }
+
+    /// Option 2 guard: the source file exists, but the Rename fails ENOENT
+    /// because the target's parent directory is missing: nothing moves.
+    #[test]
+    fn rename_enoent_with_the_source_present_does_not_move_the_record() {
+        let h = start();
+        let id = FileId([0x63; 16]);
+        put(&h, b"f", id, Some(ver(1)), b"here\n");
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"f", b"nodir/g"));
+        assert!(skipped_enoent(&r), "{}", show(&r));
+        assert_eq!(
+            h.repl.state().index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"f".to_vec())
+        );
     }
 }
