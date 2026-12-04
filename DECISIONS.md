@@ -18,6 +18,33 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-04 — Replication: stale records with a missing file: move the record on a skipped Rename, copy on Data, live repair (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), the
+0x4 r1 group A gap at b80c210. n3 had FileId 61680b0a recorded at the
+missing c/f1 (version seq 1 node 3). n2's Rename c/f1 -> f3 (entry 3170)
+was skipped with ENOENT, and the following Data (path f3, seq 2-4) was
+skipped too, because the record was not "unknown here".
+
+**Options** recorded in the 12:00 SAST trace:
+
+1. `apply_data`: "no base" also covers a record with no tombstone whose
+   backing file at `path_of` is missing; bind to the hint if it is free,
+   then `copy_whole`, with the same busy-path guard.
+2. `apply_rename`: if `backing.rename` fails ENOENT but this FileId is
+   indexed (even at a missing path), rebind the index to `to` when `to`
+   is free; otherwise keep the current behaviour and log.
+3. A bounded live repair loop that finds index records with no tombstone
+   whose backing file is missing and fetches them from a VersionInfo
+   holder; skip anything locked here or in a session, and log.
+
+**Choice.** Options 2 + 1 + 3, in that order, chosen by Claude (4 Dec,
+12:39 SAST). Options 2 and 1 are implemented. Option 3 is stopped on a
+design fork: how the repair tells a stale record (fetch it) from a file
+deleted here without a record (do not bring it back).
+
+Decided, not yet merged.
+
 ## 2026-12-04 — Replication: Data for a FileId unknown here copies the whole file if the path is free (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), group A
