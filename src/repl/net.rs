@@ -79,6 +79,13 @@ pub(crate) fn start(repl: &Arc<Repl>) {
             .spawn(move || super::place::placement_loop(weak))
             .expect("spawning the placement checker"),
     );
+    let weak = Arc::downgrade(repl);
+    threads.push(
+        std::thread::Builder::new()
+            .name("syncfs-repl-repair".into())
+            .spawn(move || super::repair::repair_loop(weak))
+            .expect("spawning the stale-record repair"),
+    );
 }
 
 /// What a send loop last gossiped: the session, when, and the positions.

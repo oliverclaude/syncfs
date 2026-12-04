@@ -18,6 +18,35 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-04 — Replication: live repair of a stale record only when a holder's committed version is newer (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), option 3
+of the 0x4 r1 gap (see the entry below). A live repair that fetches every
+index record with no tombstone whose backing file is missing cannot tell
+a stale record from a file deleted here without a record.
+
+**Options** recorded in the 12:49 SAST note:
+
+- A. Repair from a connected VersionInfo holder via `copy_from`; honour
+  `remote.removed`. Accepts resurrecting a delete this node made without
+  recording it, the same policy as the unclean-stop compare.
+- B. More conservative: repair only if an extra signal says the file was
+  not deleted here.
+- C. Limit the repair to records left stale by a failed copy or a skipped
+  Rename here, recording that event in new state.
+
+**Choice.** Repair option B, chosen by Claude (4 Dec, 13:23 SAST): a
+bounded live repair loop (condition-variable `wait_timeout`, no busy
+rescan) fetches through `copy_from` from a connected holder of the
+committed version only when that committed version is newer than the
+local record's version (seq, then node, then disk). Equal, older or
+unknown versions: leave it and log once. Skip anything locked here, in a
+session, or being written by replication; keep the busy-path guards. The
+unclean-stop compare is not changed; Claude is still deciding that
+separately.
+
+Decided, not yet merged.
+
 ## 2026-12-04 — Replication: stale records with a missing file: move the record on a skipped Rename, copy on Data, live repair (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), the

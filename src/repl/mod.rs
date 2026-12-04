@@ -24,6 +24,7 @@ pub mod rejoin;
 pub mod relay;
 #[cfg(test)]
 mod relay_model;
+pub mod repair;
 pub mod store;
 pub mod trace;
 pub mod version;
