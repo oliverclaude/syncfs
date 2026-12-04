@@ -529,6 +529,42 @@ impl Repl {
                 return r;
             }
         }
+        // A record without a tombstone whose file is missing at its
+        // indexed path (`path_of`) has no base either, even with a version:
+        // the dirty pull would open that missing file and skip. The entry's
+        // path (`hint`) is where the origin has it now. If `hint` is free
+        // (or already this FileId's), move the record there and copy the
+        // whole file; otherwise keep the current behaviour and log (issue
+        // #2, 0x4 r1: n3's record at the missing c/f1, Data path f3).
+        let stale_record = !unknown_here && {
+            let st = self.state();
+            st.index.tombstone(&id).is_none()
+                && st.index.has_record(&id)
+                && st
+                    .index
+                    .path_of(&id)
+                    .is_some_and(|p| !self.backing.exists(p))
+        };
+        if stale_record {
+            let indexed = self.state().index.get(hint);
+            let taken = indexed.is_some_and(|k| k != id)
+                || (indexed.is_none() && self.backing.exists(hint));
+            if taken {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(hint)
+                );
+            } else {
+                if path.as_slice() != hint {
+                    self.state().index.rename(&path, hint);
+                }
+                let r = self.copy_whole(origin, id, version, true);
+                if session_final {
+                    self.discard(origin, id, version);
+                }
+                return r;
+            }
+        }
         if !self.has_base(&id, version, lineage) {
             self.bind(id, &path);
             let r = self.copy_whole(origin, id, version, true);
@@ -2218,6 +2254,102 @@ mod tests {
         assert_eq!(
             h.repl.state().index.path_of(&id).map(<[u8]>::to_vec),
             Some(b"f".to_vec())
+        );
+    }
+
+    /// Data entry for `id` at `path` with version seq `seq` node 2 and the
+    /// lineage [seq 1 node 3] (the 0x4 r1 shape: n3 had seq 1 node 3).
+    fn data_from_node2(id: FileId, path: &[u8], seq: u64) -> Entry {
+        Entry::Data {
+            id,
+            path: path.to_vec(),
+            version: Version {
+                seq,
+                node: 2,
+                disk: 2,
+            },
+            size: 42848,
+            attrs: Attrs::default(),
+            lineage: vec![Version {
+                seq: 1,
+                node: 3,
+                disk: 3,
+            }],
+        }
+    }
+
+    /// Sets up n3 of 0x4 r1: FileId recorded at c/f1, version seq 1, no
+    /// file at c/f1.
+    fn stale_record_at_c_f1(h: &Harness, id: FileId) {
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        let mut st = h.repl.state();
+        st.index.insert(b"c/f1", id);
+        st.index.take_version(
+            id,
+            Version {
+                seq: 1,
+                node: 3,
+                disk: 3,
+            },
+            &[],
+        );
+    }
+
+    fn index_path(h: &Harness, id: FileId) -> Option<Vec<u8>> {
+        h.repl.state().index.path_of(&id).map(<[u8]>::to_vec)
+    }
+
+    /// 0x4 r1 reproduction: n2's Rename c/f1 -> f3 (entry 3170) is skipped
+    /// on b80c210 but now moves the record; the following Data (path f3,
+    /// seq 2 node 2) must then copy the whole file to f3, not be skipped.
+    #[test]
+    fn stale_record_rename_then_data_copies_to_the_new_path() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        stale_record_at_c_f1(&h, id);
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(matches!(r, Ok(true)), "rename: {}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(
+            !skipped_enoent(&r),
+            "Data after the moved record must not be skipped: {}",
+            show(&r)
+        );
+        // No connected node to copy from here: retried, not skipped.
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+    }
+
+    /// Option 1 without the Rename: the record is still at the missing
+    /// c/f1 when Data with path f3 arrives. If f3 is free, the record
+    /// moves to f3 and the whole file is copied there.
+    #[test]
+    fn data_for_a_stale_record_moves_it_to_the_free_hint() {
+        let h = start();
+        let id = FileId([0x64; 16]);
+        stale_record_at_c_f1(&h, id);
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(!skipped_enoent(&r), "{}", show(&r));
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+        assert_eq!(h.repl.state().index.get(b"c/f1"), None);
+    }
+
+    /// Option 1 guard: the hint path holds another file (unindexed): the
+    /// record stays at c/f1 and the file at the hint is untouched.
+    #[test]
+    fn data_for_a_stale_record_leaves_a_busy_hint_untouched() {
+        let h = start();
+        let id = FileId([0x65; 16]);
+        stale_record_at_c_f1(&h, id);
+        std::fs::write(h.backing.path().join("f3"), b"other\n").unwrap();
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(!matches!(r, Ok(true)), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"c/f1".to_vec()));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f3")).unwrap(),
+            b"other\n"
         );
     }
 }
