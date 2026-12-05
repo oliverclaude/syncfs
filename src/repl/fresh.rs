@@ -30,6 +30,9 @@ pub(crate) enum Copy {
     Relayed,
     /// Rebuilding: the local copy is not to be trusted.
     Rebuild,
+    /// The local file is missing (a stale record, see `repair`): the
+    /// source's copy of the same version is wanted too.
+    Missing,
 }
 
 /// How a session's local copy was made fresh.
@@ -305,6 +308,7 @@ impl Repl {
             // session's writes.
             Copy::Relayed => remote.version < local,
             Copy::Rebuild => local.is_some() && remote.version <= local,
+            Copy::Missing => remote.version < local,
         };
         if older {
             // Nothing newer there (never go back to an older copy).
@@ -348,7 +352,7 @@ impl Repl {
         drop(st);
         self.flusher.flush_now()?;
         self.rebuild_file_done(&id);
-        if let (Copy::Fresh | Copy::Rebuild, Some(v)) = (how, remote.version) {
+        if let (Copy::Fresh | Copy::Rebuild | Copy::Missing, Some(v)) = (how, remote.version) {
             // This node holds that version now (durably). (A relay's copy
             // may be part of a session still writing: not announced.)
             self.announce_holders(id, v, vec![self.me, source]);

@@ -1,18 +1,20 @@
-//! Live repair of stale records (issue #2, 0x4 r1): an index record with
-//! no tombstone whose backing file is missing at every path, while a
-//! connected VersionInfo holder has a newer committed version.
+//! Live repair of stale records (issue #2, 0x4 r1, 0x2 r3): an index
+//! record with no tombstone whose backing file is missing at every path,
+//! while a connected VersionInfo holder has a committed version that is
+//! newer than, or the same as, the record's.
 //!
 //! A background loop, like the placement loop, looks for such records at
 //! the start and then at most every [`PASS_EVERY`], waiting on the
 //! condition variable in between (no busy rescan). It fetches the file
 //! through [`Repl::copy_from`] from a connected holder of the committed
-//! version only when that committed version is newer than the local
-//! record's version (seq, then node, then disk). Equal, older or unknown
-//! versions are left alone and logged once: the file may have been
-//! deleted here without a record, and an equal or older copy elsewhere is
-//! no sign that it was not. A record is skipped while its file is locked
-//! here, in a session, or being written by replication, and while
-//! something is at its path.
+//! version (never this node) when that committed version is newer than
+//! the local record's version (seq, then node, then disk), or equal to it:
+//! the file is missing at every path here, so there are no local bytes to
+//! overwrite (a record whose file exists is not a candidate, so a copy of
+//! the same version with different bytes is left alone). Older or unknown
+//! versions are left alone and logged once. A record is skipped while its
+//! file is locked here, in a session, or being written by replication,
+//! and while something is at its path.
 
 use std::collections::HashSet;
 use std::io;
@@ -34,8 +36,8 @@ const PASS_EVERY: Duration = Duration::from_millis(500);
 pub(crate) struct RepairPass {
     /// Files fetched from a holder.
     pub fetched: usize,
-    /// Records left alone: the committed version is equal, older or
-    /// unknown, or the local version is unknown.
+    /// Records left alone: the committed version is older or unknown, or
+    /// the local version is unknown.
     pub left: usize,
     /// Records skipped for now: locked, in a session, written by
     /// replication, something at the path, or no connected holder.
@@ -177,14 +179,14 @@ impl Repl {
             );
             return Done::Left;
         };
-        if committed <= local_v {
+        if committed < local_v {
             self.log_once(
                 logged,
                 id,
-                "the committed version is not newer",
+                "the committed version is older",
                 format!(
                     "replication: not repairing {id} at {}: its file is missing, but the committed \
-                     version ({}) is not newer than the local record's ({})",
+                     version ({}) is older than the local record's ({})",
                     show(path),
                     fmt(committed),
                     fmt(local_v)
@@ -227,11 +229,16 @@ impl Repl {
         }
         let mut last: Option<io::Error> = None;
         for source in sources {
-            match self.copy_from(id, source, Copy::Fresh) {
-                Ok(v) if v.is_some_and(|v| v > local_v) && self.backing.exists(path) => {
+            match self.copy_from(id, source, Copy::Missing) {
+                Ok(v) if v.is_some_and(|v| v >= local_v) && self.backing.exists(path) => {
+                    let how = if committed > local_v {
+                        "newer than"
+                    } else {
+                        "the same as"
+                    };
                     log::info!(
                         "replication: repaired {id} at {} from node {source}: committed version \
-                         ({}) is newer than the local record's ({}); now {}",
+                         ({}) is {how} the local record's ({}) and its file was missing; now {}",
                         show(path),
                         fmt(committed),
                         fmt(local_v),
@@ -240,7 +247,7 @@ impl Repl {
                     return Done::Fetched;
                 }
                 Ok(v) => log::debug!(
-                    "replication: node {source} has {:?} of {id}, not newer than the local \
+                    "replication: node {source} has {:?} of {id}, older than the local \
                      record's ({})",
                     v,
                     fmt(local_v)
@@ -483,15 +490,87 @@ mod tests {
         assert_eq!(a.repl.state().index.version(&id), Some(v(4, 2)));
     }
 
-    /// Equal committed version: left alone.
+    /// 0x2 r3 shape: local record seq 8 node 1 at the missing f-path,
+    /// committed seq 8 node 1 (equal) held by node 2, which has the bytes:
+    /// fetched (this node has no bytes to overwrite).
     #[test]
-    fn repair_leaves_an_equal_committed_version_alone() {
+    fn repair_fetches_an_equal_committed_version_when_the_file_is_missing() {
         let (a, b) = two();
         let id = FileId([0x62; 16]);
-        shape(&a, &b, id, v(4, 2), v(4, 2));
-        committed(&a, id, v(4, 2));
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        committed(&a, id, v(8, 1));
         let pass = a.repl.repair_missing(&mut Default::default());
-        assert_eq!((pass.fetched, pass.left), (0, 1), "{pass:?}");
+        assert_eq!(pass.fetched, 1, "{pass:?}");
+        assert_eq!(a_file(&a).as_deref(), Some(&b"holder bytes\n"[..]));
+        assert_eq!(a.repl.state().index.version(&id), Some(v(8, 1)));
+    }
+
+    /// Equal committed version, but no connected holder has the bytes
+    /// (node 2 answers that it does not have the file): left, nothing
+    /// invented.
+    #[test]
+    fn repair_leaves_an_equal_version_when_no_holder_has_the_bytes() {
+        let (a, b) = two();
+        let id = FileId([0x68; 16]);
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        std::fs::remove_file(b.backing.path().join("c/f1")).unwrap();
+        b.repl.state().index.remove_path(b"c/f1");
+        committed(&a, id, v(8, 1));
+        let pass = a.repl.repair_missing(&mut Default::default());
+        assert_eq!((pass.fetched, pass.skipped), (0, 1), "{pass:?}");
+        assert_eq!(a_file(&a), None);
+    }
+
+    /// Equal committed version, and this node is the only listed holder:
+    /// never fetched from itself.
+    #[test]
+    fn repair_never_fetches_an_equal_version_from_this_node() {
+        let (a, b) = two();
+        let id = FileId([0x69; 16]);
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        committed(&a, id, v(8, 1));
+        crate::repl::core::lock(&a.repl.locks.versions()).drop_holder(id, v(8, 1), 2);
+        assert_eq!(
+            crate::repl::core::lock(&a.repl.locks.versions())
+                .get(&id)
+                .unwrap()
+                .committed_holders,
+            [1]
+        );
+        let pass = a.repl.repair_missing(&mut Default::default());
+        assert_eq!((pass.fetched, pass.skipped), (0, 1), "{pass:?}");
+        assert_eq!(a_file(&a), None);
+    }
+
+    /// Equal committed version where this node DOES have bytes (same
+    /// version, different bytes: RC3): not a candidate, nothing is
+    /// overwritten.
+    #[test]
+    fn repair_leaves_an_equal_version_with_different_bytes_alone() {
+        let (a, b) = two();
+        let id = FileId([0x6a; 16]);
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        committed(&a, id, v(8, 1));
+        std::fs::write(a.backing.path().join("c/f1"), b"local bytes\n").unwrap();
+        let pass = a.repl.repair_missing(&mut Default::default());
+        assert_eq!(pass, RepairPass::default());
+        assert_eq!(a_file(&a).as_deref(), Some(&b"local bytes\n"[..]));
+        assert_eq!(
+            std::fs::read(b.backing.path().join("c/f1")).unwrap(),
+            b"holder bytes\n"
+        );
+    }
+
+    /// Equal committed version, locked here: skipped.
+    #[test]
+    fn repair_skips_an_equal_version_locked_here() {
+        let (a, b) = two();
+        let id = FileId([0x6b; 16]);
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        committed(&a, id, v(8, 1));
+        a.repl.session_opened(id);
+        let pass = a.repl.repair_missing(&mut Default::default());
+        assert_eq!((pass.fetched, pass.skipped), (0, 1), "{pass:?}");
         assert_eq!(a_file(&a), None);
     }
 
@@ -552,6 +631,24 @@ mod tests {
         let id = FileId([0x67; 16]);
         shape(&a, &b, id, v(1, 3), v(4, 2));
         committed(&a, id, v(4, 2));
+        let t = Instant::now();
+        while a_file(&a).is_none() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the background repair did not fetch the file"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(a_file(&a).as_deref(), Some(&b"holder bytes\n"[..]));
+    }
+
+    /// The background loop repairs the 0x2 r3 shape (equal version).
+    #[test]
+    fn repair_loop_fetches_an_equal_version_in_the_background() {
+        let (a, b) = two();
+        let id = FileId([0x6c; 16]);
+        shape(&a, &b, id, v(8, 1), v(8, 1));
+        committed(&a, id, v(8, 1));
         let t = Instant::now();
         while a_file(&a).is_none() {
             assert!(
