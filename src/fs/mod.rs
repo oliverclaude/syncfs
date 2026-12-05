@@ -330,9 +330,11 @@ impl<H: WriteHooks> SyncFs<H> {
             op,
             Mutation::Create { .. } | Mutation::Rename { .. } | Mutation::Remove { .. }
         );
-        if namespace {
-            self.hooks.prepare(&op)?;
-        }
+        let _ns = if namespace {
+            self.hooks.prepare(&op)?
+        } else {
+            OpGuard::none()
+        };
         match apply() {
             Ok(v) => {
                 if namespace {

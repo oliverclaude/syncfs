@@ -3,7 +3,9 @@
 //! of the tree (issue #2).
 //!
 //! Create, rename and unlink append first, `flush_now`, then issue the
-//! syscall. A failed syscall gets a compensating journal entry and an
+//! syscall. A per-node namespace turn is held from that prepare until
+//! confirm or abort, and a Drop guard releases it if the syscall panics
+//! or returns early. A failed syscall gets a compensating journal entry and an
 //! index revert; sequence numbers are never reused once durable. On
 //! unclean start, an inflight op is redone if any peer has acknowledged
 //! it, and compensated otherwise (or if redo fails). A syscall that
@@ -23,6 +25,33 @@ use super::core::Repl;
 use super::store::{decode, Table};
 
 pub const INFLIGHT_KEY: &[u8] = b"inflight";
+
+/// Held from a successful [`Repl::journal_create`],
+/// [`journal_rename`](Repl::journal_rename) or
+/// [`journal_remove`](Repl::journal_remove) until after confirm or abort.
+/// Drop gives the per-node namespace turn back, including on panic.
+pub struct NamespaceTurn {
+    repl: Option<std::sync::Arc<Repl>>,
+}
+
+impl Drop for NamespaceTurn {
+    fn drop(&mut self) {
+        if let Some(repl) = self.repl.take() {
+            repl.give_namespace_turn();
+        }
+    }
+}
+
+impl NamespaceTurn {
+    /// Move the release into a [`crate::fs::OpGuard`] so `mutate` can hold
+    /// it across the backing syscall. This value is left disarmed.
+    pub fn into_op_guard(mut self) -> crate::fs::OpGuard {
+        let Some(repl) = self.repl.take() else {
+            return crate::fs::OpGuard::none();
+        };
+        crate::fs::OpGuard::new(move || repl.give_namespace_turn())
+    }
+}
 
 /// A displaced dest kept so a compensating undelete can restore it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,7 +135,7 @@ impl Repl {
 
     /// Durable journal + index for a create, rename or unlink, before the
     /// backing syscall.
-    pub fn prepare(&self, op: &crate::fs::Mutation<'_>) -> io::Result<()> {
+    pub fn prepare(&self, op: &crate::fs::Mutation<'_>) -> io::Result<NamespaceTurn> {
         use super::core::{join, path_bytes};
         use crate::fs::Mutation;
         match *op {
@@ -148,12 +177,13 @@ impl Repl {
                 let path = join(&path_bytes(&parent.path()?), name);
                 self.journal_remove(path, is_dir)
             }
-            _ => Ok(()),
+            _ => Ok(NamespaceTurn { repl: None }),
         }
     }
 
     /// After the syscall of a namespace change [`prepare`](Self::prepare)
-    /// journaled. Hands the namespace turn on, even on error (the inflight
+    /// journaled. The caller's [`NamespaceTurn`] (or `OpGuard`) still
+    /// releases the turn, even if this returns an error (the inflight
     /// marker is then left for the next change to recover).
     pub fn confirm(&self, op: &crate::fs::Mutation<'_>) -> io::Result<()> {
         use super::core::{join, path_bytes};
@@ -161,10 +191,7 @@ impl Repl {
         let created = match *op {
             Mutation::Create { parent, name, .. } => match parent.path() {
                 Ok(p) => Some(join(&path_bytes(&p), name)),
-                Err(e) => {
-                    self.give_namespace_turn();
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             },
             _ => None,
         };
@@ -184,7 +211,7 @@ impl Repl {
     /// for a crash leftover between its journal flush and its syscall,
     /// and compensated it: the index reverted while the syscall still
     /// happened (issue #2, dc086b5 0x4 r1).
-    fn take_namespace_turn(&self) {
+    fn take_namespace_turn(&self) -> NamespaceTurn {
         let mut busy = super::core::lock(&self.namespace_turn);
         while *busy {
             busy = self
@@ -193,6 +220,13 @@ impl Repl {
                 .unwrap_or_else(|e| e.into_inner());
         }
         *busy = true;
+        drop(busy);
+        let repl = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("Repl::start puts this node in an Arc");
+        NamespaceTurn { repl: Some(repl) }
     }
 
     fn give_namespace_turn(&self) {
@@ -200,8 +234,9 @@ impl Repl {
         self.namespace_turn_cv.notify_one();
     }
 
-    /// Takes the namespace turn and journals a create; gives the turn back
-    /// if that fails (no confirm or abort follows).
+    /// Takes the namespace turn and journals a create. The returned
+    /// guard gives the turn back on drop, including if journaling fails
+    /// (no confirm or abort follows) or if the syscall panics.
     pub(crate) fn journal_create(
         &self,
         path: Vec<u8>,
@@ -209,51 +244,45 @@ impl Repl {
         attrs: Attrs,
         rdev: u64,
         target: &[u8],
-    ) -> io::Result<()> {
-        self.take_namespace_turn();
-        let r = self.prepare_create(path, kind, attrs, rdev, target);
-        if r.is_err() {
-            self.give_namespace_turn();
-        }
-        r
+    ) -> io::Result<NamespaceTurn> {
+        let turn = self.take_namespace_turn();
+        self.prepare_create(path, kind, attrs, rdev, target)?;
+        Ok(turn)
     }
 
     /// As [`journal_create`](Self::journal_create), for a rename.
-    pub(crate) fn journal_rename(&self, from: Vec<u8>, to: Vec<u8>, flags: u32) -> io::Result<()> {
-        self.take_namespace_turn();
-        let r = self.prepare_rename(from, to, flags);
-        if r.is_err() {
-            self.give_namespace_turn();
-        }
-        r
+    pub(crate) fn journal_rename(
+        &self,
+        from: Vec<u8>,
+        to: Vec<u8>,
+        flags: u32,
+    ) -> io::Result<NamespaceTurn> {
+        let turn = self.take_namespace_turn();
+        self.prepare_rename(from, to, flags)?;
+        Ok(turn)
     }
 
     /// As [`journal_create`](Self::journal_create), for an unlink or rmdir.
-    pub(crate) fn journal_remove(&self, path: Vec<u8>, dir: bool) -> io::Result<()> {
-        self.take_namespace_turn();
-        let r = self.prepare_remove(path, dir);
-        if r.is_err() {
-            self.give_namespace_turn();
-        }
-        r
+    pub(crate) fn journal_remove(&self, path: Vec<u8>, dir: bool) -> io::Result<NamespaceTurn> {
+        let turn = self.take_namespace_turn();
+        self.prepare_remove(path, dir)?;
+        Ok(turn)
     }
 
     /// The journaled change's syscall succeeded (`created`: the path of a
-    /// create, for its Attr): clear the inflight marker and give the turn.
+    /// create, for its Attr): clear the inflight marker. The caller's
+    /// [`NamespaceTurn`] still releases the turn.
     pub(crate) fn end_namespace(&self, created: Option<&[u8]>) -> io::Result<()> {
-        let r = match created {
+        match created {
             Some(p) => self.confirm_create(p).and_then(|()| self.clear_inflight()),
             None => self.clear_inflight(),
-        };
-        self.give_namespace_turn();
-        r
+        }
     }
 
-    /// The journaled change's syscall failed: compensate and give the turn.
+    /// The journaled change's syscall failed: compensate. The caller's
+    /// [`NamespaceTurn`] still releases the turn.
     pub(crate) fn abort_namespace(&self) -> io::Result<()> {
-        let r = self.compensate_inflight();
-        self.give_namespace_turn();
-        r
+        self.compensate_inflight()
     }
 
     pub fn prepare_create(
@@ -1224,20 +1253,23 @@ mod tests {
         create_and_confirm(&h, b"f", b"other");
         let id = h.repl().state().index.get(b"a").unwrap();
         let displaced = h.repl().state().index.get(b"b").unwrap();
-        h.repl()
+        let turn = h
+            .repl()
             .journal_rename(b"a".to_vec(), b"b".to_vec(), 0)
             .unwrap();
         let repl = Arc::clone(h.repl.as_ref().unwrap());
         let other = std::thread::spawn(move || {
-            repl.journal_remove(b"f".to_vec(), false).unwrap();
+            let turn = repl.journal_remove(b"f".to_vec(), false).unwrap();
             repl.backing.remove(b"f", false).unwrap();
             repl.end_namespace(None).unwrap();
+            drop(turn);
         });
         // The rename's syscall runs after the other change had time to
         // prepare (it must wait instead).
         std::thread::sleep(std::time::Duration::from_millis(300));
         h.repl().backing.rename(b"a", b"b", 0).unwrap();
         h.repl().end_namespace(None).unwrap();
+        drop(turn);
         other.join().unwrap();
         let st = h.repl().state();
         assert_eq!(st.index.get(b"b"), Some(id), "renamed FileId must name b");
@@ -1265,6 +1297,37 @@ mod tests {
         );
     }
 
+    /// A panic between prepare and confirm must release the namespace
+    /// turn: the next change on this node must not wait forever
+    /// (issue #2, chosen after a1ddddd).
+    #[test]
+    fn a_panic_between_prepare_and_confirm_does_not_block_the_next_change() {
+        let h = start();
+        create_and_confirm(&h, b"a", b"x");
+        create_and_confirm(&h, b"f", b"y");
+        let repl = Arc::clone(h.repl.as_ref().unwrap());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _turn = repl
+                .journal_rename(b"a".to_vec(), b"b".to_vec(), 0)
+                .unwrap();
+            panic!("between prepare and confirm");
+        }));
+        assert!(panicked.is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repl = Arc::clone(h.repl.as_ref().unwrap());
+        std::thread::spawn(move || {
+            let turn = repl.journal_remove(b"f".to_vec(), false).unwrap();
+            repl.backing.remove(b"f", false).unwrap();
+            repl.end_namespace(None).unwrap();
+            drop(turn);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "namespace turn was not released after a panic between prepare and confirm"
+        );
+    }
+
     /// A failed syscall's abort hands the turn on: the next change does not
     /// wait forever.
     #[test]
@@ -1272,13 +1335,16 @@ mod tests {
         let h = start();
         create_and_confirm(&h, b"a", b"x");
         create_and_confirm(&h, b"f", b"y");
-        h.repl()
+        let turn = h
+            .repl()
             .journal_rename(b"a".to_vec(), b"b".to_vec(), 0)
             .unwrap();
         h.repl().abort_namespace().unwrap();
-        h.repl().journal_remove(b"f".to_vec(), false).unwrap();
+        drop(turn);
+        let turn = h.repl().journal_remove(b"f".to_vec(), false).unwrap();
         h.repl().backing.remove(b"f", false).unwrap();
         h.repl().end_namespace(None).unwrap();
+        drop(turn);
         assert!(h.repl().state().index.get(b"a").is_some());
         assert!(h.repl().state().index.get(b"f").is_none());
         assert!(h.repl().state().inflight.is_none());

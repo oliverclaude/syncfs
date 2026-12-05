@@ -441,17 +441,21 @@ impl WriteHooks for ClusterHooks {
         self.rekey_if_rename(op);
     }
 
-    fn prepare(&self, op: &Mutation<'_>) -> Result<(), Errno> {
+    fn prepare(&self, op: &Mutation<'_>) -> Result<OpGuard, Errno> {
         if matches!(
             op,
             Mutation::Create { .. } | Mutation::Rename { .. } | Mutation::Remove { .. }
         ) {
-            self.repl.prepare(op).map_err(|e| {
-                log::error!("replication: cannot journal {op:?} before the change: {e}");
-                Errno::EIO
-            })?;
+            return self
+                .repl
+                .prepare(op)
+                .map(crate::repl::prepare::NamespaceTurn::into_op_guard)
+                .map_err(|e| {
+                    log::error!("replication: cannot journal {op:?} before the change: {e}");
+                    Errno::EIO
+                });
         }
-        Ok(())
+        Ok(OpGuard::none())
     }
 
     fn confirm(&self, op: &Mutation<'_>) -> Result<(), Errno> {

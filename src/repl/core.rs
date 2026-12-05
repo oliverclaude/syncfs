@@ -241,7 +241,7 @@ pub struct Repl {
     /// Bumped when a peer's namespace entry was applied (or skipped): the
     /// placement loop looks at the conflict copies again (see `place`).
     pub(crate) placement_gen: AtomicU64,
-    this: std::sync::OnceLock<Weak<Repl>>,
+    pub(crate) this: std::sync::OnceLock<Weak<Repl>>,
     /// Drops the kernel's cached attributes and data of a backing file.
     invalidator: std::sync::OnceLock<Invalidator>,
     entry_invalidator: std::sync::OnceLock<EntryInvalidator>,

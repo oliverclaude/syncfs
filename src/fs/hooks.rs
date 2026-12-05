@@ -234,9 +234,11 @@ pub trait WriteHooks: Send + Sync + 'static {
     fn after(&self, _op: &Mutation<'_>) {}
 
     /// Journal a namespace change durably before the backing syscall
-    /// (create, rename, unlink). Default: do nothing.
-    fn prepare(&self, _op: &Mutation<'_>) -> Result<(), Errno> {
-        Ok(())
+    /// (create, rename, unlink). The returned guard is held until after
+    /// confirm or abort: if the syscall panics or returns early, Drop
+    /// still releases the per-node namespace turn. Default: no-op.
+    fn prepare(&self, _op: &Mutation<'_>) -> Result<OpGuard, Errno> {
+        Ok(OpGuard::none())
     }
 
     /// After a successful namespace syscall: record post-syscall Attr
@@ -282,7 +284,7 @@ impl<T: WriteHooks + ?Sized> WriteHooks for std::sync::Arc<T> {
         (**self).after(op)
     }
 
-    fn prepare(&self, op: &Mutation<'_>) -> Result<(), Errno> {
+    fn prepare(&self, op: &Mutation<'_>) -> Result<OpGuard, Errno> {
         (**self).prepare(op)
     }
 
