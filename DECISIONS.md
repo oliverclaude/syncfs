@@ -18,6 +18,37 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-05 — Replication: one local namespace change at a time (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
+12-run soak at dc086b5, 0x4 r1 lost node 3's committed Rename `b/f1` ->
+`c/f0`. Node 3's other client thread unlinked `f0` at the same moment.
+The two changes take different path locks, so both ran. The unlink's
+prepare (`finish_leftover_inflight`) ran between the rename's journal
+flush and its syscall, took the live inflight marker for a crash leftover
+and compensated it: the index went back (the renamed FileId at `b/f1`, the
+displaced FileId at `c/f0`), an inverse Rename and an undelete were
+journaled, and the syscall still moved the file. Peers applied both.
+The live repair then refilled the missing `b/f1`.
+
+**Options recorded.** For the lost rename: (1) fix the index/bytes
+mismatch at the root, (2) a repair guard against refilling a path a
+committed rename vacated, (3) a change to how peers apply a Rename whose
+FileId is already at `to`. For the root cause: serialize local namespace
+changes (the inflight marker holds one change), or keep several inflight
+markers keyed by journal seq (changes the stored marker and its recovery).
+
+**Choice.** Chosen by Claude (5 Dec): option 1, not 2 or 3. Implemented as
+a per-node namespace turn. `prepare` of a Create, Rename or Remove takes
+it, and `confirm` or `abort` gives it back (as does `prepare` if it
+fails). A change on another path waits instead of compensating a live
+one. `finish_leftover_inflight` now only sees a real leftover (a crash,
+or a confirm or abort that failed). Local only: no protocol, store-format
+or peer change. Different from the unclean-stop compare's "publish reuses
+the indexed FileId" (group B (3)), which this does not touch.
+
+**Status:** decided, not yet merged (branch `bug/grokbot/#2`).
+
 ## 2026-12-05 — Replication: the live repair also fetches a missing file at the same committed version (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
