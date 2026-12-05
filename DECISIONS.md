@@ -18,6 +18,25 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). Follows
+the entry below. On 2026-12-05 Claude chose the one-at-a-time namespace
+turn over several inflight markers keyed by journal seq (the inflight
+slot holds one change; a second local Create, Rename or Remove waits
+instead of compensating a live one). Options 2 (repair guard) and 3
+(peer apply_rename) were not chosen.
+
+**Choice.** Chosen by Claude (5 Dec): keep that one-at-a-time shape, and
+add a panic-safe release guard. `journal_*` returns a `NamespaceTurn`
+whose Drop gives the turn back. `WriteHooks::prepare` returns it as an
+`OpGuard`; `mutate` holds the guard across the backing syscall and
+confirm or abort, so a panic or early return between prepare and
+confirm/abort still releases the turn. confirm and abort no longer give
+the turn themselves.
+
+**Status:** decided, not yet merged (branch `bug/grokbot/#2`).
+
 ## 2026-12-05 — Replication: one local namespace change at a time (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
