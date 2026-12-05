@@ -121,7 +121,7 @@ impl Repl {
                 target,
             } => {
                 let path = join(&path_bytes(&parent.path()?), name);
-                self.prepare_create(
+                self.journal_create(
                     path,
                     node_kind(kind),
                     intended_attrs(mode, uid, gid),
@@ -138,7 +138,7 @@ impl Repl {
             } => {
                 let from = join(&path_bytes(&parent.path()?), name);
                 let to = join(&path_bytes(&new_parent.path()?), new_name);
-                self.prepare_rename(from, to, flags)
+                self.journal_rename(from, to, flags)
             }
             Mutation::Remove {
                 parent,
@@ -146,27 +146,114 @@ impl Repl {
                 is_dir,
             } => {
                 let path = join(&path_bytes(&parent.path()?), name);
-                self.prepare_remove(path, is_dir)
+                self.journal_remove(path, is_dir)
             }
             _ => Ok(()),
         }
     }
 
+    /// After the syscall of a namespace change [`prepare`](Self::prepare)
+    /// journaled. Hands the namespace turn on, even on error (the inflight
+    /// marker is then left for the next change to recover).
     pub fn confirm(&self, op: &crate::fs::Mutation<'_>) -> io::Result<()> {
         use super::core::{join, path_bytes};
         use crate::fs::Mutation;
-        if let Mutation::Create { parent, name, .. } = *op {
-            let path = join(&path_bytes(&parent.path()?), name);
-            self.confirm_create(&path)?;
-        }
-        self.clear_inflight()
+        let created = match *op {
+            Mutation::Create { parent, name, .. } => match parent.path() {
+                Ok(p) => Some(join(&path_bytes(&p), name)),
+                Err(e) => {
+                    self.give_namespace_turn();
+                    return Err(e);
+                }
+            },
+            _ => None,
+        };
+        self.end_namespace(created.as_deref())
     }
 
     pub fn abort(&self, op: &crate::fs::Mutation<'_>) {
-        if let Err(e) = self.compensate_inflight() {
+        if let Err(e) = self.abort_namespace() {
             log::warn!("replication: cannot compensate a failed namespace change ({op:?}): {e}");
             self.state().counters.unrecorded_changes += 1;
         }
+    }
+
+    /// One local namespace change at a time, from its prepare until its
+    /// confirm or abort. Without this, a change on another path (its own
+    /// path locks do not overlap) took the first change's live inflight
+    /// for a crash leftover between its journal flush and its syscall,
+    /// and compensated it: the index reverted while the syscall still
+    /// happened (issue #2, dc086b5 0x4 r1).
+    fn take_namespace_turn(&self) {
+        let mut busy = super::core::lock(&self.namespace_turn);
+        while *busy {
+            busy = self
+                .namespace_turn_cv
+                .wait(busy)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *busy = true;
+    }
+
+    fn give_namespace_turn(&self) {
+        *super::core::lock(&self.namespace_turn) = false;
+        self.namespace_turn_cv.notify_one();
+    }
+
+    /// Takes the namespace turn and journals a create; gives the turn back
+    /// if that fails (no confirm or abort follows).
+    pub(crate) fn journal_create(
+        &self,
+        path: Vec<u8>,
+        kind: NodeKind,
+        attrs: Attrs,
+        rdev: u64,
+        target: &[u8],
+    ) -> io::Result<()> {
+        self.take_namespace_turn();
+        let r = self.prepare_create(path, kind, attrs, rdev, target);
+        if r.is_err() {
+            self.give_namespace_turn();
+        }
+        r
+    }
+
+    /// As [`journal_create`](Self::journal_create), for a rename.
+    pub(crate) fn journal_rename(&self, from: Vec<u8>, to: Vec<u8>, flags: u32) -> io::Result<()> {
+        self.take_namespace_turn();
+        let r = self.prepare_rename(from, to, flags);
+        if r.is_err() {
+            self.give_namespace_turn();
+        }
+        r
+    }
+
+    /// As [`journal_create`](Self::journal_create), for an unlink or rmdir.
+    pub(crate) fn journal_remove(&self, path: Vec<u8>, dir: bool) -> io::Result<()> {
+        self.take_namespace_turn();
+        let r = self.prepare_remove(path, dir);
+        if r.is_err() {
+            self.give_namespace_turn();
+        }
+        r
+    }
+
+    /// The journaled change's syscall succeeded (`created`: the path of a
+    /// create, for its Attr): clear the inflight marker and give the turn.
+    pub(crate) fn end_namespace(&self, created: Option<&[u8]>) -> io::Result<()> {
+        let r = match created {
+            Some(p) => self.confirm_create(p).and_then(|()| self.clear_inflight()),
+            None => self.clear_inflight(),
+        };
+        self.give_namespace_turn();
+        r
+    }
+
+    /// The journaled change's syscall failed: compensate and give the turn.
+    pub(crate) fn abort_namespace(&self) -> io::Result<()> {
+        let r = self.compensate_inflight();
+        self.give_namespace_turn();
+        r
     }
 
     pub fn prepare_create(
@@ -1121,5 +1208,79 @@ mod tests {
             })
             .collect();
         assert_eq!(flags, vec![(b"f".to_vec(), false), (b"g".to_vec(), true)]);
+    }
+
+    /// Two namespace changes on different paths overlap on one node. The
+    /// second one's prepare must not take the first one's live inflight
+    /// for a crash leftover and compensate it (issue #2, dc086b5 0x4 r1: a
+    /// concurrent Unlink reverted n3's Rename b/f1 -> c/f0 in the index
+    /// only, so b/f1's FileId stayed at a missing path and the displaced
+    /// FileId sat on the renamed bytes).
+    #[test]
+    fn a_concurrent_namespace_change_waits_for_a_live_rename() {
+        let h = start();
+        create_and_confirm(&h, b"a", b"moving");
+        create_and_confirm(&h, b"b", b"displaced");
+        create_and_confirm(&h, b"f", b"other");
+        let id = h.repl().state().index.get(b"a").unwrap();
+        let displaced = h.repl().state().index.get(b"b").unwrap();
+        h.repl()
+            .journal_rename(b"a".to_vec(), b"b".to_vec(), 0)
+            .unwrap();
+        let repl = Arc::clone(h.repl.as_ref().unwrap());
+        let other = std::thread::spawn(move || {
+            repl.journal_remove(b"f".to_vec(), false).unwrap();
+            repl.backing.remove(b"f", false).unwrap();
+            repl.end_namespace(None).unwrap();
+        });
+        // The rename's syscall runs after the other change had time to
+        // prepare (it must wait instead).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.repl().backing.rename(b"a", b"b", 0).unwrap();
+        h.repl().end_namespace(None).unwrap();
+        other.join().unwrap();
+        let st = h.repl().state();
+        assert_eq!(st.index.get(b"b"), Some(id), "renamed FileId must name b");
+        assert_eq!(st.index.get(b"a"), None, "a must be gone from the index");
+        assert!(st.index.get(b"f").is_none());
+        assert!(
+            st.index.rec(&displaced).is_none(),
+            "displaced FileId must not come back"
+        );
+        assert!(st.inflight.is_none());
+        drop(st);
+        let entries = journal_entries(&h);
+        assert!(
+            !entries.iter().any(|e| matches!(
+                e,
+                Entry::Rename { from, to, .. } if from == b"b" && to == b"a"
+            )),
+            "a live rename must not be compensated: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e, Entry::Remove { path, .. } if path == b"f")),
+            "the other change is still journaled: {entries:?}"
+        );
+    }
+
+    /// A failed syscall's abort hands the turn on: the next change does not
+    /// wait forever.
+    #[test]
+    fn abort_hands_the_namespace_turn_on() {
+        let h = start();
+        create_and_confirm(&h, b"a", b"x");
+        create_and_confirm(&h, b"f", b"y");
+        h.repl()
+            .journal_rename(b"a".to_vec(), b"b".to_vec(), 0)
+            .unwrap();
+        h.repl().abort_namespace().unwrap();
+        h.repl().journal_remove(b"f".to_vec(), false).unwrap();
+        h.repl().backing.remove(b"f", false).unwrap();
+        h.repl().end_namespace(None).unwrap();
+        assert!(h.repl().state().index.get(b"a").is_some());
+        assert!(h.repl().state().index.get(b"f").is_none());
+        assert!(h.repl().state().inflight.is_none());
     }
 }

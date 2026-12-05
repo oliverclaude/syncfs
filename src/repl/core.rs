@@ -210,6 +210,12 @@ pub struct Repl {
     /// data); others wait.
     pub(crate) busy: Mutex<HashSet<FileId>>,
     pub(crate) busy_cv: Condvar,
+    /// Taken by a local namespace change from its prepare until its
+    /// confirm or abort: `State::inflight` holds one change, so a second
+    /// one waits instead of taking the first for a crash leftover (see
+    /// `prepare`).
+    pub(crate) namespace_turn: Mutex<bool>,
+    pub(crate) namespace_turn_cv: Condvar,
     pub(crate) rpc: Mutex<HashMap<u64, std::sync::mpsc::Sender<Message>>>,
     pub(crate) next_req: AtomicU64,
     pub(crate) stop: AtomicBool,
@@ -402,6 +408,8 @@ impl Repl {
             locks,
             busy: Mutex::new(HashSet::new()),
             busy_cv: Condvar::new(),
+            namespace_turn: Mutex::new(false),
+            namespace_turn_cv: Condvar::new(),
             rpc: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             stop: AtomicBool::new(false),
