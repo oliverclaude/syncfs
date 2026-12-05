@@ -189,10 +189,10 @@ impl Repl {
         use super::core::{join, path_bytes};
         use crate::fs::Mutation;
         let created = match *op {
-            Mutation::Create { parent, name, .. } => match parent.path() {
-                Ok(p) => Some(join(&path_bytes(&p), name)),
-                Err(e) => return Err(e),
-            },
+            Mutation::Create { parent, name, .. } => {
+                let p = parent.path()?;
+                Some(join(&path_bytes(&p), name))
+            }
             _ => None,
         };
         self.end_namespace(created.as_deref())
