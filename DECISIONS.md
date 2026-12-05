@@ -18,6 +18,29 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-05 — Replication: the live repair also fetches a missing file at the same committed version (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
+12-run soak at 0505f97, 0x2 r3 left node 1 with a record of FileId
+`a864fcba…` (seq 8 node 1) at `f2` and no file there, while nodes 2 and 3
+had the file at the same version. The repair (see the entry below) only
+fetched when the holder's committed version was newer than the local
+record's, so it left the record: committed equalled local.
+
+**Choice.** Chosen by Claude (5 Dec): extend the repair so it also
+fetches when the committed version equals the local record's version,
+provided this node has no bytes for the record (its backing file is
+missing at every path) and a connected holder, never this node, has the
+bytes. Kept: skips for a file locked here, in a session, being written by
+replication, or with a busy path; an older or unknown version is left
+alone and logged once; an equal version where this node does have bytes
+is left alone, so a same-version copy with different bytes is not
+overwritten. The unclean-stop compare is not changed.
+
+No other options were recorded for this change.
+
+Decided, not yet merged.
+
 ## 2026-12-04 — Replication: live repair of a stale record only when a holder's committed version is newer (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), option 3
