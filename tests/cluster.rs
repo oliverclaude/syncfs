@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -448,6 +450,28 @@ fn daemons_99_nodes() {
 // directory before the cluster starts.
 
 const LEASE: Duration = Duration::from_secs(1);
+
+fn cpath(p: &std::path::Path) -> CString {
+    CString::new(p.as_os_str().as_bytes()).unwrap()
+}
+
+fn rename_exchange(a: &std::path::Path, b: &std::path::Path) {
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            cpath(a).as_ptr(),
+            libc::AT_FDCWD,
+            cpath(b).as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "RENAME_EXCHANGE failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
 
 fn lock_cluster(kinds: &[Kind], lock_wait: &str, files: &[&str]) -> Cluster {
     lock_cluster_with(kinds, lock_wait, |backing| {
@@ -1236,6 +1260,63 @@ fn locks_quorum_loss_is_erofs_while_reads_work() {
     eprintln!("writable {:?} after the voters came back", t.elapsed());
 }
 
+/// A lease lapse during a partition (the 0x2 r2 / 0x5 r2 pattern) must
+/// close the write session without journaling, then after the network
+/// heals the un-journaled bytes reach peers and in_sync becomes true.
+#[test]
+fn lease_lapse_during_a_partition_closes_the_session_and_replicates_after_heal() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::Mount;
+    let mut c = lock_cluster(&[Mount, Mount, Mount], "2s", &["f"]);
+    let mnt = c.node(1).mnt();
+    let mut open = open_rw(&mnt.join("f")).unwrap();
+    open.write_all(b"before-lapse\n").unwrap();
+    open.flush().unwrap();
+    open.sync_all().unwrap();
+
+    c.node(2).signal(libc::SIGSTOP);
+    c.node(3).signal(libc::SIGSTOP);
+    eventually("quorum lost", || {
+        let p = c.node(1).peers().unwrap();
+        (p["have_quorum"] == false)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still quorum"))
+    });
+    eventually("lease lapsed and session closed", || {
+        let locks = c.node(1).status("locks").unwrap();
+        let r = c.node(1).status("replication").unwrap();
+        let lapsed = locks["counters"]["lapsed"].as_u64().unwrap_or(0);
+        let sessions = r["open_sessions"].as_u64().unwrap_or(1);
+        (lapsed >= 1 && sessions == 0 && r["locked_files"] == 0)
+            .then_some(())
+            .ok_or_else(|| {
+                std::io::Error::other(format!("lapsed={lapsed} sessions={sessions} {r}"))
+            })
+    });
+    let r = c.node(1).status("replication").unwrap();
+    assert_eq!(r["open_sessions"], 0, "{r:#}");
+    assert_eq!(
+        std::fs::read(c.node(1).backing().join("f")).unwrap(),
+        b"before-lapse\n"
+    );
+
+    c.node(2).signal(libc::SIGCONT);
+    c.node(3).signal(libc::SIGCONT);
+    in_sync(&c, 1);
+    in_sync(&c, 2);
+    in_sync(&c, 3);
+    wait_same_tree(&c, 1, 2);
+    wait_same_tree(&c, 1, 3);
+    for id in 1..=3u16 {
+        assert_eq!(
+            std::fs::read(c.node(id).backing().join("f")).unwrap(),
+            b"before-lapse\n",
+            "node {id} missing bytes written before the lapse"
+        );
+    }
+}
+
 /// Every entry of a backing tree (but the hidden `.syncfs`): type, mode,
 /// size, content or target, and `user.*` xattrs.
 fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
@@ -1591,7 +1672,355 @@ fn crash_while_writing_resends_after_restart() {
     assert_eq!(r["unclean_start"], false, "{r:#}");
 }
 
-/// A change reaches a node whose origin went away before it could send it:
+/// A killed node can come back with a file still in the index but empty on
+/// disk. The peer has the bytes. A path-only comparison reports nothing to
+/// restore and the node stays in sync with the empty file (issue #2).
+#[test]
+fn restarted_node_repairs_an_empty_file_a_peer_still_has() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let body = b"content that must survive\n";
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    std::fs::write(c.node(1).mnt().join("f"), body).unwrap();
+    let b2 = c.node(2).backing();
+    wait_for("node 2 has the write", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&body[..])).then_some(())
+    });
+    c.node(2).kill();
+    // Crash window: the path is still there, the bytes are not.
+    std::fs::write(b2.join("f"), b"").unwrap();
+    c.node(2).start();
+    c.converge("node 2 back");
+    wait_for("node 2 restored the content", || {
+        (std::fs::read(c.node(2).backing().join("f")).ok().as_deref() == Some(&body[..]))
+            .then_some(())
+    });
+    let r = in_sync(&c, 2);
+    assert_eq!(r["in_sync"], true, "{r:#}");
+}
+
+/// Node 3 is behind. The origin journals a write, a peer has the bytes, then
+/// the origin's backing file is gone so a pull from the origin returns
+/// found=false. Applying that as "gone; a later entry will say" leaves node 3
+/// empty and in sync (issue #2).
+#[test]
+fn data_gone_at_the_origin_is_fetched_from_another_peer() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let gate = c.node(3).dir.join("hold-apply");
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    for n in &c.nodes {
+        if n.kind == Kind::Mount {
+            std::fs::write(n.backing().join("f"), b"initial\n").unwrap();
+        }
+    }
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    // A first change lets node 3 pass start-up rejoin before the hold.
+    std::fs::write(c.node(1).mnt().join("ready"), b"1").unwrap();
+    wait_for("node 3 has ready", || {
+        c.node(3).backing().join("ready").exists().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    let body = b"bytes still on a peer\n";
+    std::fs::write(c.node(1).mnt().join("f"), body).unwrap();
+    let b2 = c.node(2).backing();
+    wait_for("node 2 has the write", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&body[..])).then_some(())
+    });
+    // Origin index still names the file, but a pull finds nothing there.
+    std::fs::remove_file(c.node(1).backing().join("f")).unwrap();
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("node 3 fetched the content from a peer", || {
+        (std::fs::read(c.node(3).backing().join("f")).ok().as_deref() == Some(&body[..]))
+            .then_some(())
+    });
+    let r = in_sync(&c, 3);
+    assert_eq!(r["in_sync"], true, "{r:#}");
+}
+
+/// The origin writes a file, then replaces it by renaming another file
+/// over the path, which drops the old FileId's last link and leaves the
+/// origin without those bytes. A peer still holding the earlier Data
+/// must not stall on `found: false` (issue #2, path replace).
+#[test]
+fn data_replaced_by_rename_over_does_not_stall_a_peer() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let gate = c.node(3).dir.join("hold-apply");
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    for n in &c.nodes {
+        if n.kind == Kind::Mount {
+            std::fs::write(n.backing().join("f"), b"initial\n").unwrap();
+        }
+    }
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    std::fs::write(c.node(1).mnt().join("ready"), b"1").unwrap();
+    wait_for("node 3 has ready", || {
+        c.node(3).backing().join("ready").exists().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    let old = b"bytes that will be replaced\n";
+    std::fs::write(c.node(1).mnt().join("f"), old).unwrap();
+    let b2 = c.node(2).backing();
+    wait_for("node 2 has the first write", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&old[..])).then_some(())
+    });
+    let new = b"replacement content\n";
+    std::fs::write(c.node(1).mnt().join("g"), new).unwrap();
+    std::fs::rename(c.node(1).mnt().join("g"), c.node(1).mnt().join("f")).unwrap();
+    wait_for("node 2 has the replacement", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&new[..]) && !b2.join("g").exists())
+            .then_some(())
+    });
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("node 3 applied the replacement without stalling", || {
+        (std::fs::read(c.node(3).backing().join("f")).ok().as_deref() == Some(&new[..])
+            && !c.node(3).backing().join("g").exists())
+        .then_some(())
+    });
+    let r = in_sync(&c, 3);
+    assert_eq!(r["in_sync"], true, "{r:#}");
+    let log = std::fs::read_to_string(c.node(3).dir.join("log")).unwrap_or_default();
+    assert!(
+        !log.contains("no connected node has version"),
+        "peer stalled on the replaced Data:\n{log}"
+    );
+}
+
+/// Renaming over one of two hard links must not tombstone the FileId:
+/// the remaining link still has the bytes, and a peer can fetch them.
+#[test]
+fn rename_over_one_hard_link_keeps_the_other() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let gate = c.node(3).dir.join("hold-apply");
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    for n in &c.nodes {
+        if n.kind == Kind::Mount {
+            std::fs::write(n.backing().join("f"), b"initial\n").unwrap();
+        }
+    }
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    std::fs::write(c.node(1).mnt().join("ready"), b"1").unwrap();
+    wait_for("node 3 has ready", || {
+        c.node(3).backing().join("ready").exists().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    let old = b"kept on the other link\n";
+    std::fs::write(c.node(1).mnt().join("f"), old).unwrap();
+    std::fs::hard_link(c.node(1).mnt().join("f"), c.node(1).mnt().join("h")).unwrap();
+    let b2 = c.node(2).backing();
+    wait_for("node 2 has the file and the hard link", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&old[..])
+            && std::fs::read(b2.join("h")).ok().as_deref() == Some(&old[..]))
+        .then_some(())
+    });
+    let new = b"replacement at f\n";
+    std::fs::write(c.node(1).mnt().join("g"), new).unwrap();
+    std::fs::rename(c.node(1).mnt().join("g"), c.node(1).mnt().join("f")).unwrap();
+    wait_for("node 2 has f replaced and h unchanged", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&new[..])
+            && std::fs::read(b2.join("h")).ok().as_deref() == Some(&old[..]))
+        .then_some(())
+    });
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("node 3 has f replaced and h unchanged", || {
+        (std::fs::read(c.node(3).backing().join("f")).ok().as_deref() == Some(&new[..])
+            && std::fs::read(c.node(3).backing().join("h")).ok().as_deref() == Some(&old[..]))
+        .then_some(())
+    });
+    let r = in_sync(&c, 3);
+    assert_eq!(r["in_sync"], true, "{r:#}");
+    let log = std::fs::read_to_string(c.node(3).dir.join("log")).unwrap_or_default();
+    assert!(
+        !log.contains("no connected node has version"),
+        "peer stalled fetching Data still present on a remaining link:\n{log}"
+    );
+}
+
+/// RENAME_EXCHANGE swaps two paths and drops neither FileId, so a peer
+/// applying earlier Data can still fetch the bytes from the origin.
+#[test]
+fn rename_exchange_does_not_drop_either_file() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let gate = c.node(3).dir.join("hold-apply");
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    for n in &c.nodes {
+        if n.kind == Kind::Mount {
+            std::fs::write(n.backing().join("f"), b"initial-f\n").unwrap();
+            std::fs::write(n.backing().join("g"), b"initial-g\n").unwrap();
+        }
+    }
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    std::fs::write(c.node(1).mnt().join("ready"), b"1").unwrap();
+    wait_for("node 3 has ready", || {
+        c.node(3).backing().join("ready").exists().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    let a = b"content of f\n";
+    let b = b"content of g\n";
+    std::fs::write(c.node(1).mnt().join("f"), a).unwrap();
+    std::fs::write(c.node(1).mnt().join("g"), b).unwrap();
+    let b2 = c.node(2).backing();
+    wait_for("node 2 has both writes", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&a[..])
+            && std::fs::read(b2.join("g")).ok().as_deref() == Some(&b[..]))
+        .then_some(())
+    });
+    rename_exchange(&c.node(1).mnt().join("f"), &c.node(1).mnt().join("g"));
+    wait_for("node 2 has the swap", || {
+        (std::fs::read(b2.join("f")).ok().as_deref() == Some(&b[..])
+            && std::fs::read(b2.join("g")).ok().as_deref() == Some(&a[..]))
+        .then_some(())
+    });
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("node 3 has the swap", || {
+        (std::fs::read(c.node(3).backing().join("f")).ok().as_deref() == Some(&b[..])
+            && std::fs::read(c.node(3).backing().join("g")).ok().as_deref() == Some(&a[..]))
+        .then_some(())
+    });
+    let r = in_sync(&c, 3);
+    assert_eq!(r["in_sync"], true, "{r:#}");
+    let log = std::fs::read_to_string(c.node(3).dir.join("log")).unwrap_or_default();
+    assert!(
+        !log.contains("no connected node has version"),
+        "peer stalled after RENAME_EXCHANGE:\n{log}"
+    );
+}
+
+/// A session-final Data entry must make the whole file match the origin
+/// (issue #2). Dirty-block apply of a later session leaves blocks the
+/// origin did not rewrite; a stale or torn prefix would be recorded as
+/// the new version if the final entry were not verified or copied whole.
+#[test]
+fn session_final_data_repairs_stale_blocks_dirty_pull_would_miss() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+            "--block-size",
+            "4K",
+        ],
+    );
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let block = 4096usize;
+    let first = vec![0xa5u8; block * 2];
+    std::fs::write(c.node(1).mnt().join("f"), &first).unwrap();
+    wait_for("every node has the two-block file", || {
+        [1u16, 2, 3]
+            .iter()
+            .all(|n| {
+                std::fs::read(c.node(*n).backing().join("f"))
+                    .ok()
+                    .as_deref()
+                    == Some(first.as_slice())
+            })
+            .then_some(())
+    });
+    // Corrupt a block the next write will not touch.
+    let mut torn = first.clone();
+    torn[..16].copy_from_slice(&[0x11u8; 16]);
+    std::fs::write(c.node(3).backing().join("f"), &torn).unwrap();
+    let mut second = first.clone();
+    second.extend(std::iter::repeat_n(0x5au8, block));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(c.node(1).mnt().join("f"))
+            .unwrap();
+        f.write_all(&second[block * 2..]).unwrap();
+        f.sync_all().unwrap();
+    }
+    wait_for("node 2 has the appended file intact", || {
+        (std::fs::read(c.node(2).backing().join("f")).ok().as_deref() == Some(second.as_slice()))
+            .then_some(())
+    });
+    wait_for(
+        "node 3 copied the whole file, not only the new block",
+        || {
+            (std::fs::read(c.node(3).backing().join("f")).ok().as_deref()
+                == Some(second.as_slice()))
+            .then_some(())
+        },
+    );
+    for id in [1u16, 2, 3] {
+        let r = in_sync(&c, id);
+        assert_eq!(r["in_sync"], true, "node {id}: {r:#}");
+    }
+}
+
+/// A change reaches whose origin went away before it could send it:
 /// a third mount forwards it, ordered and once.
 #[test]
 fn changes_are_forwarded_when_the_origin_is_down() {
@@ -1797,10 +2226,12 @@ fn restarted_node_catches_up_before_changes() {
     wait_same_tree(&c, 1, 2);
 }
 
-/// Namespace changes whose journal entries were not flushed when the node
-/// died are found by comparing trees on restart: paths only there are
-/// sent, paths only on the peer are restored (a lost rename keeps both
-/// names).
+/// Namespace create, rename and unlink (and symlink) are journaled
+/// durably before the backing syscall, even when the periodic flusher
+/// is slowed down. A kill after those syscalls therefore still has the
+/// journal: on restart the tree is the post-change tree (the rename is
+/// not lost, so `f` is gone and `g` holds the bytes). Peers converge
+/// from the journal.
 #[test]
 fn crash_window_namespace_changes_are_reconciled() {
     require_fuse!();
@@ -1808,7 +2239,8 @@ fn crash_window_namespace_changes_are_reconciled() {
     let mut c = lock_cluster_with(&[Mount, Mount, Daemon], "5s", |b| {
         std::fs::write(b.join("f"), b"f\n").unwrap();
     });
-    // Node 1 flushes its store rarely: its next changes die with it.
+    // Slow the periodic flusher so only flush_now (journal-first) can
+    // make these entries durable before the kill.
     c.node(1).stop();
     c.node(1)
         .env
@@ -1827,30 +2259,31 @@ fn crash_window_namespace_changes_are_reconciled() {
     wait_same_tree(&c, 1, 2);
     let m2 = c.node(2).mnt();
     for m in [&m1, &m2] {
-        assert!(m.join("d2").is_dir());
+        assert!(m.join("d2").is_dir(), "{m:?}");
         assert_eq!(
             std::fs::read_link(m.join("s")).unwrap(),
             std::path::Path::new("f")
         );
-        assert_eq!(std::fs::read(m.join("f")).unwrap(), b"f\n");
+        assert!(!m.join("f").exists(), "rename was journaled, so f is gone");
         assert_eq!(std::fs::read(m.join("g")).unwrap(), b"f\n");
     }
-    let r = c.node(1).status("replication").unwrap();
-    assert_eq!(r["counters"]["reconcile_sent"], 3, "{r:#}");
-    assert_eq!(r["counters"]["reconcile_restored"], 1, "{r:#}");
 }
 
 /// A new lock holder first applies the previous holder's journal up to
 /// the head it released with. If those entries do not arrive within
 /// `freshness_timeout` while their origin is connected, the operation
-/// fails with EBUSY instead of acting on a namespace without them.
+/// fails with EBUSY instead of acting without them.
+///
+/// Namespace create/rename/unlink are now durable before the syscall,
+/// so this uses a write: session-final Data is still only flushed by
+/// the periodic flusher.
 #[test]
 fn handoff_timeout_refuses_with_ebusy() {
     require_fuse!();
     use Kind::{Daemon, Mount};
-    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
-    // Node 1 flushes its store rarely, so its journal entries are not
-    // sent (only durable entries are) while it stays connected.
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    // Node 1 flushes its store rarely, so its Data entry is not sent
+    // (only durable entries are) while it stays connected.
     c.node(1).stop();
     c.node(1)
         .env
@@ -1859,9 +2292,9 @@ fn handoff_timeout_refuses_with_ebusy() {
     c.converge("node 1 back");
     std::thread::sleep(LEASE + Duration::from_millis(100));
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
-    std::fs::create_dir(m1.join("d")).unwrap();
+    std::fs::write(m1.join("f"), b"one\n").unwrap();
     let t = Instant::now();
-    let r = std::fs::create_dir(m2.join("d"));
+    let r = std::fs::write(m2.join("f"), b"two\n");
     assert_eq!(errno(r), Some(libc::EBUSY));
     // After waiting freshness_timeout (2 s), not much longer.
     assert!(
@@ -1869,16 +2302,16 @@ fn handoff_timeout_refuses_with_ebusy() {
         "{:?}",
         t.elapsed()
     );
-    assert!(!m2.join("d").exists());
+    assert_eq!(std::fs::read(m2.join("f")).unwrap(), b"initial\n");
     let l = c.node(2).status("locks").unwrap();
     assert_eq!(l["counters"]["handoff_refused"], 1, "{l:#}");
-    // Once node 1's entries go out, the same operation sees them.
+    // Once node 1's entries go out, the same file shows the write.
     c.node(1).stop();
     c.node(1).env.clear();
     c.node(1).start();
     c.converge("node 1 flushing again");
     wait_same_tree(&c, 1, 2);
-    assert_eq!(errno(std::fs::create_dir(m2.join("d"))), Some(libc::EEXIST));
+    assert_eq!(std::fs::read(m2.join("f")).unwrap(), b"one\n");
 }
 
 /// After a reconnect, local changes wait (briefly) until the node has

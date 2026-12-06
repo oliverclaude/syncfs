@@ -270,6 +270,8 @@ struct Inner {
     retime: AtomicBool,
     renewer: Mutex<Option<std::thread::JoinHandle<()>>>,
     chain: std::sync::OnceLock<Chain>,
+    /// Called after a local hold's lease lapses and is dropped.
+    on_lapse: std::sync::OnceLock<Box<LapseFn>>,
 }
 
 /// How a node takes part in lock handoff (see [`super::handoff`]): its
@@ -282,6 +284,10 @@ pub struct Chain {
 
 /// Waits until this node applied each `(origin, head)`'s journal up to it.
 pub type WaitFn = dyn Fn(&[(NodeId, u64)]) -> Applied + Send + Sync;
+
+/// Called after a local hold's lease lapses and the hold is dropped.
+/// The FileId is passed even when the hold has no version yet.
+pub type LapseFn = dyn Fn(Option<FileId>, Option<Version>) + Send + Sync;
 
 /// What [`WaitFn`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -350,6 +356,7 @@ impl LockManager {
             retime: AtomicBool::new(false),
             renewer: Mutex::new(None),
             chain: std::sync::OnceLock::new(),
+            on_lapse: std::sync::OnceLock::new(),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         net.add_handler(
@@ -401,6 +408,11 @@ impl LockManager {
     /// Turns on lock handoff (mount nodes, once replication runs).
     pub fn set_chain(&self, chain: Chain) {
         let _ = self.inner.chain.set(chain);
+    }
+
+    /// Called when a local hold's lease lapses and the hold is dropped.
+    pub fn set_on_lapse(&self, f: Box<LapseFn>) {
+        let _ = self.inner.on_lapse.set(f);
     }
 
     /// Takes (another reference to) the write lock on `key`, waiting up to
@@ -812,7 +824,7 @@ impl Inner {
                 file,
                 version,
                 holders,
-            } => lock(&self.versions).on_holders(file, version, &holders),
+            } => lock(&self.versions).on_holders_from(from, file, version, &holders),
             // Requester side.
             Message::LockGrant {
                 req,
@@ -1335,14 +1347,28 @@ impl Inner {
         let now = Instant::now();
         let keys: Vec<Key> = st.held.keys().cloned().collect();
         let mut q = Queue::new();
+        let mut lapsed = Vec::new();
         for key in keys {
-            let req = st.req();
-            let h = st.held.get_mut(&key).expect("held");
-            if h.valid_until <= now && !h.lapsed_logged {
-                h.lapsed_logged = true;
-                log::warn!("locks: lease on {key} lapsed (no quorum renewed it)");
-                st.counters.lapsed += 1;
+            if st.held.get(&key).is_some_and(|h| h.valid_until <= now) {
+                if st.acquiring.contains(&key) {
+                    // A re-acquire is already trying to refresh this
+                    // lease: leave the hold and the write session.
+                    continue;
+                }
+                let (file, version, already) = {
+                    let h = st.held.get_mut(&key).expect("held");
+                    let already = h.lapsed_logged;
+                    h.lapsed_logged = true;
+                    (h.file, h.version, already)
+                };
+                if !already {
+                    log::warn!("locks: lease on {key} lapsed (no quorum renewed it)");
+                    st.counters.lapsed += 1;
+                }
+                lapsed.push((key, file, version));
+                continue;
             }
+            let req = st.req();
             let h = st.held.get_mut(&key).expect("held");
             let lease = self.s.lease();
             h.renewal = Some(Renewal {
@@ -1359,9 +1385,17 @@ impl Inner {
                 lease_ms: ms(lease),
             });
         }
-        let out = self.pump(&mut st, q);
+        let mut out = self.pump(&mut st, q);
+        for (key, _, _) in &lapsed {
+            out.extend(self.drop_held(&mut st, key, 0));
+        }
         drop(st);
         self.send(out);
+        if let Some(cb) = self.on_lapse.get() {
+            for (_, file, version) in lapsed {
+                cb(file, version);
+            }
+        }
     }
 
     fn render(&self) -> serde_json::Value {

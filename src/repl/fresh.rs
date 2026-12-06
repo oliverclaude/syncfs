@@ -30,6 +30,9 @@ pub(crate) enum Copy {
     Relayed,
     /// Rebuilding: the local copy is not to be trusted.
     Rebuild,
+    /// The local file is missing (a stale record, see `repair`): the
+    /// source's copy of the same version is wanted too.
+    Missing,
 }
 
 /// How a session's local copy was made fresh.
@@ -102,7 +105,7 @@ impl Repl {
 
     /// Blocks where the local file at `path` differs from `remote` (and
     /// local blocks past its end).
-    fn differing(&self, path: &[u8], remote: &RemoteFile) -> io::Result<(Ranges, u64)> {
+    pub(crate) fn differing(&self, path: &[u8], remote: &RemoteFile) -> io::Result<(Ranges, u64)> {
         let f = self.backing.open_read(path)?;
         let local_size = f.metadata()?.len();
         let mut diff = Ranges::default();
@@ -251,6 +254,22 @@ impl Repl {
         Ok(fallback)
     }
 
+    /// Whether the local file at `path` has different block hashes from
+    /// `source`'s copy of `id`.
+    pub(crate) fn content_differs(
+        &self,
+        id: FileId,
+        path: &[u8],
+        source: NodeId,
+    ) -> io::Result<bool> {
+        let remote = self.remote_hashes(source, id)?;
+        if remote.removed {
+            return Ok(false);
+        }
+        let (diff, _) = self.differing(path, &remote)?;
+        Ok(!diff.is_empty())
+    }
+
     /// Makes the local copy of `id` equal to `source`'s. Returns the
     /// version it then has.
     pub(crate) fn catch_up(&self, id: FileId, source: NodeId) -> io::Result<Option<Version>> {
@@ -289,6 +308,7 @@ impl Repl {
             // session's writes.
             Copy::Relayed => remote.version < local,
             Copy::Rebuild => local.is_some() && remote.version <= local,
+            Copy::Missing => remote.version < local,
         };
         if older {
             // Nothing newer there (never go back to an older copy).
@@ -332,7 +352,7 @@ impl Repl {
         drop(st);
         self.flusher.flush_now()?;
         self.rebuild_file_done(&id);
-        if let (Copy::Fresh | Copy::Rebuild, Some(v)) = (how, remote.version) {
+        if let (Copy::Fresh | Copy::Rebuild | Copy::Missing, Some(v)) = (how, remote.version) {
             // This node holds that version now (durably). (A relay's copy
             // may be part of a session still writing: not announced.)
             self.announce_holders(id, v, vec![self.me, source]);
@@ -479,8 +499,24 @@ pub(crate) fn suspect_loop(weak: Weak<Repl>) {
         if r.stopping() {
             return;
         }
-        let next = r.state().suspects.iter().next().copied();
-        let Some(id) = next else { return };
+        let next = {
+            let st = r.state();
+            if r.stopping() {
+                return;
+            }
+            if let Some(id) = st.suspects.iter().next().copied() {
+                Some(id)
+            } else {
+                // wait_timeout, not wait: shutdown notifies without
+                // holding `st`, so an unbounded wait can miss the wakeup
+                // and hang the join.
+                drop(r.cv.wait_timeout(st, Duration::from_millis(500)));
+                None
+            }
+        };
+        let Some(id) = next else {
+            continue;
+        };
         r.resolve_suspect(id, false);
         if r.state().suspects.contains(&id) {
             drop(r);

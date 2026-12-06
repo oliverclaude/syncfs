@@ -21,7 +21,7 @@ use crate::config::NodeId;
 use crate::net::wire::Entry;
 
 use super::journal::Record;
-use super::store::{decode, encode, Op, Table};
+use super::store::{encode, Op, Table};
 
 fn key(origin: NodeId, seq: u64) -> Vec<u8> {
     let mut k = origin.to_be_bytes().to_vec();
@@ -59,7 +59,7 @@ impl RelayLog {
             }
             let origin = NodeId::from_be_bytes([k[0], k[1]]);
             let seq = u64::from_be_bytes(k[2..].try_into().expect("8 bytes"));
-            r.entries.insert((origin, seq), decode(&v)?);
+            r.entries.insert((origin, seq), Record::decode(&v)?);
         }
         Ok(r)
     }
@@ -271,6 +271,7 @@ mod tests {
                 dir: false,
                 version: None,
                 lineage: Vec::new(),
+                last_link: false,
             },
         }
     }

@@ -1,0 +1,385 @@
+//! Winner takes the path (issue #2). Two FileIds that met at one path
+//! leave the loser at `path.syncfs-conflict-<fileid-hex>`, but nodes can
+//! disagree about which one lost (a Sideline is skipped where the loser
+//! still sits at the live path) or keep the sidecar after the live path
+//! became free. While caught up, a background pass compares every live
+//! path with the FileId conflict copies of it and moves the newest
+//! Version (seq, then node, then disk) to the live path, the other file
+//! to its own FileId conflict name. Every node does the same locally;
+//! nothing is journaled.
+//!
+//! A pair is left alone (and logged) while either file is locked here,
+//! in a session or being written by replication, while either version is
+//! unknown, and when both versions are equal; the next pass looks again.
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::Weak;
+use std::time::Duration;
+
+use crate::net::wire::{FileId, NodeKind, Version};
+
+use super::backing::kind_of;
+use super::conflict::fileid_conflict_name;
+use super::core::Repl;
+
+/// How long the loop waits between passes while something is left to
+/// retry, and at most for a wakeup otherwise.
+const PASS_EVERY: Duration = Duration::from_millis(500);
+/// How long it waits before looking again at pairs left alone only for
+/// an unknown or equal version (a Data entry, which does not wake the
+/// loop, can make a version known).
+const VERSIONS_EVERY: Duration = Duration::from_secs(10);
+
+/// What one pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pass {
+    /// Files moved.
+    pub moved: usize,
+    /// Pairs left for the next pass: locked, busy, or a move failed.
+    pub deferred: usize,
+    /// Pairs left alone for an unknown or equal version.
+    pub waiting: usize,
+}
+
+/// The live path `p` is a FileId conflict copy of, if `p` is the FileId
+/// conflict name of `id`.
+fn live_of(p: &[u8], id: FileId) -> Option<&[u8]> {
+    let suffix = fileid_conflict_name(b"", id);
+    (p.len() > suffix.len() && p.ends_with(&suffix)).then(|| &p[..p.len() - suffix.len()])
+}
+
+enum Outcome {
+    /// Already right (or the pair is gone).
+    Done,
+    Moved(usize),
+    /// Left for the next pass, for this reason.
+    Deferred(&'static str),
+    /// Left alone for an unknown or equal version, for this reason.
+    Waiting(&'static str),
+}
+
+/// A version and the nodes listed as holding it.
+type Holding = (Version, Vec<crate::config::NodeId>);
+
+/// No-replace renames: never overwrite a file that appeared meanwhile.
+const NOREPLACE: u32 = libc::RENAME_NOREPLACE;
+
+impl Repl {
+    /// One pass over the FileId conflict copies (see the module docs).
+    /// `logged`: what was logged already, so a pair that stays deferred
+    /// is logged once.
+    pub(crate) fn place_winners(&self, logged: &mut HashSet<(Vec<u8>, &'static str)>) -> Pass {
+        let pairs: Vec<(Vec<u8>, FileId, Vec<u8>)> = {
+            let st = self.state();
+            st.index
+                .files()
+                .flat_map(|(id, rec)| {
+                    rec.paths.iter().filter_map(move |p| {
+                        live_of(p, *id).map(|live| (p.clone(), *id, live.to_vec()))
+                    })
+                })
+                .collect()
+        };
+        let mut pass = Pass::default();
+        for (sidecar, id, live) in pairs {
+            if self.stopping() {
+                break;
+            }
+            let outcome = self.place_one(&sidecar, id, &live);
+            match outcome {
+                Outcome::Done => {
+                    logged.retain(|(p, _)| *p != sidecar);
+                }
+                Outcome::Moved(n) => {
+                    pass.moved += n;
+                    logged.retain(|(p, _)| *p != sidecar);
+                }
+                Outcome::Deferred(why) | Outcome::Waiting(why) => {
+                    if matches!(outcome, Outcome::Waiting(_)) {
+                        pass.waiting += 1;
+                    } else {
+                        pass.deferred += 1;
+                    }
+                    if logged.insert((sidecar.clone(), why)) {
+                        log::info!(
+                            "replication: leaving {} ({id}) and {} as they are for now: {why}",
+                            String::from_utf8_lossy(&sidecar),
+                            String::from_utf8_lossy(&live),
+                        );
+                    }
+                }
+            }
+        }
+        if pass.moved > 0 {
+            let _ = self.flusher.flush_now();
+            self.cv.notify_all();
+        }
+        pass
+    }
+
+    fn place_one(&self, sidecar: &[u8], x: FileId, live: &[u8]) -> Outcome {
+        let occupant = self.state().index.get(live);
+        if occupant == Some(x) {
+            return Outcome::Done;
+        }
+        let Some(_held) = self.try_hold_both(x, occupant) else {
+            return Outcome::Deferred("replication is writing one of the files");
+        };
+        let regular = |p: &[u8]| {
+            self.backing
+                .stat(p)
+                .is_ok_and(|s| kind_of(&s) == NodeKind::File)
+        };
+        let mut st = self.state();
+        // Again under the lock: anything may have changed.
+        if st.index.get(sidecar) != Some(x) || st.index.rec(&x).is_none_or(|r| r.paths.len() != 1) {
+            return Outcome::Done;
+        }
+        let y = st.index.get(live);
+        if y != occupant {
+            return Outcome::Deferred("the live path changed meanwhile");
+        }
+        if st.inflight.is_some() {
+            return Outcome::Deferred("a local namespace change is in flight");
+        }
+        let busy = |id: &FileId| st.locked_here.contains_key(id) || st.sessions.contains_key(id);
+        if busy(&x) || y.as_ref().is_some_and(busy) {
+            return Outcome::Deferred("one of the files is locked or in a session here");
+        }
+        let known = |id: &FileId| st.index.version(id).filter(|v| v.seq > 0);
+        let Some(vx) = known(&x) else {
+            return Outcome::Waiting("the conflict copy's version is unknown");
+        };
+        if !regular(sidecar) {
+            return Outcome::Deferred("the conflict copy is not a regular file here");
+        }
+        let Some(y) = y else {
+            // The live path is free: the copy is the newest file there.
+            if self.backing.exists(live) {
+                return Outcome::Deferred("the live path exists but is not indexed");
+            }
+            let moved = self.backing.stat(sidecar).ok();
+            if let Err(e) = self.backing.rename(sidecar, live, NOREPLACE) {
+                log::debug!(
+                    "replication: cannot move {} back to {}: {e}",
+                    String::from_utf8_lossy(sidecar),
+                    String::from_utf8_lossy(live)
+                );
+                return Outcome::Deferred("moving it back failed");
+            }
+            st.index.rename(sidecar, live);
+            drop(st);
+            self.after_move(sidecar, moved.as_ref(), live);
+            log::info!(
+                "replication: {} ({x}, version {}) takes the free path {}",
+                String::from_utf8_lossy(sidecar),
+                fmt(vx),
+                String::from_utf8_lossy(live)
+            );
+            return Outcome::Moved(1);
+        };
+        if st.index.rec(&y).is_none_or(|r| r.paths.len() != 1) || !regular(live) {
+            return Outcome::Deferred("the live file has other links or is not a regular file");
+        }
+        let Some(vy) = known(&y) else {
+            return Outcome::Waiting("the live file's version is unknown");
+        };
+        if vx == vy {
+            return Outcome::Waiting("both files have the same version");
+        }
+        if vx < vy {
+            return Outcome::Done; // the newest is at the live path already
+        }
+        // The copy is newer: the live file goes to its own conflict name
+        // first, then the copy takes the live path (a crash in between
+        // leaves the live path free, which the next pass handles).
+        let loser_to = fileid_conflict_name(live, y);
+        if st.index.get(&loser_to).is_some() || self.backing.exists(&loser_to) {
+            return Outcome::Deferred("the live file's conflict name is taken");
+        }
+        let (moved_y, moved_x) = (
+            self.backing.stat(live).ok(),
+            self.backing.stat(sidecar).ok(),
+        );
+        if let Err(e) = self.backing.rename(live, &loser_to, NOREPLACE) {
+            log::debug!(
+                "replication: cannot move {} aside to {}: {e}",
+                String::from_utf8_lossy(live),
+                String::from_utf8_lossy(&loser_to)
+            );
+            return Outcome::Deferred("moving the live file aside failed");
+        }
+        st.index.rename(live, &loser_to);
+        let back = self.backing.rename(sidecar, live, NOREPLACE);
+        if back.is_ok() {
+            st.index.rename(sidecar, live);
+        }
+        drop(st);
+        self.after_move(live, moved_y.as_ref(), &loser_to);
+        if let Err(e) = back {
+            log::warn!(
+                "replication: cannot move {} to {}: {e}",
+                String::from_utf8_lossy(sidecar),
+                String::from_utf8_lossy(live)
+            );
+            return Outcome::Moved(1);
+        }
+        self.after_move(sidecar, moved_x.as_ref(), live);
+        log::info!(
+            "replication: {} ({x}, version {}) is newer than {y} (version {}): it takes {}, \
+             and {y} is kept as {}",
+            String::from_utf8_lossy(sidecar),
+            fmt(vx),
+            fmt(vy),
+            String::from_utf8_lossy(live),
+            String::from_utf8_lossy(&loser_to)
+        );
+        Outcome::Moved(2)
+    }
+
+    /// Tells every voter that this node no longer holds the files it has
+    /// no record of (not even a tombstone) but is still listed as holding
+    /// in its own versions table (issue #2, 0x5 r3): a `VersionHolders`
+    /// without this node, per listed version, which also clears the local
+    /// table. Never for a version this node is the only holder of.
+    /// Returns how many announcements were sent.
+    pub(crate) fn drop_holdings_without_record(&self) -> usize {
+        if self.rebuilding.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let me = self.me;
+        let listed: Vec<(FileId, Vec<Holding>)> = {
+            let table = self.locks.versions();
+            let t = super::core::lock(&table);
+            t.files()
+                .filter_map(|(f, i)| {
+                    let mut out = Vec::new();
+                    if let Some(l) = i.latest.filter(|_| i.holders.contains(&me)) {
+                        out.push((l, i.holders.clone()));
+                    }
+                    if let Some(c) = i.committed.filter(|_| i.committed_holders.contains(&me)) {
+                        if out.iter().all(|(v, _)| *v != c) {
+                            out.push((c, i.committed_holders.clone()));
+                        }
+                    }
+                    (!out.is_empty()).then_some((*f, out))
+                })
+                .collect()
+        };
+        let gone: Vec<_> = {
+            let mut st = self.state();
+            let st = &mut *st;
+            listed
+                .into_iter()
+                .filter(|(f, _)| !st.index.has_record(f))
+                .inspect(|(f, _)| {
+                    for ((id, _), h) in st.holders.iter_mut() {
+                        if id == f {
+                            h.remove(&me);
+                        }
+                    }
+                })
+                .collect()
+        };
+        let mut sent = 0;
+        for (file, versions) in gone {
+            for (version, holders) in versions {
+                let rest: Vec<_> = holders.into_iter().filter(|h| *h != me).collect();
+                if rest.is_empty() {
+                    continue; // the last holder stays
+                }
+                log::info!(
+                    "replication: no record of {file} here; no longer a holder of version {}",
+                    fmt(version)
+                );
+                self.announce_holders(file, version, rest);
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    fn after_move(&self, from: &[u8], moved: Option<&rustix::fs::Stat>, to: &[u8]) {
+        self.invalidate_entry(from);
+        self.invalidate_entry(to);
+        self.note_moved(from, moved);
+    }
+}
+
+fn fmt(v: Version) -> String {
+    format!("seq {} node {} disk {}", v.seq, v.node, v.disk)
+}
+
+/// Runs [`Repl::drop_holdings_without_record`] and
+/// [`Repl::place_winners`] while the node is caught up: at the start,
+/// whenever a peer's namespace entry was applied, and again after a pass
+/// that left something for later (and after records were dropped).
+pub(crate) fn placement_loop(weak: Weak<Repl>) {
+    let mut seen = u64::MAX;
+    let mut retry = false;
+    let mut logged = HashSet::new();
+    loop {
+        let Some(r) = weak.upgrade() else { return };
+        if r.stopping() {
+            return;
+        }
+        let gen = r.placement_gen.load(Ordering::SeqCst);
+        if gen == seen && !retry {
+            let st = r.state();
+            if r.stopping() {
+                return;
+            }
+            if r.placement_gen.load(Ordering::SeqCst) == seen {
+                // wait_timeout, not wait: shutdown notifies without
+                // holding `st`.
+                drop(r.cv.wait_timeout(st, PASS_EVERY));
+            }
+            continue;
+        }
+        if r.rebuilding.load(Ordering::SeqCst) || !r.caught_up() {
+            // Not caught up: the copies may still move; look later.
+            drop(r);
+            std::thread::sleep(PASS_EVERY);
+            continue;
+        }
+        seen = gen;
+        r.drop_holdings_without_record();
+        let pass = r.place_winners(&mut logged);
+        drop(r);
+        if pass.deferred > 0 {
+            retry = true;
+            std::thread::sleep(PASS_EVERY);
+        } else if pass.waiting > 0 {
+            retry = true;
+            // Sleep in steps so a namespace wakeup or shutdown is seen.
+            let until = std::time::Instant::now() + VERSIONS_EVERY;
+            while std::time::Instant::now() < until {
+                let Some(r) = weak.upgrade() else { return };
+                if r.stopping() || r.placement_gen.load(Ordering::SeqCst) != seen {
+                    break;
+                }
+                drop(r);
+                std::thread::sleep(PASS_EVERY);
+            }
+        } else {
+            retry = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_path_of_a_fileid_conflict_copy() {
+        let id = FileId([0xab; 16]);
+        let other = FileId([0xcd; 16]);
+        let side = fileid_conflict_name(b"a/f3", id);
+        assert_eq!(live_of(&side, id), Some(&b"a/f3"[..]));
+        assert_eq!(live_of(&side, other), None);
+        assert_eq!(live_of(b"a/f3", id), None);
+        assert_eq!(live_of(&fileid_conflict_name(b"", id), id), None);
+    }
+}

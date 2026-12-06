@@ -238,6 +238,11 @@ impl Index {
         self.files.get(id).filter(|r| !r.paths.is_empty())
     }
 
+    /// Whether there is any record of `id`: a live file or a tombstone.
+    pub fn has_record(&self, id: &FileId) -> bool {
+        self.files.contains_key(id)
+    }
+
     /// A current path of `id`.
     pub fn path_of(&self, id: &FileId) -> Option<&[u8]> {
         self.files.get(id)?.paths.first().map(Vec::as_slice)

@@ -41,6 +41,8 @@ impl Repl {
     fn bind(&self, id: FileId, path: &[u8]) {
         let mut st = self.state();
         if st.index.path_of(&id).is_none() {
+            // insert may drop another FileId's last link at `path`.
+            self.displace_last_link(&mut st, path);
             st.index.insert(path, id);
         }
     }
@@ -63,16 +65,75 @@ impl Repl {
     /// Makes the local copy of `id` (bound at its path) a whole copy of
     /// `source`'s, which must be at least `version` (keeping a diverged
     /// local change aside first).
-    fn copy_whole(&self, source: NodeId, id: FileId, version: Version) -> Applied {
+    fn copy_whole(
+        &self,
+        source: NodeId,
+        id: FileId,
+        version: Version,
+        source_is_origin: bool,
+    ) -> Applied {
         match self.copy_from(id, source, super::fresh::Copy::Relayed) {
             Ok(Some(v)) if v >= version => Ok(true),
-            Ok(v) => Err(ApplyError::Retry(io::Error::other(format!(
-                "node {source} has {v:?} of {id}, not {version:?}"
-            )))),
-            // Gone there; a later entry says what happened.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            // Gone there, rebuilding, or still on an older copy: another
+            // data peer may have the bytes (issue #2).
+            Ok(_) => self.fetch_elsewhere(source, id, version, false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // Transient (rebuilding / not available yet).
+                self.fetch_elsewhere(source, id, version, false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.fetch_elsewhere(source, id, version, source_is_origin)
+            }
             Err(e) => Err(ApplyError::Retry(e)),
         }
+    }
+
+    /// The origin removed the last link of `id` (at `path` there): every
+    /// path of `id` here goes, FileId conflict copies included (issue #2,
+    /// 0x5 r3), and `path` itself if no file here is indexed there. A
+    /// file of another FileId at `path` stays. The caller holds `id`.
+    fn remove_every_link(&self, id: FileId, path: &[u8]) -> Applied {
+        let (mut paths, known) = {
+            let st = self.state();
+            let paths = st
+                .index
+                .rec(&id)
+                .map(|r| r.paths.clone())
+                .unwrap_or_default();
+            (paths, st.index.get(path))
+        };
+        if known.is_none() && !paths.iter().any(|p| p == path) {
+            paths.push(path.to_vec());
+        }
+        let mut removed = false;
+        for p in &paths {
+            match self.backing.remove(p, false) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(skip(e)),
+            }
+            self.invalidate_entry(p);
+            if p.as_slice() != path {
+                log::info!(
+                    "replication: {id} was removed at {}; removing its link {} too",
+                    String::from_utf8_lossy(path),
+                    String::from_utf8_lossy(p)
+                );
+            }
+        }
+        let mut st = self.state();
+        for p in &paths {
+            if st.index.get(p) == Some(id) {
+                st.index.remove_path(p);
+                removed = true;
+            }
+        }
+        if st.index.rec(&id).is_none() {
+            st.dirty.forget(id);
+        }
+        drop(st);
+        self.cv.notify_all();
+        Ok(removed)
     }
 
     fn discard(&self, origin: NodeId, file: FileId, version: Version) {
@@ -118,6 +179,16 @@ impl Repl {
                         self.state().index.insert(path, *id);
                         return Ok(false);
                     }
+                    if *kind == crate::net::wire::NodeKind::File {
+                        // Two FileIds at one path: pick a winner, keep the
+                        // loser as a conflict copy. Never Skip (that still
+                        // advances applied; issue #2).
+                        return self
+                            .apply_create_at_taken_path(*id, path, *kind, attrs, *rdev, target);
+                    }
+                    // Directories (and other non-files): Skip so applied
+                    // advances; Retry would stall the rest of the journal
+                    // (issue #2).
                     return Err(skip(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "another file has this path here",
@@ -126,7 +197,12 @@ impl Repl {
                 self.backing
                     .create(path, *kind, attrs, *rdev, target)
                     .map_err(skip)?;
-                self.state().index.insert(path, *id);
+                {
+                    let mut st = self.state();
+                    self.displace_last_link(&mut st, path);
+                    st.index.insert(path, *id);
+                }
+                self.cv.notify_all();
                 Ok(true)
             }
             Entry::Link { id, existing, path } => {
@@ -137,7 +213,12 @@ impl Repl {
                     return Ok(false);
                 }
                 self.backing.link(&src, path).map_err(skip)?;
-                self.state().index.insert(path, *id);
+                {
+                    let mut st = self.state();
+                    self.displace_last_link(&mut st, path);
+                    st.index.insert(path, *id);
+                }
+                self.cv.notify_all();
                 Ok(true)
             }
             Entry::Remove {
@@ -146,6 +227,7 @@ impl Repl {
                 dir: false,
                 version: Some(version),
                 lineage,
+                ..
             } => {
                 let _g = self.hold(*id);
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
@@ -159,6 +241,16 @@ impl Repl {
                 }
                 self.remove_local(*id, *version, lineage).map_err(skip)?;
                 Ok(true)
+            }
+            Entry::Remove {
+                id: Some(id),
+                path,
+                dir: false,
+                last_link: true,
+                ..
+            } => {
+                let _g = self.hold(*id);
+                self.remove_every_link(*id, path)
             }
             Entry::Remove { id, path, dir, .. } => {
                 let known = self.state().index.get(path);
@@ -183,38 +275,127 @@ impl Repl {
                 }
                 Ok(true)
             }
+            Entry::Sideline { id, from, to } => {
+                // Incoming-loser B4 move. Distinct from Rename (local
+                // loser). Skip, do not Retry, when the FileId is not
+                // here (its Create may still be in another origin's
+                // journal) or when it won the live path `from`.
+                let Some(src) = self.local_path(Some(*id), from) else {
+                    return Ok(false);
+                };
+                if src.as_slice() == to.as_slice() {
+                    return Ok(false);
+                }
+                if src.as_slice() == from.as_slice() {
+                    return Ok(false);
+                }
+                if self.state().index.get(to).is_some_and(|d| d != *id) {
+                    return Ok(false);
+                }
+                let moved = self.backing.stat(&src).ok();
+                self.backing.rename(&src, to, 0).map_err(skip)?;
+                self.invalidate_entry(&src);
+                self.invalidate_entry(to);
+                self.note_moved(&src, moved.as_ref());
+                let mut st = self.state();
+                st.index.rename(&src, to);
+                self.cv.notify_all();
+                Ok(true)
+            }
             Entry::Rename {
                 id,
                 from,
                 to,
                 flags,
             } => {
-                let known = self.state().index.get(from);
-                if let (Some(id), Some(k)) = (id, known) {
-                    if *id != k {
-                        return Ok(false);
+                // Follow the FileId: a B4 sideline may have already moved
+                // it off `from` (issue #2).
+                let Some(src) = self.local_path(*id, from) else {
+                    return Ok(false);
+                };
+                if src.as_slice() == to.as_slice() {
+                    return Ok(false);
+                }
+                let known = *id;
+                // Completing a diverted Create: dest is a different live
+                // FileId and the source already sits at a conflict-copy
+                // path, so B4-sideline dest instead of burying it.
+                // Normal rename-over still A1-buries after the syscall.
+                let dest_id = (*flags & libc::RENAME_EXCHANGE == 0)
+                    .then(|| self.state().index.get(to))
+                    .flatten();
+                if let Some(dest_id) = dest_id {
+                    if known != Some(dest_id) && super::conflict::is_conflict_copy_path(&src) {
+                        // `dest_id` is a copy: the state lock must not be
+                        // held across sideline (it takes the same lock).
+                        self.sideline_as_conflict(dest_id, to)
+                            .map_err(ApplyError::Retry)?;
                     }
                 }
-                let (moved, replaced) = (self.backing.stat(from).ok(), self.backing.stat(to).ok());
-                self.backing.rename(from, to, *flags).map_err(skip)?;
-                self.invalidate_entry(from);
+                let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
+                if let Err(e) = self.backing.rename(&src, to, *flags) {
+                    // The FileId is indexed here but its file is missing
+                    // (a stale record): the move cannot happen, but the
+                    // record can still be moved to `to`, so a later Data
+                    // for it copies there. Only if `to` is free (issue #2,
+                    // 0x4 r1).
+                    let stale = known.filter(|id| {
+                        let st = self.state();
+                        st.index.has_record(id) && st.index.tombstone(id).is_none()
+                    });
+                    if let (true, Some(id)) = (
+                        e.kind() == io::ErrorKind::NotFound
+                            && *flags & libc::RENAME_EXCHANGE == 0
+                            && !self.backing.exists(&src),
+                        stale,
+                    ) {
+                        let indexed = self.state().index.get(to);
+                        let taken = indexed.is_some_and(|k| k != id)
+                            || (indexed.is_none() && self.backing.exists(to));
+                        if taken {
+                            log::info!(
+                                "replication: not moving the record of {id}: {} is another file here",
+                                String::from_utf8_lossy(to)
+                            );
+                        } else {
+                            self.state().index.rename(&src, to);
+                            log::info!(
+                                "replication: {} of {id} is missing here; its record now names {}",
+                                String::from_utf8_lossy(&src),
+                                String::from_utf8_lossy(to)
+                            );
+                            self.cv.notify_all();
+                            return Ok(true);
+                        }
+                    }
+                    return Err(skip(e));
+                }
+                self.invalidate_entry(&src);
                 self.invalidate_entry(to);
                 // The kernel may still reach both files under their old
                 // names; the next open, unlink or rename there gets ESTALE.
-                self.note_moved(from, moved.as_ref());
+                self.note_moved(&src, moved.as_ref());
                 self.note_moved(to, replaced.as_ref());
                 let mut st = self.state();
-                let replaced = st.index.get(to);
                 if *flags & libc::RENAME_EXCHANGE != 0 {
-                    st.index.exchange(from, to);
+                    st.index.exchange(&src, to);
                 } else {
-                    st.index.rename(from, to);
+                    // After backing.rename succeeded: dest's last link is
+                    // already overwritten on disk. Journal a Remove so a
+                    // peer with an earlier Data for that FileId can skip
+                    // instead of stalling (issue #2). RENAME_EXCHANGE
+                    // keeps both files. displace holds only `&mut State`
+                    // (no re-lock). No-op if dest was just sidelined.
+                    self.displace_last_link(&mut st, to);
+                    let replaced = st.index.get(to);
+                    st.index.rename(&src, to);
                     if let Some(r) = replaced.filter(|r| Some(*r) != known) {
                         if st.index.rec(&r).is_none() {
                             st.dirty.forget(r);
                         }
                     }
                 }
+                self.cv.notify_all();
                 Ok(true)
             }
             Entry::Attr {
@@ -235,7 +416,7 @@ impl Repl {
                     // The local content is not what the version changed
                     // the attributes of.
                     self.bind(*id, &p);
-                    return self.copy_whole(via, *id, *version);
+                    return self.copy_whole(via, *id, *version, via == origin);
                 }
                 self.backing.set_attrs(&p, attrs).map_err(skip)?;
                 if version.seq > 0 {
@@ -286,7 +467,7 @@ impl Repl {
             return Ok(false);
         };
         self.bind(id, &path);
-        self.copy_whole(via, id, version)
+        self.copy_whole(via, id, version, false)
     }
 
     fn apply_data(
@@ -304,15 +485,95 @@ impl Repl {
             return Ok(false);
         }
         let Some(path) = self.local_path(Some(id), hint) else {
+            // `hint` is another FileId's here.
+            if !self.state().index.has_record(&id) {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(hint)
+                );
+            }
             self.discard(origin, id, version);
             return Ok(false);
         };
+        let session_final = self.session_data_is_final(origin, id, version);
+        // A FileId this node has no record of (not even a tombstone) has no
+        // base, whatever `same_base` says for a missing local version: its
+        // dirty blocks cannot be applied to a file that is not here. If its
+        // path is free, bind it and copy the whole file. The same holds for
+        // a record without a version whose file is missing (a copy that
+        // failed after binding), so a retry does not fall back to the dirty
+        // pull and skip. If another file is at the path, keep the current
+        // behaviour and log (issue #2, 0x5 r3 and 0x6 r1 root f0).
+        let unknown_here = {
+            let st = self.state();
+            st.index.tombstone(&id).is_none()
+                && (!st.index.has_record(&id) || st.index.version(&id).is_none_or(|v| v.seq == 0))
+        };
+        if unknown_here {
+            let indexed = self.state().index.get(&path);
+            // An unindexed file at the path (a change not recorded here)
+            // is another file too.
+            let taken = indexed.is_some_and(|k| k != id)
+                || (indexed.is_none() && self.backing.exists(&path));
+            if taken {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(&path)
+                );
+            } else if !self.backing.exists(&path) {
+                self.bind(id, &path);
+                let r = self.copy_whole(origin, id, version, true);
+                if session_final {
+                    self.discard(origin, id, version);
+                }
+                return r;
+            }
+        }
+        // A record without a tombstone whose file is missing at its
+        // indexed path (`path_of`) has no base either, even with a version:
+        // the dirty pull would open that missing file and skip. The entry's
+        // path (`hint`) is where the origin has it now. If `hint` is free
+        // (or already this FileId's), move the record there and copy the
+        // whole file; otherwise keep the current behaviour and log (issue
+        // #2, 0x4 r1: n3's record at the missing c/f1, Data path f3).
+        let stale_record = !unknown_here && {
+            let st = self.state();
+            st.index.tombstone(&id).is_none()
+                && st.index.has_record(&id)
+                && st
+                    .index
+                    .path_of(&id)
+                    .is_some_and(|p| !self.backing.exists(p))
+        };
+        if stale_record {
+            let indexed = self.state().index.get(hint);
+            let taken = indexed.is_some_and(|k| k != id)
+                || (indexed.is_none() && self.backing.exists(hint));
+            if taken {
+                log::info!(
+                    "replication: not copying {id} from node {origin}: {} is another file here",
+                    String::from_utf8_lossy(hint)
+                );
+            } else {
+                if path.as_slice() != hint {
+                    self.state().index.rename(&path, hint);
+                }
+                let r = self.copy_whole(origin, id, version, true);
+                if session_final {
+                    self.discard(origin, id, version);
+                }
+                return r;
+            }
+        }
         if !self.has_base(&id, version, lineage) {
-            // The local copy is not one the origin's changed blocks apply
-            // to (the origin wrote over a copy without this one's last
-            // changes): compare the whole file.
             self.bind(id, &path);
-            return self.copy_whole(origin, id, version);
+            let r = self.copy_whole(origin, id, version, true);
+            if session_final {
+                // copy_whole uses range pulls, which do not take dirty
+                // marks; tell the origin to drop them.
+                self.discard(origin, id, version);
+            }
+            return r;
         }
         if !self.backing.exists(&path) && self.state().index.tombstone(&id).is_some() {
             // Removed here and written again at the origin.
@@ -335,8 +596,11 @@ impl Repl {
                 .map_err(ApplyError::Retry)?;
             restart = false;
             if !pulled.found {
-                // Gone at the origin; a later entry says what happened.
-                return Ok(false);
+                // Not at this source. Another data peer may still have
+                // the bytes. Skip only if the origin said the FileId is
+                // definitively gone and nobody else has it.
+                self.bind(id, &path);
+                return self.fetch_elsewhere(origin, id, version, pulled.gone);
             }
             if !pulled.more {
                 break pulled.size;
@@ -346,8 +610,1746 @@ impl Repl {
         out.sync_all().map_err(ApplyError::Retry)?;
         drop(out);
         self.backing.set_attrs(&path, attrs).map_err(skip)?;
+        if session_final {
+            // Dirty pull only fetched blocks the origin rewrote. A stale
+            // or torn prefix would be recorded as this version unless the
+            // whole file is checked (issue #2).
+            match self.whole_file_matches(origin, id, &path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let r = self.copy_whole(origin, id, version, true);
+                    self.discard(origin, id, version);
+                    return r;
+                }
+                Err(_) => {
+                    // The origin went away after the dirty pull (the
+                    // hash RPC fails). Retrying would stall this entry
+                    // while the bytes already sit on disk, and peers
+                    // that have not seen the Data yet never get it
+                    // (`changes_are_forwarded_when_the_origin_is_down`).
+                    // Copy from a peer that already has this version;
+                    // otherwise keep the dirty-pulled copy.
+                    if let Some(r) = self.copy_from_a_peer_with(origin, id, version) {
+                        self.discard(origin, id, version);
+                        return r;
+                    }
+                }
+            }
+        }
         self.record_version(id, &path, version, lineage);
         self.invalidate(&path);
         Ok(true)
+    }
+
+    /// If a connected data peer other than `skip` already holds at least
+    /// `version` of `id`, copy from there. `None` if no such peer is
+    /// reachable (the caller keeps its local copy).
+    fn copy_from_a_peer_with(&self, skip: NodeId, id: FileId, version: Version) -> Option<Applied> {
+        for p in self.data_peers_up() {
+            if p == skip {
+                continue;
+            }
+            match self.remote_hashes(p, id) {
+                Ok(remote) if remote.version.is_some_and(|v| v >= version) => {
+                    return Some(self.copy_whole(p, id, version, false));
+                }
+                Ok(_) => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(e) => return Some(Err(ApplyError::Retry(e))),
+            }
+        }
+        None
+    }
+
+    /// Whether the local bytes at `path` already match `source`'s whole
+    /// file for `id` (every block hash, and no extra trailing blocks).
+    fn whole_file_matches(&self, source: NodeId, id: FileId, path: &[u8]) -> io::Result<bool> {
+        let remote = self.remote_hashes(source, id)?;
+        if remote.removed {
+            return Ok(false);
+        }
+        let (diff, _) = self.differing(path, &remote)?;
+        Ok(diff.is_empty())
+    }
+
+    /// The origin (or relay) of this data has no bytes for `id`. Try every
+    /// other connected data peer. If none have at least `version`, skip
+    /// when a later Remove or newer Data for `id` is already queued, or
+    /// when `origin_gone` (the journal origin answered that this FileId
+    /// is definitively gone). Otherwise retry, so a transient miss does
+    /// not mark the entry applied (issue #2).
+    fn fetch_elsewhere(
+        &self,
+        skip: NodeId,
+        id: FileId,
+        version: Version,
+        origin_gone: bool,
+    ) -> Applied {
+        for p in self.data_peers_up() {
+            if p == skip {
+                continue;
+            }
+            match self.copy_from(id, p, super::fresh::Copy::Relayed) {
+                Ok(Some(v)) if v >= version => {
+                    log::info!(
+                        "replication: {id} version {version:?} was gone at node {skip};                          fetched from node {p}"
+                    );
+                    return Ok(true);
+                }
+                Ok(_) => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(ApplyError::Retry(e)),
+            }
+        }
+        if self.later_replace_known(id, version) {
+            return Ok(false);
+        }
+        if origin_gone {
+            log::info!(
+                "replication: skipping Data for {id} version {version:?}: the origin                  has no record of it and no connected node has the bytes"
+            );
+            return Ok(false);
+        }
+        Err(ApplyError::Retry(io::Error::other(format!(
+            "no connected node has version {version:?} of {id}"
+        ))))
+    }
+
+    /// Whether this Data is the last one we have seen for `id` at
+    /// `version` from `origin`. A later same-version Data still queued
+    /// means this entry is interim; the dirty-block path applies. The
+    /// current entry has already been popped from the inbox.
+    fn session_data_is_final(&self, origin: NodeId, id: FileId, version: Version) -> bool {
+        let inbox = super::core::lock(&self.inbox);
+        !inbox.get(&origin).is_some_and(|ib| {
+            ib.queue.values().any(|q| {
+                matches!(
+                    &q.entry,
+                    Entry::Data {
+                        id: fid,
+                        version: v,
+                        ..
+                    } if *fid == id && *v == version
+                )
+            })
+        })
+    }
+
+    /// A later Remove or a newer Data for `id` is already in the inbox.
+    /// The current entry has been popped; anything still queued comes
+    /// after it, or is from another origin.
+    fn later_replace_known(&self, id: FileId, version: Version) -> bool {
+        let inbox = super::core::lock(&self.inbox);
+        inbox.values().any(|ib| {
+            ib.queue.values().any(|q| match &q.entry {
+                Entry::Remove { id: Some(fid), .. } if *fid == id => true,
+                Entry::Data {
+                    id: fid,
+                    version: v,
+                    ..
+                } if *fid == id && *v > version => true,
+                _ => false,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::config::{resolve, Config, Environment, Mode, PartialConfig, Peer};
+    use crate::lock::{LockManager, Settings};
+    use crate::net::wire::{Attrs, NodeKind};
+    use crate::net::Network;
+    use crate::repl::core::Repl;
+    use crate::repl::store::{Flusher, Store};
+
+    fn cfg(port: u16, state: &std::path::Path) -> Config {
+        let p = PartialConfig {
+            node_id: Some(1),
+            mode: Some(Mode::Daemon),
+            cluster_name: Some("test".into()),
+            listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+            peers: Some(vec![Peer {
+                id: 1,
+                address: format!("127.0.0.1:{port}"),
+            }]),
+            state_dir: Some(state.to_path_buf()),
+            heartbeat_interval: Some("100ms".parse().unwrap()),
+            lock_lease_timeout: Some("1s".parse().unwrap()),
+            lock_wait: Some("1s".parse().unwrap()),
+            ..Default::default()
+        };
+        let env = Environment {
+            is_root: false,
+            home: Some("/tmp".into()),
+            xdg_state_home: None,
+            cwd: "/".into(),
+        };
+        resolve(p, &env).unwrap().config
+    }
+
+    struct Harness {
+        repl: Arc<Repl>,
+        backing: tempfile::TempDir,
+        _state: tempfile::TempDir,
+        net: Network,
+        locks: LockManager,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.repl.shutdown();
+            self.locks.shutdown();
+            self.net.shutdown();
+        }
+    }
+
+    fn start() -> Harness {
+        let state = tempfile::tempdir().unwrap();
+        let backing = tempfile::tempdir().unwrap();
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        drop(sock);
+        let cfg = cfg(port, state.path());
+        let store = Store::open(state.path()).unwrap();
+        let flusher = Flusher::new(Arc::new(store));
+        let net = Network::start(&cfg).unwrap();
+        let locks = LockManager::start(Settings::from_config(&cfg), net.clone());
+        let repl = Repl::start(
+            &cfg,
+            backing.path(),
+            1,
+            Arc::clone(&flusher),
+            net.clone(),
+            locks.clone(),
+            None,
+        )
+        .unwrap();
+        Harness {
+            repl,
+            backing,
+            _state: state,
+            net,
+            locks,
+        }
+    }
+
+    fn ver(seq: u64) -> Version {
+        Version {
+            seq,
+            node: 1,
+            disk: 1,
+        }
+    }
+
+    /// Applying a peer's Rename over a last link must bury that FileId
+    /// and journal a local Remove; otherwise a later Data for it stalls
+    /// (issue #2).
+    #[test]
+    fn apply_rename_over_journals_a_remove_for_the_displaced_file() {
+        let h = start();
+        let x = FileId([0x11; 16]);
+        let y = FileId([0x22; 16]);
+        std::fs::write(h.backing.path().join("f"), b"old\n").unwrap();
+        std::fs::write(h.backing.path().join("g"), b"new\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+            st.index.take_version(x, ver(1), &[]);
+            st.index.insert(b"g", y);
+        }
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    2,
+                    &Entry::Rename {
+                        id: Some(y),
+                        from: b"g".to_vec(),
+                        to: b"f".to_vec(),
+                        flags: 0,
+                    },
+                ),
+                Ok(true)
+            ),
+            "rename should apply"
+        );
+        assert_eq!(std::fs::read(h.backing.path().join("f")).unwrap(), b"new\n");
+        assert!(!h.backing.path().join("g").exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(y));
+        assert!(
+            st.index.tombstone(&x).is_some(),
+            "the displaced FileId must be buried, not dropped"
+        );
+        assert!(
+            st.journal.entries().any(|(_, rec)| {
+                matches!(
+                    &rec.entry,
+                    Entry::Remove { id: Some(id), .. } if *id == x
+                )
+            }),
+            "apply must journal a Remove for the displaced last link"
+        );
+    }
+
+    /// A versioned Remove is skipped once the FileId is already a
+    /// tombstone, so Removes journaled by several nodes for the same
+    /// last-link drop stay idempotent (issue #2).
+    #[test]
+    fn apply_of_duplicate_removes_is_idempotent() {
+        let h = start();
+        let x = FileId([0x33; 16]);
+        let v = ver(2);
+        {
+            let mut st = h.repl.state();
+            st.index.bury(x, v);
+        }
+        let rem = Entry::Remove {
+            id: Some(x),
+            path: b"f".to_vec(),
+            dir: false,
+            version: Some(v),
+            lineage: Vec::new(),
+            last_link: true,
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &rem), Ok(false)),
+            "first remove"
+        );
+        assert!(
+            matches!(h.repl.apply(3, 3, &rem), Ok(false)),
+            "duplicate remove"
+        );
+        assert_eq!(h.repl.state().index.tombstone(&x), Some(v));
+    }
+
+    fn ver_at(seq: u64, node: u16, disk: u64) -> Version {
+        Version { seq, node, disk }
+    }
+
+    fn queue_data(h: &Harness, origin: u16, seq: u64, id: FileId, version: Version) {
+        use crate::repl::relay::Queued;
+        let mut inbox = crate::repl::core::lock(&h.repl.inbox);
+        inbox.entry(origin).or_default().insert(
+            origin,
+            seq,
+            Queued {
+                deps: Vec::new(),
+                entry: Entry::Data {
+                    id,
+                    path: b"f".to_vec(),
+                    version,
+                    size: 4,
+                    attrs: Attrs::default(),
+                    lineage: Vec::new(),
+                },
+                via: origin,
+            },
+        );
+    }
+
+    fn create_y(y: FileId) -> Entry {
+        Entry::Create {
+            id: y,
+            path: b"f".to_vec(),
+            kind: NodeKind::File,
+            attrs: Attrs::default(),
+            rdev: 0,
+            target: Vec::new(),
+        }
+    }
+
+    fn conflict(path: &[u8], id: FileId) -> Vec<u8> {
+        super::super::conflict::fileid_conflict_name(path, id)
+    }
+
+    fn journaled_rename(h: &Harness, id: FileId, from: &[u8], to: &[u8]) -> bool {
+        h.repl.state().journal.entries().any(|(_, rec)| {
+            matches!(
+                &rec.entry,
+                Entry::Rename {
+                    id: Some(fid),
+                    from: f,
+                    to: t,
+                    ..
+                } if *fid == id && f == from && t == to
+            )
+        })
+    }
+
+    fn journaled_sideline(h: &Harness, id: FileId, from: &[u8], to: &[u8]) -> bool {
+        h.repl.state().journal.entries().any(|(_, rec)| {
+            matches!(
+                &rec.entry,
+                Entry::Sideline {
+                    id: fid,
+                    from: f,
+                    to: t,
+                } if *fid == id && f == from && t == to
+            )
+        })
+    }
+
+    /// A Create at a path another FileId already has must not Retry just
+    /// because the incoming file has no version: an unversioned file
+    /// loses to a real Version and is kept under the FileId conflict
+    /// name (issue #2).
+    #[test]
+    fn apply_create_at_a_taken_path_places_an_unversioned_incoming_file_as_a_conflict_copy() {
+        let h = start();
+        let x = FileId([0x41; 16]);
+        let y = FileId([0x42; 16]);
+        std::fs::write(h.backing.path().join("f"), b"local\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+            st.index.take_version(x, ver_at(1, 1, 1), &[]);
+        }
+        assert!(
+            matches!(h.repl.apply(2, 2, &create_y(y)), Ok(true)),
+            "unversioned incoming must not Retry; it loses to a real Version"
+        );
+        let name = conflict(b"f", y);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(x));
+        assert_eq!(h.repl.state().index.get(&name), Some(y));
+        assert!(h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref())
+            .exists());
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"local\n"
+        );
+        assert!(
+            journaled_sideline(&h, y, b"f", &name),
+            "unversioned incoming loser must journal a Sideline"
+        );
+        assert!(!journaled_rename(&h, y, b"f", &name));
+    }
+
+    /// Two FileIds at one path: the greater Version wins the path, and
+    /// the loser is kept under a FileId conflict name, same FileId, with
+    /// a journaled Rename so peers apply the same path (issue #2).
+    #[test]
+    fn apply_create_at_a_taken_path_keeps_the_loser_as_a_conflict_copy() {
+        let h = start();
+        let x = FileId([0x51; 16]);
+        let y = FileId([0x52; 16]);
+        std::fs::write(h.backing.path().join("f"), b"older\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+            st.index.take_version(x, ver_at(1, 1, 1), &[]);
+        }
+        queue_data(&h, 2, 2, y, ver_at(2, 2, 2));
+        assert!(
+            matches!(h.repl.apply(2, 2, &create_y(y)), Ok(true)),
+            "incoming greater Version must take the path, not skip"
+        );
+        let name = conflict(b"f", x);
+        let conflict_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref());
+        assert_eq!(std::fs::read(&conflict_path).unwrap(), b"older\n");
+        assert_eq!(h.repl.state().index.get(b"f"), Some(y));
+        assert_eq!(h.repl.state().index.get(&name), Some(x));
+        assert!(
+            journaled_rename(&h, x, b"f", &name),
+            "sideline must journal a Rename to the FileId conflict name"
+        );
+        // Idempotent: a second apply must not Skip or invent another copy.
+        assert!(matches!(
+            h.repl.apply(2, 2, &create_y(y)),
+            Ok(true) | Ok(false)
+        ));
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(y));
+        assert_eq!(st.index.get(&name), Some(x));
+        assert!(!h.backing.path().join("f.syncfs-conflict-1-1-1").exists());
+        assert!(!h.backing.path().join("f.syncfs-conflict-0-0-0").exists());
+    }
+
+    /// The greater Version at the path stays there; the incoming FileId
+    /// is created at the FileId conflict name so later Data can find it
+    /// (issue #2).
+    #[test]
+    fn apply_create_at_a_taken_path_sidelines_a_lesser_incoming_file() {
+        let h = start();
+        let x = FileId([0x61; 16]);
+        let y = FileId([0x62; 16]);
+        std::fs::write(h.backing.path().join("f"), b"newer\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+            st.index.take_version(x, ver_at(2, 1, 1), &[]);
+        }
+        queue_data(&h, 2, 2, y, ver_at(1, 2, 2));
+        assert!(
+            matches!(h.repl.apply(2, 2, &create_y(y)), Ok(true)),
+            "local greater Version keeps the path; incoming becomes a conflict copy"
+        );
+        let name = conflict(b"f", y);
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"newer\n"
+        );
+        assert!(h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref())
+            .exists());
+        {
+            let st = h.repl.state();
+            assert_eq!(st.index.get(b"f"), Some(x));
+            assert_eq!(st.index.get(&name), Some(y));
+        }
+        assert!(
+            journaled_sideline(&h, y, b"f", &name),
+            "incoming loser must journal a Sideline to the FileId conflict name"
+        );
+        assert!(
+            !journaled_rename(&h, y, b"f", &name),
+            "incoming loser must not use Rename (that path is for a local loser)"
+        );
+        assert!(!h.backing.path().join("f.syncfs-conflict-2-1-2").exists());
+    }
+
+    /// An unversioned local file loses to a real incoming Version and is
+    /// kept at the FileId conflict name, not …-0-0-0 (issue #2).
+    #[test]
+    fn apply_create_at_a_taken_path_sidelines_an_unversioned_local_file_by_fileid() {
+        let h = start();
+        let x = FileId([0x81; 16]);
+        let y = FileId([0x82; 16]);
+        std::fs::write(h.backing.path().join("f"), b"").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+        }
+        queue_data(&h, 2, 2, y, ver_at(1, 2, 2));
+        assert!(
+            matches!(h.repl.apply(2, 2, &create_y(y)), Ok(true)),
+            "unversioned local loses to a real Version"
+        );
+        let name = conflict(b"f", x);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(y));
+        assert_eq!(h.repl.state().index.get(&name), Some(x));
+        assert!(journaled_rename(&h, x, b"f", &name));
+        assert!(!h.backing.path().join("f.syncfs-conflict-0-0-0").exists());
+    }
+
+    /// When neither file has a version, the greater FileId wins the path
+    /// (issue #2).
+    #[test]
+    fn apply_create_at_a_taken_path_breaks_an_unversioned_tie_by_fileid() {
+        let h = start();
+        let x = FileId([0x91; 16]);
+        let y = FileId([0x92; 16]);
+        std::fs::write(h.backing.path().join("f"), b"x\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+        }
+        assert!(
+            matches!(h.repl.apply(2, 2, &create_y(y)), Ok(true)),
+            "greater FileId wins when both are unversioned"
+        );
+        let name = conflict(b"f", x);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(y));
+        assert_eq!(h.repl.state().index.get(&name), Some(x));
+        assert!(journaled_rename(&h, x, b"f", &name));
+    }
+
+    /// A peer applying the journaled sideline Rename must move the same
+    /// FileId to the FileId conflict name (issue #2).
+    #[test]
+    fn apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name() {
+        let h = start();
+        let x = FileId([0xa1; 16]);
+        std::fs::write(h.backing.path().join("f"), b"loser\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", x);
+            st.index.take_version(x, ver_at(1, 1, 1), &[]);
+        }
+        let name = conflict(b"f", x);
+        assert!(matches!(
+            h.repl.apply(
+                2,
+                2,
+                &Entry::Rename {
+                    id: Some(x),
+                    from: b"f".to_vec(),
+                    to: name.clone(),
+                    flags: 0,
+                },
+            ),
+            Ok(true)
+        ));
+        assert_eq!(
+            std::fs::read(
+                h.backing
+                    .path()
+                    .join(String::from_utf8_lossy(&name).as_ref())
+            )
+            .unwrap(),
+            b"loser\n"
+        );
+        assert!(!h.backing.path().join("f").exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), None);
+        assert_eq!(st.index.get(&name), Some(x));
+    }
+
+    /// 0x5 r1 shape: the incoming FileId lost on one node and a Sideline
+    /// was journaled, but on this peer it occupies the live path (it won
+    /// here). Apply must leave it at `from` (issue #2).
+    #[test]
+    fn apply_of_a_sideline_keeps_the_file_at_the_live_path_where_it_won() {
+        let h = start();
+        let y = FileId([0xa2; 16]);
+        std::fs::write(h.backing.path().join("f"), b"winner\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", y);
+            st.index.take_version(y, ver_at(1, 3, 3), &[]);
+        }
+        let name = conflict(b"f", y);
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    2,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"f".to_vec(),
+                        to: name.clone(),
+                    },
+                ),
+                Ok(false)
+            ),
+            "Sideline must not move a FileId that won the live path"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"winner\n"
+        );
+        assert!(!h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref())
+            .exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(y));
+        assert_eq!(st.index.get(&name), None);
+    }
+
+    /// 0x1 shape: the loser sits at a nested conflict-copy path on this
+    /// peer, not at the live path and not at the canonical FileId name.
+    /// Sideline must move it to the FileId-hex name (issue #2).
+    #[test]
+    fn apply_of_a_sideline_moves_a_nested_loser_to_the_fileid_name() {
+        let h = start();
+        let x = FileId([0x2f; 16]);
+        let y = FileId([0x04; 16]);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        std::fs::write(h.backing.path().join("b/f0"), b"live\n").unwrap();
+        let x_name = conflict(b"b/f0", x);
+        let y_name = conflict(b"b/f0", y);
+        let nested = conflict(&x_name, y);
+        let nested_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&nested).as_ref());
+        std::fs::write(&nested_path, b"loser\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"b/f0", FileId([0x3a; 16]));
+            st.index.insert(&nested, y);
+        }
+        assert!(
+            matches!(
+                h.repl.apply(
+                    1,
+                    1,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"b/f0".to_vec(),
+                        to: y_name.clone(),
+                    },
+                ),
+                Ok(true)
+            ),
+            "Sideline must move a loser off a nested conflict path"
+        );
+        let dest = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&y_name).as_ref());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"loser\n");
+        assert!(!nested_path.exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(&y_name), Some(y));
+        assert_eq!(st.index.get(&nested), None);
+        assert_ne!(st.index.get(b"b/f0"), Some(y));
+    }
+
+    /// Sideline of a FileId this node does not have must not Retry and
+    /// stall later journal entries (the Create may still be in another
+    /// origin's journal).
+    #[test]
+    fn apply_of_a_sideline_for_an_unknown_file_is_skipped() {
+        let h = start();
+        let y = FileId([0xa3; 16]);
+        let name = conflict(b"f", y);
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    2,
+                    &Entry::Sideline {
+                        id: y,
+                        from: b"f".to_vec(),
+                        to: name,
+                    },
+                ),
+                Ok(false)
+            ),
+            "missing FileId must Skip, not Retry"
+        );
+    }
+
+    /// Directory Create AlreadyExists must Skip (advancing applied) rather
+    /// than Retry and stall the journal (issue #2).
+    #[test]
+    fn apply_create_of_a_directory_at_a_taken_path_is_skipped() {
+        let h = start();
+        let x = FileId([0xb1; 16]);
+        let y = FileId([0xb2; 16]);
+        std::fs::create_dir(h.backing.path().join("d")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"d", x);
+        }
+        let entry = Entry::Create {
+            id: y,
+            path: b"d".to_vec(),
+            kind: NodeKind::Dir,
+            attrs: Attrs::default(),
+            rdev: 0,
+            target: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &entry), Err(ApplyError::Skip(_))),
+            "directory AlreadyExists must Skip, not Retry"
+        );
+        assert_eq!(h.repl.state().index.get(b"d"), Some(x));
+        assert!(h.backing.path().join("d").is_dir());
+    }
+
+    /// After B4 relocates an incoming Create to a FileId conflict name,
+    /// a later journaled Rename still names the original `from`. Apply
+    /// must follow `path_of(id)` and complete the move (issue #2).
+    #[test]
+    fn apply_rename_follows_fileid_when_the_source_was_sidelined() {
+        let h = start();
+        let winner = FileId([0xc1; 16]);
+        let moved = FileId([0xc2; 16]);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        std::fs::write(h.backing.path().join("b/f3"), b"winner\n").unwrap();
+        let name = conflict(b"b/f3", moved);
+        let name_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&name).as_ref());
+        std::fs::write(&name_path, b"moved\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"b/f3", winner);
+            st.index.take_version(winner, ver_at(11, 1, 1), &[]);
+            st.index.insert(&name, moved);
+            st.index.take_version(moved, ver_at(7, 2, 2), &[]);
+        }
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    3,
+                    &Entry::Rename {
+                        id: Some(moved),
+                        from: b"b/f3".to_vec(),
+                        to: b"b/f0".to_vec(),
+                        flags: 0,
+                    },
+                ),
+                Ok(true)
+            ),
+            "rename must follow the FileId off the conflict path"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("b/f0")).unwrap(),
+            b"moved\n"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("b/f3")).unwrap(),
+            b"winner\n"
+        );
+        assert!(!name_path.exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"b/f0"), Some(moved));
+        assert_eq!(st.index.get(b"b/f3"), Some(winner));
+        assert_eq!(st.index.get(&name), None);
+    }
+
+    /// Completing a diverted Create (source already at a conflict-copy
+    /// path) must B4-sideline a live dest rather than A1-bury it, so
+    /// every node keeps the same conflict copy (issue #2).
+    #[test]
+    fn apply_rename_from_a_conflict_path_sidelines_a_live_dest() {
+        let h = start();
+        let dest = FileId([0xd1; 16]);
+        let winner = FileId([0xd2; 16]);
+        let moved = FileId([0xd3; 16]);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        std::fs::write(h.backing.path().join("b/f0"), b"other\n").unwrap();
+        std::fs::write(h.backing.path().join("b/f3"), b"winner\n").unwrap();
+        let src = conflict(b"b/f3", moved);
+        let src_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&src).as_ref());
+        std::fs::write(&src_path, b"moved\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"b/f0", dest);
+            st.index.take_version(dest, ver_at(1, 1, 1), &[]);
+            st.index.insert(b"b/f3", winner);
+            st.index.take_version(winner, ver_at(11, 1, 1), &[]);
+            st.index.insert(&src, moved);
+            st.index.take_version(moved, ver_at(7, 2, 2), &[]);
+        }
+        assert!(
+            matches!(
+                h.repl.apply(
+                    2,
+                    3,
+                    &Entry::Rename {
+                        id: Some(moved),
+                        from: b"b/f3".to_vec(),
+                        to: b"b/f0".to_vec(),
+                        flags: 0,
+                    },
+                ),
+                Ok(true)
+            ),
+            "rename off a conflict path must take dest and keep the displaced file"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("b/f0")).unwrap(),
+            b"moved\n"
+        );
+        assert_eq!(
+            std::fs::read(h.backing.path().join("b/f3")).unwrap(),
+            b"winner\n"
+        );
+        let dest_name = conflict(b"b/f0", dest);
+        let dest_path = h
+            .backing
+            .path()
+            .join(String::from_utf8_lossy(&dest_name).as_ref());
+        assert_eq!(std::fs::read(&dest_path).unwrap(), b"other\n");
+        assert!(!src_path.exists());
+        {
+            let st = h.repl.state();
+            assert_eq!(st.index.get(b"b/f0"), Some(moved));
+            assert_eq!(st.index.get(b"b/f3"), Some(winner));
+            assert_eq!(st.index.get(&dest_name), Some(dest));
+            assert!(
+                st.index.tombstone(&dest).is_none(),
+                "dest must be sidelined, not buried"
+            );
+        }
+        assert!(
+            journaled_rename(&h, dest, b"b/f0", &dest_name),
+            "sideline must journal a Rename to the FileId conflict name"
+        );
+    }
+
+    /// The origin answers gone only when it has no live record of the
+    /// FileId (dropped or never known) or only a tombstone, not when a
+    /// live record's backing is missing (transient).
+    #[test]
+    fn pull_is_gone_only_when_the_record_is_absent_or_a_tombstone() {
+        let h = start();
+        let live = FileId([0xa1; 16]);
+        let dropped = FileId([0xa2; 16]);
+        let buried = FileId([0xa3; 16]);
+        let unknown = FileId([0xa4; 16]);
+        std::fs::write(h.backing.path().join("live"), b"x").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"live", live);
+            st.index.take_version(live, ver(1), &[]);
+            st.index.insert(b"dropped", dropped);
+            st.index.take_version(dropped, ver(1), &[]);
+            st.index.remove_path(b"dropped");
+            st.index.bury(buried, ver(2));
+        }
+        assert!(!h.repl.pull_is_gone(&live), "a live record is not gone");
+        // The backing file was removed but the index still names it.
+        std::fs::remove_file(h.backing.path().join("live")).unwrap();
+        assert!(
+            !h.repl.pull_is_gone(&live),
+            "a live record with no backing is transient, not gone"
+        );
+        assert!(h.repl.pull_is_gone(&dropped), "a dropped record is gone");
+        assert!(h.repl.pull_is_gone(&buried), "a tombstone is gone");
+        assert!(h.repl.pull_is_gone(&unknown), "an unknown FileId is gone");
+    }
+
+    /// A lease lapse keeps the un-journaled begin_change version: an
+    /// older waiting peer Data is no longer blocked on locked_here and
+    /// is discarded as superseded, while a later Remove applies.
+    #[test]
+    fn lapsed_session_supersedes_older_peer_data_and_allows_a_newer_remove() {
+        let h = start();
+        let id = FileId([0x5c; 16]);
+        std::fs::write(
+            h.backing.path().join("f"),
+            b"local
+",
+        )
+        .unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        h.repl.begin_change(id, ver(2)).unwrap();
+        h.repl.session_opened(id);
+        let older = Entry::Data {
+            id,
+            path: b"f".to_vec(),
+            version: ver(1),
+            size: 4,
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &older), Err(ApplyError::Retry(_))),
+            "a session still blocks apply"
+        );
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
+        {
+            let st = h.repl.state();
+            assert!(st.sessions.is_empty(), "the lapsed session is closed");
+            assert!(!st.locked_here.contains_key(&id), "locked_here is cleared");
+            assert_eq!(st.index.version(&id), Some(ver(2)));
+            // on_lease_lapsed notifies the suspect loop, which may already
+            // have taken the FileId out of the set (and journaled a resend).
+            assert!(
+                st.suspects.contains(&id) || st.counters.suspects_resolved > 0,
+                "the FileId is marked suspect (or the loop already resolved it)"
+            );
+            if st.suspects.contains(&id) {
+                assert_eq!(
+                    st.counters.entries_made, 0,
+                    "a lapse itself does not journal Data/Attr"
+                );
+            }
+        }
+        assert!(
+            matches!(h.repl.apply(2, 2, &older), Ok(false)),
+            "older peer Data is superseded and discarded"
+        );
+        let rem = Entry::Remove {
+            id: Some(id),
+            path: b"f".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: Vec::new(),
+            last_link: true,
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &rem), Ok(true)),
+            "a newer Remove still applies"
+        );
+        assert!(!h.backing.path().join("f").exists());
+        assert!(h.repl.state().index.tombstone(&id).is_some());
+    }
+
+    fn locked_here_retry(err: &ApplyError) -> bool {
+        matches!(err, ApplyError::Retry(e) if e.to_string().contains("locked here"))
+    }
+
+    fn in_sync(repl: &Repl) -> bool {
+        let st = repl.state();
+        let lagging = st.journal.lag().values().any(|&n| n > 0);
+        st.dirty.files() == 0 && !lagging && st.sessions.is_empty()
+    }
+
+    /// The 0x2 r1 journal-lag pattern: acquire_content has called
+    /// session_opened and is still in ensure_fresh (no begin_change, no
+    /// write session) when the lease lapses. After heal, a newer peer
+    /// Data must apply; locked_here must not keep it retrying.
+    #[test]
+    fn lapse_during_ensure_fresh_allows_peer_data_and_in_sync() {
+        let h = start();
+        let id = FileId([0x60; 16]);
+        std::fs::write(h.backing.path().join("f"), b"v1").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        // acquire_content increments locked_here, then waits in
+        // ensure_fresh; begin_change has not run yet.
+        h.repl.session_opened(id);
+        let newer = Entry::Data {
+            id,
+            path: b"f".to_vec(),
+            version: Version {
+                seq: 2,
+                node: 2,
+                disk: 1,
+            },
+            size: 3,
+            attrs: Attrs::default(),
+            lineage: vec![ver(1)],
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &newer), Err(e) if locked_here_retry(&e)),
+            "ensure_fresh's locked_here still blocks apply"
+        );
+        // The hold already has a FileId (and maybe a version) when the
+        // lease lapses; there is no matching write session.
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
+        {
+            let st = h.repl.state();
+            assert!(st.sessions.is_empty(), "no write session was opened");
+            assert!(
+                !st.locked_here.contains_key(&id),
+                "lapse must clear locked_here even without a write session"
+            );
+            assert!(
+                !st.suspects.contains(&id),
+                "no write session: do not mark suspect"
+            );
+        }
+        let applied = h.repl.apply(2, 2, &newer);
+        assert!(
+            !matches!(&applied, Err(e) if locked_here_retry(e)),
+            "peer Data must not stay stuck on locked_here after the lapse"
+        );
+        assert!(in_sync(&h.repl), "in_sync becomes true after the lapse");
+        // A later release_ref after drop_held must not underflow.
+        h.repl.session_closed(id);
+        assert!(
+            !h.repl.state().locked_here.contains_key(&id),
+            "a later session_closed is a no-op, not an underflow"
+        );
+        assert!(in_sync(&h.repl));
+    }
+
+    /// Lapse decrements locked_here once: it must not drop another
+    /// genuine holder's count, and a second close (later release or
+    /// settle) must not underflow.
+    #[test]
+    fn lapse_does_not_underflow_or_clear_another_holders_locked_here() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        std::fs::write(h.backing.path().join("f"), b"x").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        h.repl.session_opened(id);
+        h.repl.session_opened(id);
+        assert_eq!(h.repl.state().locked_here.get(&id).copied(), Some(2));
+
+        // Version missing (a hold can lapse before one is announced).
+        h.repl.on_lease_lapsed(id, None);
+        assert_eq!(
+            h.repl.state().locked_here.get(&id).copied(),
+            Some(1),
+            "a live holder's refcount must remain"
+        );
+        let probe = Entry::Attr {
+            id,
+            path: b"f".to_vec(),
+            version: ver(1),
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        };
+        assert!(
+            matches!(h.repl.apply(2, 2, &probe), Err(e) if locked_here_retry(&e)),
+            "the remaining holder still blocks apply"
+        );
+
+        // The remaining holder ends; further closes/lapses are no-ops.
+        h.repl.session_closed(id);
+        assert!(!h.repl.state().locked_here.contains_key(&id));
+        h.repl.session_closed(id);
+        h.repl.on_lease_lapsed(id, None);
+        h.repl.on_lease_lapsed(id, Some(ver(2)));
+        assert!(!h.repl.state().locked_here.contains_key(&id));
+        assert!(
+            !matches!(h.repl.apply(2, 2, &probe), Err(e) if locked_here_retry(&e)),
+            "after the last holder ends, apply is not blocked on locked_here"
+        );
+    }
+
+    fn read(h: &Harness, p: &[u8]) -> Option<Vec<u8>> {
+        std::fs::read(h.backing.path().join(String::from_utf8_lossy(p).as_ref())).ok()
+    }
+
+    fn put(h: &Harness, p: &[u8], id: FileId, v: Option<Version>, body: &[u8]) {
+        let full = h.backing.path().join(String::from_utf8_lossy(p).as_ref());
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, body).unwrap();
+        let mut st = h.repl.state();
+        st.index.insert(p, id);
+        if let Some(v) = v {
+            st.index.take_version(id, v, &[]);
+        }
+    }
+
+    fn place(h: &Harness) -> crate::repl::place::Pass {
+        h.repl.place_winners(&mut std::collections::HashSet::new())
+    }
+
+    fn journal_len(h: &Harness) -> usize {
+        h.repl.state().journal.entries().count()
+    }
+
+    /// 0x2 r2 shape (n1/n2): the FileId that holds the live path on n3
+    /// sits only in its FileId conflict copy here, and the live path is
+    /// free. The placement pass moves it back, without journaling.
+    #[test]
+    fn placement_moves_a_conflict_copy_back_to_a_free_live_path() {
+        let h = start();
+        let x = FileId([0x57; 16]);
+        let side = conflict(b"f0", x);
+        put(&h, &side, x, Some(ver_at(1, 3, 3)), b"payload\n");
+        let before = journal_len(&h);
+        place(&h);
+        assert_eq!(read(&h, b"f0").as_deref(), Some(&b"payload\n"[..]));
+        assert_eq!(read(&h, &side), None);
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f0"), Some(x));
+        assert_eq!(st.index.get(&side), None);
+        assert_eq!(st.index.version(&x), Some(ver_at(1, 3, 3)));
+        drop(st);
+        assert_eq!(
+            journal_len(&h),
+            before,
+            "the move is local: nothing journaled"
+        );
+    }
+
+    /// 0x2 r2 shape (n3): the FileId already holds the live path.
+    #[test]
+    fn placement_leaves_a_file_that_holds_its_live_path() {
+        let h = start();
+        let x = FileId([0x57; 16]);
+        put(&h, b"f0", x, Some(ver_at(1, 3, 3)), b"payload\n");
+        let pass = place(&h);
+        assert_eq!(pass.moved, 0);
+        assert_eq!(read(&h, b"f0").as_deref(), Some(&b"payload\n"[..]));
+        assert_eq!(h.repl.state().index.get(b"f0"), Some(x));
+    }
+
+    /// 0x5 r1 shape (n2/n3): the lesser version holds the live path and
+    /// the greater one sits in its FileId conflict copy. The newest takes
+    /// the live path and the other goes to its own FileId conflict name,
+    /// which is where n1 already has them.
+    #[test]
+    fn placement_swaps_a_newer_conflict_copy_onto_the_live_path() {
+        let h = start();
+        let lesser = FileId([0x2b; 16]);
+        let greater = FileId([0x33; 16]);
+        let g_side = conflict(b"a/f3", greater);
+        let l_side = conflict(b"a/f3", lesser);
+        put(&h, b"a/f3", lesser, Some(ver_at(1, 2, 2)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(2, 1, 1)), b"greater\n");
+        let before = journal_len(&h);
+        place(&h);
+        assert_eq!(read(&h, b"a/f3").as_deref(), Some(&b"greater\n"[..]));
+        assert_eq!(read(&h, &l_side).as_deref(), Some(&b"lesser\n"[..]));
+        assert_eq!(read(&h, &g_side), None);
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"a/f3"), Some(greater));
+        assert_eq!(st.index.get(&l_side), Some(lesser));
+        assert_eq!(st.index.get(&g_side), None);
+        assert_eq!(st.index.version(&greater), Some(ver_at(2, 1, 1)));
+        assert_eq!(st.index.version(&lesser), Some(ver_at(1, 2, 2)));
+        drop(st);
+        assert_eq!(
+            journal_len(&h),
+            before,
+            "the swap is local: nothing journaled"
+        );
+        // n1's placement: already right, and a second pass changes nothing.
+        assert_eq!(place(&h), crate::repl::place::Pass::default());
+        assert_eq!(read(&h, b"a/f3").as_deref(), Some(&b"greater\n"[..]));
+    }
+
+    /// Version order is seq, then node, then disk: a copy with the same
+    /// seq and node but a greater disk is newer.
+    #[test]
+    fn placement_orders_versions_by_disk_last() {
+        let h = start();
+        let a = FileId([0x41; 16]);
+        let b = FileId([0x42; 16]);
+        let b_side = conflict(b"f", b);
+        put(&h, b"f", a, Some(ver_at(3, 2, 1)), b"a\n");
+        put(&h, &b_side, b, Some(ver_at(3, 2, 7)), b"b\n");
+        place(&h);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(b));
+        assert_eq!(h.repl.state().index.get(&conflict(b"f", a)), Some(a));
+    }
+
+    /// An unknown version or equal versions: nothing moves.
+    #[test]
+    fn placement_leaves_unknown_and_equal_versions_alone() {
+        let h = start();
+        let live = FileId([0x51; 16]);
+        let copy = FileId([0x52; 16]);
+        let side = conflict(b"u", copy);
+        put(&h, b"u", live, None, b"live\n");
+        put(&h, &side, copy, Some(ver_at(9, 1, 1)), b"copy\n");
+        let tie_live = FileId([0x61; 16]);
+        let tie_copy = FileId([0x62; 16]);
+        let tie_side = conflict(b"t", tie_copy);
+        put(&h, b"t", tie_live, Some(ver_at(2, 1, 1)), b"live\n");
+        put(&h, &tie_side, tie_copy, Some(ver_at(2, 1, 1)), b"copy\n");
+        let unknown_copy = FileId([0x71; 16]);
+        let unknown_side = conflict(b"n", unknown_copy);
+        put(&h, &unknown_side, unknown_copy, None, b"copy\n");
+        let pass = place(&h);
+        assert_eq!(pass.moved, 0);
+        assert_eq!((pass.deferred, pass.waiting), (0, 3));
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"u"), Some(live));
+        assert_eq!(st.index.get(&side), Some(copy));
+        assert_eq!(st.index.get(b"t"), Some(tie_live));
+        assert_eq!(st.index.get(&tie_side), Some(tie_copy));
+        assert_eq!(st.index.get(b"n"), None);
+        assert_eq!(st.index.get(&unknown_side), Some(unknown_copy));
+        drop(st);
+        assert_eq!(read(&h, b"u").as_deref(), Some(&b"live\n"[..]));
+        assert_eq!(read(&h, b"n"), None);
+    }
+
+    /// Either file locked here or in a session: skipped, then moved on a
+    /// later pass once the lock is gone.
+    #[test]
+    fn placement_skips_a_locked_pair_and_retries() {
+        let h = start();
+        let lesser = FileId([0x81; 16]);
+        let greater = FileId([0x82; 16]);
+        let g_side = conflict(b"k", greater);
+        put(&h, b"k", lesser, Some(ver_at(1, 1, 1)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(5, 1, 1)), b"greater\n");
+        h.repl.state().locked_here.insert(lesser, 1);
+        let pass = place(&h);
+        assert_eq!((pass.moved, pass.deferred), (0, 1));
+        assert_eq!(h.repl.state().index.get(b"k"), Some(lesser));
+        h.repl.state().locked_here.remove(&lesser);
+        h.repl.state().locked_here.insert(greater, 1);
+        assert_eq!(place(&h).moved, 0);
+        assert_eq!(h.repl.state().index.get(b"k"), Some(lesser));
+        h.repl.state().locked_here.remove(&greater);
+        place(&h);
+        assert_eq!(h.repl.state().index.get(b"k"), Some(greater));
+    }
+
+    /// The background loop runs a pass when a namespace entry was applied.
+    #[test]
+    fn placement_loop_wakes_on_an_applied_namespace_entry() {
+        let h = start();
+        let lesser = FileId([0x91; 16]);
+        let greater = FileId([0x92; 16]);
+        let g_side = conflict(b"w", greater);
+        put(&h, b"w", lesser, Some(ver_at(1, 1, 1)), b"lesser\n");
+        put(&h, &g_side, greater, Some(ver_at(4, 1, 1)), b"greater\n");
+        h.repl
+            .placement_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        h.repl.cv.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.repl.state().index.get(b"w") != Some(greater) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the loop did not place the newest version"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(read(&h, b"w").as_deref(), Some(&b"greater\n"[..]));
+    }
+
+    fn unversioned_remove(id: FileId, path: &[u8], last_link: bool) -> Entry {
+        Entry::Remove {
+            id: Some(id),
+            path: path.to_vec(),
+            dir: false,
+            version: None,
+            lineage: Vec::new(),
+            last_link,
+        }
+    }
+
+    /// 0x5 r3 shape (n3): the FileId lives only in its FileId conflict
+    /// copy here; the origin removed its last link at the live path. The
+    /// copy goes too, and the record with it.
+    #[test]
+    fn last_link_remove_follows_the_fileid_into_its_conflict_copy() {
+        let h = start();
+        let x = FileId([0xfa; 16]);
+        let side = conflict(b"a/f3", x);
+        put(&h, &side, x, Some(ver_at(4, 3, 3)), b"sidecar\n");
+        let applied = h.repl.apply(1, 1, &unversioned_remove(x, b"a/f3", true));
+        assert!(matches!(applied, Ok(true)));
+        assert_eq!(read(&h, &side), None, "the conflict copy must go");
+        let st = h.repl.state();
+        assert_eq!(st.index.get(&side), None);
+        assert!(st.index.rec(&x).is_none(), "no record is left");
+    }
+
+    /// The origin removed the last link at the live path; here the file
+    /// also has a FileId conflict copy link: both go. Another FileId at
+    /// an unrelated path stays.
+    #[test]
+    fn last_link_remove_takes_every_path_of_the_fileid() {
+        let h = start();
+        let x = FileId([0xe1; 16]);
+        let other = FileId([0xe2; 16]);
+        put(&h, b"f", x, Some(ver_at(2, 1, 1)), b"x\n");
+        let side = conflict(b"f", x);
+        std::fs::hard_link(
+            h.backing.path().join("f"),
+            h.backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
+        )
+        .unwrap();
+        h.repl.state().index.insert(&side, x);
+        put(&h, b"g", other, Some(ver_at(1, 1, 1)), b"other\n");
+        assert!(matches!(
+            h.repl.apply(2, 2, &unversioned_remove(x, b"f", true)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f"), None);
+        assert_eq!(read(&h, &side), None);
+        assert_eq!(read(&h, b"g").as_deref(), Some(&b"other\n"[..]));
+        let st = h.repl.state();
+        assert!(st.index.rec(&x).is_none());
+        assert_eq!(st.index.get(b"g"), Some(other));
+    }
+
+    /// Removing one of several hard links (not the last): only that path
+    /// goes; the other link keeps the file and its record on this peer.
+    #[test]
+    fn non_last_link_remove_keeps_the_other_links() {
+        let h = start();
+        let x = FileId([0xd1; 16]);
+        put(&h, b"f", x, Some(ver_at(3, 1, 1)), b"shared\n");
+        std::fs::hard_link(h.backing.path().join("f"), h.backing.path().join("h")).unwrap();
+        h.repl.state().index.insert(b"h", x);
+        assert!(matches!(
+            h.repl.apply(2, 2, &unversioned_remove(x, b"f", false)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f"), None);
+        assert_eq!(read(&h, b"h").as_deref(), Some(&b"shared\n"[..]));
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"h"), Some(x));
+        assert_eq!(st.index.version(&x), Some(ver_at(3, 1, 1)));
+    }
+
+    /// A last-link Remove whose path names another FileId here leaves
+    /// that file alone (it still removes the FileId's own paths).
+    #[test]
+    fn last_link_remove_leaves_another_file_at_the_path() {
+        let h = start();
+        let x = FileId([0xc1; 16]);
+        let y = FileId([0xc2; 16]);
+        let side = conflict(b"f", x);
+        put(&h, b"f", y, Some(ver_at(5, 2, 2)), b"winner\n");
+        put(&h, &side, x, Some(ver_at(1, 1, 1)), b"loser\n");
+        assert!(matches!(
+            h.repl.apply(1, 1, &unversioned_remove(x, b"f", true)),
+            Ok(true)
+        ));
+        assert_eq!(read(&h, b"f").as_deref(), Some(&b"winner\n"[..]));
+        assert_eq!(read(&h, &side), None);
+        assert_eq!(h.repl.state().index.get(b"f"), Some(y));
+    }
+    fn table_info(h: &Harness, f: FileId) -> crate::net::wire::VersionInfo {
+        let t = h.repl.locks.versions();
+        let t = crate::repl::core::lock(&t);
+        t.get(&f).cloned().unwrap_or_default()
+    }
+
+    fn table_holders(h: &Harness, f: FileId, v: Version, holders: &[crate::config::NodeId]) {
+        let t = h.repl.locks.versions();
+        crate::repl::core::lock(&t).on_holders(f, v, holders);
+    }
+
+    /// 0x5 r3 shape (n1/n2): this node (1) has no record of the file but
+    /// is still a holder and committed holder of its version. It drops
+    /// itself, locally and for the voters, and only itself.
+    #[test]
+    fn a_node_without_a_record_stops_being_a_holder() {
+        let h = start();
+        let x = FileId([0xfa; 16]);
+        let v = ver_at(4, 3, 3);
+        table_holders(&h, x, v, &[1, 2, 3]);
+        assert_eq!(table_info(&h, x).committed_holders, [1, 2, 3]);
+        assert_eq!(h.repl.drop_holdings_without_record(), 1);
+        let i = table_info(&h, x);
+        assert_eq!(i.holders, [2, 3]);
+        assert_eq!(i.committed_holders, [2, 3]);
+        assert_eq!(i.committed, Some(v));
+        assert_eq!(h.repl.drop_holdings_without_record(), 0, "done once");
+    }
+
+    /// The only holder, or a node that still has a record (a live file or
+    /// a tombstone), stays a holder.
+    #[test]
+    fn a_holder_with_a_record_or_alone_stays() {
+        let h = start();
+        let alone = FileId([0xa1; 16]);
+        table_holders(&h, alone, ver_at(2, 1, 1), &[1]);
+        let live = FileId([0xa2; 16]);
+        put(&h, b"f", live, Some(ver_at(3, 1, 1)), b"x\n");
+        table_holders(&h, live, ver_at(3, 1, 1), &[1, 2]);
+        let buried = FileId([0xa3; 16]);
+        h.repl.state().index.bury(buried, ver_at(5, 2, 2));
+        table_holders(&h, buried, ver_at(5, 2, 2), &[1, 2]);
+        assert_eq!(h.repl.drop_holdings_without_record(), 0);
+        assert_eq!(table_info(&h, alone).committed_holders, [1]);
+        assert_eq!(table_info(&h, live).holders, [1, 2]);
+        assert_eq!(table_info(&h, buried).holders, [1, 2]);
+    }
+
+    /// After a restart `holders` is empty while `awaiting` is rebuilt: an
+    /// acknowledgement must still announce this node (it has the file),
+    /// or voters would read the set as this node dropping its copy.
+    #[test]
+    fn an_ack_after_a_restart_still_announces_this_node() {
+        let h = start();
+        let x = FileId([0xb1; 16]);
+        let v = ver_at(6, 1, 1);
+        put(&h, b"f", x, Some(v), b"x\n");
+        table_holders(&h, x, v, &[1]);
+        h.repl.state().awaiting.insert(1, (x, v));
+        h.repl.on_ack(2, 1);
+        assert_eq!(table_info(&h, x).holders, [1, 2]);
+    }
+
+    fn unknown_data(id: FileId, path: &[u8], seq: u64) -> Entry {
+        Entry::Data {
+            id,
+            path: path.to_vec(),
+            version: Version {
+                seq,
+                node: 3,
+                disk: 3,
+            },
+            size: 25,
+            attrs: Attrs::default(),
+            lineage: Vec::new(),
+        }
+    }
+
+    fn skipped_enoent(r: &Applied) -> bool {
+        matches!(r, Err(ApplyError::Skip(e)) if e.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn show(r: &Applied) -> String {
+        match r {
+            Ok(b) => format!("Ok({b})"),
+            Err(ApplyError::Skip(e)) => format!("Skip({e})"),
+            Err(ApplyError::Retry(e)) => format!("Retry({e})"),
+        }
+    }
+
+    /// 0x5 r3: n1/n2 had no record of the winner 23b4e05b and live b/f3
+    /// was free when its Data (seq 1 node 3) arrived. It was skipped with
+    /// ENOENT. It must not be skipped: the whole file is copied (here no
+    /// peer is connected, so the entry is retried instead).
+    #[test]
+    fn data_for_an_unknown_file_at_a_free_path_is_not_skipped() {
+        let h = start();
+        let winner = FileId([0x23; 16]);
+        let r = h.repl.apply(3, 3, &unknown_data(winner, b"b/f3", 1));
+        assert!(
+            !skipped_enoent(&r),
+            "Data for a FileId unknown here must not be skipped: {}",
+            show(&r)
+        );
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+    }
+
+    /// 0x6 r1 root f0: same shape at a root path.
+    #[test]
+    fn data_for_an_unknown_root_file_is_not_skipped() {
+        let h = start();
+        let f0 = FileId([0xfa; 16]);
+        let r = h.repl.apply(2, 2, &unknown_data(f0, b"f0", 1));
+        assert!(
+            !skipped_enoent(&r),
+            "Data for a FileId unknown here must not be skipped: {}",
+            show(&r)
+        );
+    }
+
+    /// A retry after a failed copy has bound the FileId (record without a
+    /// version, file still missing): it must still copy the whole file.
+    #[test]
+    fn retry_after_binding_an_unknown_file_is_not_skipped() {
+        let h = start();
+        let id = FileId([0x24; 16]);
+        h.repl.state().index.insert(b"f", id);
+        let r = h.repl.apply(3, 3, &unknown_data(id, b"f", 1));
+        assert!(!skipped_enoent(&r), "{}", show(&r));
+    }
+
+    /// The path is another FileId's here (indexed): left untouched.
+    #[test]
+    fn data_for_an_unknown_file_leaves_a_taken_path_untouched() {
+        let h = start();
+        let other = FileId([0xd3; 16]);
+        let unknown = FileId([0x23; 16]);
+        std::fs::write(h.backing.path().join("f"), b"other\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", other);
+            st.index.take_version(
+                other,
+                Version {
+                    seq: 1,
+                    node: 1,
+                    disk: 1,
+                },
+                &[],
+            );
+        }
+        let r = h.repl.apply(3, 3, &unknown_data(unknown, b"f", 1));
+        assert!(matches!(r, Ok(false)), "{}", show(&r));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"other\n"
+        );
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(other));
+        assert!(!st.index.has_record(&unknown));
+    }
+
+    /// An unindexed file sits at the path (not recorded here): left
+    /// untouched, current behaviour.
+    #[test]
+    fn data_for_an_unknown_file_leaves_an_unindexed_file_untouched() {
+        let h = start();
+        let unknown = FileId([0x25; 16]);
+        std::fs::write(h.backing.path().join("g"), b"unrecorded\n").unwrap();
+        let r = h.repl.apply(3, 3, &unknown_data(unknown, b"g", 1));
+        // No connected node to pull from: retried, not applied.
+        assert!(!matches!(r, Ok(true)), "{}", show(&r));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("g")).unwrap(),
+            b"unrecorded\n"
+        );
+        assert_eq!(h.repl.state().index.get(b"g"), None);
+    }
+
+    fn rename_entry(id: FileId, from: &[u8], to: &[u8]) -> Entry {
+        Entry::Rename {
+            id: Some(id),
+            from: from.to_vec(),
+            to: to.to_vec(),
+            flags: 0,
+        }
+    }
+
+    /// 0x4 r1, option 2: n3 had FileId 61680b0a recorded at c/f1 with no
+    /// file there. n2's Rename c/f1 -> f3 (entry 3170) was skipped with
+    /// ENOENT and the record stayed at c/f1. The record must move to f3
+    /// when f3 is free.
+    #[test]
+    fn rename_of_a_stale_record_moves_it_to_a_free_path() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"c/f1", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        let st = h.repl.state();
+        assert_eq!(
+            st.index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"f3".to_vec())
+        );
+        assert_eq!(st.index.get(b"c/f1"), None);
+        assert_eq!(st.index.version(&id), Some(ver(1)));
+    }
+
+    /// Option 2 guard: `to` holds another file (here unindexed): the
+    /// record stays, current behaviour (skip).
+    #[test]
+    fn rename_of_a_stale_record_leaves_a_busy_target_untouched() {
+        let h = start();
+        let id = FileId([0x62; 16]);
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        std::fs::write(h.backing.path().join("f3"), b"other\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"c/f1", id);
+            st.index.take_version(id, ver(1), &[]);
+        }
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(skipped_enoent(&r), "{}", show(&r));
+        let st = h.repl.state();
+        assert_eq!(
+            st.index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"c/f1".to_vec())
+        );
+        drop(st);
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f3")).unwrap(),
+            b"other\n"
+        );
+    }
+
+    /// Option 2 guard: the source file exists, but the Rename fails ENOENT
+    /// because the target's parent directory is missing: nothing moves.
+    #[test]
+    fn rename_enoent_with_the_source_present_does_not_move_the_record() {
+        let h = start();
+        let id = FileId([0x63; 16]);
+        put(&h, b"f", id, Some(ver(1)), b"here\n");
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"f", b"nodir/g"));
+        assert!(skipped_enoent(&r), "{}", show(&r));
+        assert_eq!(
+            h.repl.state().index.path_of(&id).map(<[u8]>::to_vec),
+            Some(b"f".to_vec())
+        );
+    }
+
+    /// Data entry for `id` at `path` with version seq `seq` node 2 and the
+    /// lineage [seq 1 node 3] (the 0x4 r1 shape: n3 had seq 1 node 3).
+    fn data_from_node2(id: FileId, path: &[u8], seq: u64) -> Entry {
+        Entry::Data {
+            id,
+            path: path.to_vec(),
+            version: Version {
+                seq,
+                node: 2,
+                disk: 2,
+            },
+            size: 42848,
+            attrs: Attrs::default(),
+            lineage: vec![Version {
+                seq: 1,
+                node: 3,
+                disk: 3,
+            }],
+        }
+    }
+
+    /// Sets up n3 of 0x4 r1: FileId recorded at c/f1, version seq 1, no
+    /// file at c/f1.
+    fn stale_record_at_c_f1(h: &Harness, id: FileId) {
+        std::fs::create_dir(h.backing.path().join("c")).unwrap();
+        let mut st = h.repl.state();
+        st.index.insert(b"c/f1", id);
+        st.index.take_version(
+            id,
+            Version {
+                seq: 1,
+                node: 3,
+                disk: 3,
+            },
+            &[],
+        );
+    }
+
+    fn index_path(h: &Harness, id: FileId) -> Option<Vec<u8>> {
+        h.repl.state().index.path_of(&id).map(<[u8]>::to_vec)
+    }
+
+    /// 0x4 r1 reproduction: n2's Rename c/f1 -> f3 (entry 3170) is skipped
+    /// on b80c210 but now moves the record; the following Data (path f3,
+    /// seq 2 node 2) must then copy the whole file to f3, not be skipped.
+    #[test]
+    fn stale_record_rename_then_data_copies_to_the_new_path() {
+        let h = start();
+        let id = FileId([0x61; 16]);
+        stale_record_at_c_f1(&h, id);
+        let r = h.repl.apply(2, 2, &rename_entry(id, b"c/f1", b"f3"));
+        assert!(matches!(r, Ok(true)), "rename: {}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(
+            !skipped_enoent(&r),
+            "Data after the moved record must not be skipped: {}",
+            show(&r)
+        );
+        // No connected node to copy from here: retried, not skipped.
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+    }
+
+    /// Option 1 without the Rename: the record is still at the missing
+    /// c/f1 when Data with path f3 arrives. If f3 is free, the record
+    /// moves to f3 and the whole file is copied there.
+    #[test]
+    fn data_for_a_stale_record_moves_it_to_the_free_hint() {
+        let h = start();
+        let id = FileId([0x64; 16]);
+        stale_record_at_c_f1(&h, id);
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(!skipped_enoent(&r), "{}", show(&r));
+        assert!(matches!(r, Err(ApplyError::Retry(_))), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"f3".to_vec()));
+        assert_eq!(h.repl.state().index.get(b"c/f1"), None);
+    }
+
+    /// Option 1 guard: the hint path holds another file (unindexed): the
+    /// record stays at c/f1 and the file at the hint is untouched.
+    #[test]
+    fn data_for_a_stale_record_leaves_a_busy_hint_untouched() {
+        let h = start();
+        let id = FileId([0x65; 16]);
+        stale_record_at_c_f1(&h, id);
+        std::fs::write(h.backing.path().join("f3"), b"other\n").unwrap();
+        let r = h.repl.apply(2, 2, &data_from_node2(id, b"f3", 2));
+        assert!(!matches!(r, Ok(true)), "{}", show(&r));
+        assert_eq!(index_path(&h, id), Some(b"c/f1".to_vec()));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f3")).unwrap(),
+            b"other\n"
+        );
     }
 }

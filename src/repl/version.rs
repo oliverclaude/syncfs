@@ -231,6 +231,52 @@ impl VersionTable {
         });
     }
 
+    /// `from` announced that `holders` have `version`. A sender missing
+    /// from the set it sent no longer holds its copy (it has no record of
+    /// the file any more): only `from` is dropped, and never the last
+    /// holder. Otherwise as [`on_holders`](Self::on_holders).
+    pub fn on_holders_from(
+        &mut self,
+        from: NodeId,
+        file: FileId,
+        version: Version,
+        holders: &[NodeId],
+    ) {
+        if holders.contains(&from) {
+            self.on_holders(file, version, holders);
+        } else {
+            self.drop_holder(file, version, from);
+        }
+    }
+
+    /// `node` no longer holds `version` of `file`: drops it from the
+    /// holders (if `version` is the latest) and the committed holders (if
+    /// it is the committed one), unless it is the only one left.
+    pub fn drop_holder(&mut self, file: FileId, version: Version, node: NodeId) {
+        if !self.files.contains_key(&file) {
+            return;
+        }
+        self.update(file, |r| {
+            let i = &mut r.info;
+            let drop_from = |set: &mut Vec<NodeId>| {
+                if set.contains(&node) && set.len() > 1 {
+                    set.retain(|h| *h != node);
+                }
+            };
+            if i.latest == Some(version) {
+                drop_from(&mut i.holders);
+            }
+            if i.committed == Some(version) {
+                drop_from(&mut i.committed_holders);
+            }
+        });
+    }
+
+    /// Every file's entry.
+    pub fn files(&self) -> impl Iterator<Item = (&FileId, &VersionInfo)> {
+        self.files.iter().map(|(f, r)| (f, &r.info))
+    }
+
     /// Counts for the status files.
     pub fn summary(&self) -> serde_json::Value {
         let pending = self.files.values().filter(|r| r.info.pending).count();
@@ -364,5 +410,46 @@ mod tests {
         // Older news only moves `committed`.
         t.on_holders(F, v(3, 1), &[1, 3]);
         assert_eq!(t.get(&F).unwrap().committed, Some(v(4, 2)));
+    }
+
+    #[test]
+    fn a_sender_missing_from_its_holders_drops_only_itself() {
+        let mut t = VersionTable::new(2);
+        t.on_holders(F, v(4, 3), &[1, 2, 3]);
+        let i = t.get(&F).unwrap();
+        assert_eq!(i.committed_holders, [1, 2, 3]);
+        // Node 1 has no record any more: it sends the set without itself.
+        t.on_holders_from(1, F, v(4, 3), &[2, 3]);
+        let i = t.get(&F).unwrap();
+        assert_eq!(i.holders, [2, 3]);
+        assert_eq!(i.committed_holders, [2, 3]);
+        assert_eq!(i.committed, Some(v(4, 3)), "still committed");
+        // Node 2 too, naming only node 3: node 3 stays, nobody is added.
+        t.on_holders_from(2, F, v(4, 3), &[3]);
+        assert_eq!(t.get(&F).unwrap().committed_holders, [3]);
+        // The last holder is never dropped.
+        t.on_holders_from(3, F, v(4, 3), &[]);
+        let i = t.get(&F).unwrap();
+        assert_eq!(
+            (i.holders.clone(), i.committed_holders.clone()),
+            (vec![3], vec![3])
+        );
+        // A sender in its own set still adds holders.
+        t.on_holders_from(1, F, v(4, 3), &[1, 3]);
+        assert_eq!(t.get(&F).unwrap().holders, [1, 3]);
+        // Unknown files are not created by a drop.
+        t.on_holders_from(1, FileId([9; 16]), v(1, 1), &[2]);
+        assert!(t.get(&FileId([9; 16])).is_none());
+    }
+
+    #[test]
+    fn a_drop_for_an_older_committed_version_leaves_latest_alone() {
+        let mut t = VersionTable::new(2);
+        t.on_holders(F, v(4, 3), &[1, 3]);
+        t.on_holders(F, v(5, 2), &[1, 2]);
+        t.on_holders_from(1, F, v(4, 3), &[3]);
+        let i = t.get(&F).unwrap();
+        assert_eq!(i.latest, Some(v(5, 2)));
+        assert_eq!(i.holders, [1, 2]);
     }
 }

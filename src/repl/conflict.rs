@@ -6,8 +6,9 @@
 use std::io;
 use std::time::SystemTime;
 
+use super::net::ApplyError;
 use crate::config::NodeId;
-use crate::net::wire::{Entry, FileId, NodeKind, Version};
+use crate::net::wire::{Attrs, Entry, FileId, NodeKind, Version};
 
 use super::backing::attrs_of;
 use super::core::Repl;
@@ -23,6 +24,33 @@ pub fn conflict_name(path: &[u8], me: NodeId, at: SystemTime) -> Vec<u8> {
     let mut out = path.to_vec();
     out.extend_from_slice(format!(".syncfs-conflict-{me}-{ts}").as_bytes());
     out
+}
+
+/// A deterministic conflict path for a file set aside because two
+/// FileIds met at `path`. The name uses the loser's FileId (full
+/// 16-byte lowercase hex) so every node agrees even when the file
+/// has no version (issue #2).
+pub fn fileid_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
+    let mut out = path.to_vec();
+    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    out.extend_from_slice(format!(".syncfs-conflict-{hex}").as_bytes());
+    out
+}
+
+/// Whether `path` is a conflict-copy name (`….syncfs-conflict-…`),
+/// either a FileId-hex B4 copy or a UTC keep-if-diverged copy.
+pub fn is_conflict_copy_path(path: &[u8]) -> bool {
+    const MARK: &[u8] = b".syncfs-conflict-";
+    path.windows(MARK.len()).any(|w| w == MARK)
+}
+
+/// A missing version is older than any real one (seq starts at 1).
+fn version_or_none(v: Option<Version>) -> Version {
+    v.filter(|v| v.seq > 0).unwrap_or(Version {
+        seq: 0,
+        node: 0,
+        disk: 0,
+    })
 }
 
 impl Repl {
@@ -130,6 +158,151 @@ impl Repl {
         );
         Ok(())
     }
+
+    /// The newest known version of `id`: already in the index, or a
+    /// Data/Attr still queued in any inbox (the Create entry itself
+    /// carries no version).
+    fn version_for(&self, id: FileId) -> Option<Version> {
+        if let Some(v) = self.state().index.version(&id).filter(|v| v.seq > 0) {
+            return Some(v);
+        }
+        let inbox = super::core::lock(&self.inbox);
+        let mut found = None;
+        for ib in inbox.values() {
+            for q in ib.queue.values() {
+                let v = match &q.entry {
+                    Entry::Data {
+                        id: fid, version, ..
+                    } if *fid == id && version.seq > 0 => Some(*version),
+                    Entry::Attr {
+                        id: fid, version, ..
+                    } if *fid == id && version.seq > 0 => Some(*version),
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    found = Some(found.map_or(v, |f: Version| f.max(v)));
+                }
+            }
+        }
+        found
+    }
+
+    /// Moves `id` from `path` to the FileId conflict name, keeping the
+    /// same FileId and its version, and journals a Rename so peers
+    /// apply the same path.
+    pub(crate) fn sideline_as_conflict(&self, id: FileId, path: &[u8]) -> io::Result<Vec<u8>> {
+        let name = fileid_conflict_name(path, id);
+        if self.state().index.get(&name) == Some(id) && self.backing.exists(&name) {
+            if self.state().index.get(path) == Some(id) {
+                if let Err(e) = self.backing.remove(path, false) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(e);
+                    }
+                }
+                self.invalidate_entry(path);
+                let mut st = self.state();
+                st.index.remove_path(path);
+            }
+            return Ok(name);
+        }
+        if self.backing.exists(path) {
+            self.backing.copy_file(path, &name)?;
+            if let Err(e) = self.backing.remove(path, false) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+        }
+        self.invalidate_entry(path);
+        self.invalidate_entry(&name);
+        let mut st = self.state();
+        // Add the conflict path first so remove_path is not the last link
+        // (that would drop the FileRec and its version).
+        st.index.insert(&name, id);
+        if st.index.get(path) == Some(id) {
+            st.index.remove_path(path);
+        }
+        self.append(
+            &mut st,
+            Entry::Rename {
+                id: Some(id),
+                from: path.to_vec(),
+                to: name.clone(),
+                flags: 0,
+            },
+        );
+        drop(st);
+        self.cv.notify_all();
+        Ok(name)
+    }
+
+    /// `path` already names another file: pick a winner by Version (seq,
+    /// then node, then disk; an unversioned file loses to any real
+    /// Version; FileId breaks a tie) and keep the loser as a conflict
+    /// copy named `path.syncfs-conflict-<fileid-hex>`, same FileId, and
+    /// journal a Rename when the local file is the one moved, or a
+    /// Sideline when the incoming file is created at the FileId name
+    /// (issue #2).
+    ///
+    /// Does not skip: skipping would still advance `applied` and leave
+    /// two FileIds at one path. Does not retry only because a version
+    /// is unknown.
+    pub(crate) fn apply_create_at_taken_path(
+        &self,
+        id: FileId,
+        path: &[u8],
+        kind: NodeKind,
+        attrs: &Attrs,
+        rdev: u64,
+        target: &[u8],
+    ) -> Result<bool, ApplyError> {
+        let local_id = self.state().index.get(path);
+        let Some(local_id) = local_id else {
+            return Err(ApplyError::Retry(io::Error::other(
+                "path exists but is not indexed; waiting",
+            )));
+        };
+        if local_id == id {
+            return Ok(false);
+        }
+        let incoming_ver = version_or_none(self.version_for(id));
+        let local_ver = version_or_none(self.state().index.version(&local_id));
+        if (incoming_ver, id) > (local_ver, local_id) {
+            self.sideline_as_conflict(local_id, path)
+                .map_err(ApplyError::Retry)?;
+            self.backing
+                .create(path, kind, attrs, rdev, target)
+                .map_err(ApplyError::Retry)?;
+            let mut st = self.state();
+            st.index.insert(path, id);
+            drop(st);
+            self.cv.notify_all();
+            Ok(true)
+        } else {
+            let name = fileid_conflict_name(path, id);
+            if self.state().index.get(&name) == Some(id) && self.backing.exists(&name) {
+                return Ok(false);
+            }
+            if !self.backing.exists(&name) {
+                self.backing
+                    .create(&name, kind, attrs, rdev, target)
+                    .map_err(ApplyError::Retry)?;
+            }
+            let mut st = self.state();
+            st.index.insert(&name, id);
+            self.append(
+                &mut st,
+                Entry::Sideline {
+                    id,
+                    from: path.to_vec(),
+                    to: name,
+                },
+            );
+            drop(st);
+            self.cv.notify_all();
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -143,5 +316,27 @@ mod tests {
             conflict_name(b"d/f.txt", 3, t),
             b"d/f.txt.syncfs-conflict-3-20260921T141320Z".to_vec()
         );
+        assert_eq!(
+            fileid_conflict_name(
+                b"f",
+                FileId([
+                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                    0x0e, 0x0f, 0x10
+                ])
+            ),
+            b"f.syncfs-conflict-0102030405060708090a0b0c0d0e0f10".to_vec()
+        );
+    }
+
+    #[test]
+    fn conflict_copy_paths_are_recognised() {
+        assert!(is_conflict_copy_path(
+            b"b/f0.syncfs-conflict-d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+        ));
+        assert!(is_conflict_copy_path(
+            b"d/f.txt.syncfs-conflict-3-20260921T141320Z"
+        ));
+        assert!(!is_conflict_copy_path(b"b/f0"));
+        assert!(!is_conflict_copy_path(b"b/f3"));
     }
 }

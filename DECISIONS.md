@@ -18,6 +18,532 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). Follows
+the entry below. On 2026-12-05 Claude chose the one-at-a-time namespace
+turn over several inflight markers keyed by journal seq (the inflight
+slot holds one change; a second local Create, Rename or Remove waits
+instead of compensating a live one). Options 2 (repair guard) and 3
+(peer apply_rename) were not chosen.
+
+**Choice.** Chosen by Claude (5 Dec): keep that one-at-a-time shape, and
+add a panic-safe release guard. `journal_*` returns a `NamespaceTurn`
+whose Drop gives the turn back. `WriteHooks::prepare` returns it as an
+`OpGuard`; `mutate` holds the guard across the backing syscall and
+confirm or abort, so a panic or early return between prepare and
+confirm/abort still releases the turn. confirm and abort no longer give
+the turn themselves.
+
+**Status:** decided, not yet merged (branch `bug/grokbot/#2`).
+
+## 2026-12-05 — Replication: one local namespace change at a time (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
+12-run soak at dc086b5, 0x4 r1 lost node 3's committed Rename `b/f1` ->
+`c/f0`. Node 3's other client thread unlinked `f0` at the same moment.
+The two changes take different path locks, so both ran. The unlink's
+prepare (`finish_leftover_inflight`) ran between the rename's journal
+flush and its syscall, took the live inflight marker for a crash leftover
+and compensated it: the index went back (the renamed FileId at `b/f1`, the
+displaced FileId at `c/f0`), an inverse Rename and an undelete were
+journaled, and the syscall still moved the file. Peers applied both.
+The live repair then refilled the missing `b/f1`.
+
+**Options recorded.** For the lost rename: (1) fix the index/bytes
+mismatch at the root, (2) a repair guard against refilling a path a
+committed rename vacated, (3) a change to how peers apply a Rename whose
+FileId is already at `to`. For the root cause: serialize local namespace
+changes (the inflight marker holds one change), or keep several inflight
+markers keyed by journal seq (changes the stored marker and its recovery).
+
+**Choice.** Chosen by Claude (5 Dec): option 1, not 2 or 3. Implemented as
+a per-node namespace turn. `prepare` of a Create, Rename or Remove takes
+it, and `confirm` or `abort` gives it back (as does `prepare` if it
+fails). A change on another path waits instead of compensating a live
+one. `finish_leftover_inflight` now only sees a real leftover (a crash,
+or a confirm or abort that failed). Local only: no protocol, store-format
+or peer change. Different from the unclean-stop compare's "publish reuses
+the indexed FileId" (group B (3)), which this does not touch.
+
+**Status:** decided, not yet merged (branch `bug/grokbot/#2`).
+
+## 2026-12-05 — Replication: the live repair also fetches a missing file at the same committed version (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). In the
+12-run soak at 0505f97, 0x2 r3 left node 1 with a record of FileId
+`a864fcba…` (seq 8 node 1) at `f2` and no file there, while nodes 2 and 3
+had the file at the same version. The repair (see the entry below) only
+fetched when the holder's committed version was newer than the local
+record's, so it left the record: committed equalled local.
+
+**Choice.** Chosen by Claude (5 Dec): extend the repair so it also
+fetches when the committed version equals the local record's version,
+provided this node has no bytes for the record (its backing file is
+missing at every path) and a connected holder, never this node, has the
+bytes. Kept: skips for a file locked here, in a session, being written by
+replication, or with a busy path; an older or unknown version is left
+alone and logged once; an equal version where this node does have bytes
+is left alone, so a same-version copy with different bytes is not
+overwritten. The unclean-stop compare is not changed.
+
+No other options were recorded for this change.
+
+Decided, not yet merged.
+
+## 2026-12-04 — Replication: live repair of a stale record only when a holder's committed version is newer (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), option 3
+of the 0x4 r1 gap (see the entry below). A live repair that fetches every
+index record with no tombstone whose backing file is missing cannot tell
+a stale record from a file deleted here without a record.
+
+**Options** recorded in the 12:49 SAST note:
+
+- A. Repair from a connected VersionInfo holder via `copy_from`; honour
+  `remote.removed`. Accepts resurrecting a delete this node made without
+  recording it, the same policy as the unclean-stop compare.
+- B. More conservative: repair only if an extra signal says the file was
+  not deleted here.
+- C. Limit the repair to records left stale by a failed copy or a skipped
+  Rename here, recording that event in new state.
+
+**Choice.** Repair option B, chosen by Claude (4 Dec, 13:23 SAST): a
+bounded live repair loop (condition-variable `wait_timeout`, no busy
+rescan) fetches through `copy_from` from a connected holder of the
+committed version only when that committed version is newer than the
+local record's version (seq, then node, then disk). Equal, older or
+unknown versions: leave it and log once. Skip anything locked here, in a
+session, or being written by replication; keep the busy-path guards. The
+unclean-stop compare is not changed; Claude is still deciding that
+separately.
+
+Decided, not yet merged.
+
+## 2026-12-04 — Replication: stale records with a missing file: move the record on a skipped Rename, copy on Data, live repair (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), the
+0x4 r1 group A gap at b80c210. n3 had FileId 61680b0a recorded at the
+missing c/f1 (version seq 1 node 3). n2's Rename c/f1 -> f3 (entry 3170)
+was skipped with ENOENT, and the following Data (path f3, seq 2-4) was
+skipped too, because the record was not "unknown here".
+
+**Options** recorded in the 12:00 SAST trace:
+
+1. `apply_data`: "no base" also covers a record with no tombstone whose
+   backing file at `path_of` is missing; bind to the hint if it is free,
+   then `copy_whole`, with the same busy-path guard.
+2. `apply_rename`: if `backing.rename` fails ENOENT but this FileId is
+   indexed (even at a missing path), rebind the index to `to` when `to`
+   is free; otherwise keep the current behaviour and log.
+3. A bounded live repair loop that finds index records with no tombstone
+   whose backing file is missing and fetches them from a VersionInfo
+   holder; skip anything locked here or in a session, and log.
+
+**Choice.** Options 2 + 1 + 3, in that order, chosen by Claude (4 Dec,
+12:39 SAST). Options 2 and 1 are implemented. Option 3 is stopped on a
+design fork: how the repair tells a stale record (fetch it) from a file
+deleted here without a record (do not bring it back).
+
+Decided, not yet merged.
+
+## 2026-12-04 — Replication: Data for a FileId unknown here copies the whole file if the path is free (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), group A
+from the 780c782 classic #2 trace (0x5 r3: n1/n2 skipped the winner
+23b4e05b at b/f3; 0x6 r1: n3 skipped root f0, fa51ac59). A Data entry for
+a FileId this node has no record of, and no tombstone for, went to the
+dirty-pull branch, because `same_base` returns true for a missing local
+version. The dirty pull failed with ENOENT and the entry was skipped.
+Nothing repaired it while the node ran.
+
+**Options** recorded for group A (2026-12-03 23:49 SAST):
+
+1. In `apply_data`, treat "no local record of id and no tombstone" as no
+   base: bind and `copy_whole`. Guard: only if the path is free or
+   already indexed to this id; otherwise leave it for the compare.
+2. Same as 1, but create the copy at the FileId-hex conflict name when
+   the live path holds another FileId, so placement can then pick the
+   winner.
+3. A live "missing FileId" repair in the placement loop, fetching from
+   a holder named in VersionInfo.
+
+**Choice.** Group A option 1, chosen by Claude (4 Dec, 00:22 SAST).
+Group B (1 + 3) and group C (1) are left for later.
+
+In `apply_data`, a FileId with no record and no tombstone, whose file
+is missing, is bound and copied whole if its path is free or already
+maps to this FileId. The same applies to a record without a version
+whose file is missing (a copy that failed after binding), so a retry
+copies too instead of falling back to the dirty pull. If another file
+is at the path (indexed to another FileId, or an unindexed file on
+disk), the current behaviour is kept and the case is logged.
+
+Decided, not yet merged.
+
+## 2026-12-03 — Replication: last-link Remove follows the FileId; a node without a record stops being a holder (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1
+option 4, for 0x5 r3 in the 0f40c74 official soak. One node had the
+FileId only in its FileId conflict copy. A path-only unversioned
+`Remove` of the live path did not reach that copy. The other nodes had
+no record of the file but stayed listed as holders and committed
+holders of its version.
+
+**Options** recorded for option 4 (2026-12-03, after option 3 was
+implemented):
+
+- Following the FileId vs hard links: an unversioned `Remove` is also
+  sent when one of several hard links is unlinked, and a peer cannot
+  tell that from a last-link drop. (a) Follow to every path anyway
+  (breaks hard links); (b) follow only to conflict-copy paths of the
+  FileId; (c) follow only when the live path no longer names the FileId
+  here; (d) add a last-link flag to `Remove` (protocol change).
+- Dropping a holder: `VersionHolders` receivers only added holders, so a
+  smaller set never removed one. (a) A sender missing from the set it
+  sent is dropping its own holding (same message, new meaning);
+  (b) receivers replace their set with the sent one; (c) a new message
+  (protocol change); (d) clear this node's own table only, without a
+  broadcast.
+
+**Choice.** 1(d) and 2(a), chosen by Claude.
+
+1. `Entry::Remove` gains `last_link` (an appended field inside the
+   unreleased protocol 7; the exact-version handshake is unchanged).
+   Origins set it when the remove left the file without a link:
+   tombstone Removes, an unversioned Remove that dropped the record,
+   the last-link drop in `displace_last_link`, and the compensation of
+   a file Create. Unlinking one of several hard links, and directory
+   removes, leave it false. A peer applying an unversioned Remove with
+   the flag removes every indexed path of the FileId, conflict copies
+   included, and drops the record. The Remove's path goes too only if it
+   names that FileId or nothing: a file of another FileId there stays.
+   Without the flag only the path goes.
+2. A node clears itself from the holders and committed holders of files
+   it has no record of (not even a tombstone) by broadcasting the
+   existing `VersionHolders` for each listed version without itself,
+   unless nobody would be left. Receivers, this node included, treat
+   "sender missing from the set it sent" as the sender dropping its own
+   holding and remove only the sender, never the last holder. A sender
+   in its set still adds holders. The check runs in the placement loop
+   (at the start, and after records were dropped).
+
+How it is implemented (not further choices of options):
+- `Entry` is the last field of the stored journal and relay records,
+  and the flag is the last field of `Remove`, so a `Remove` stored before
+  the flag existed lacks one trailing byte. `Record::decode` loads it as
+  `last_link: false`, which keeps the old path-only behaviour.
+- `holders` (the acknowledgement bookkeeping) is not kept over a
+  restart, so an acknowledgement could announce a set without the
+  origin, which receivers would now read as a drop. `on_ack` therefore
+  includes this node while it has a record of the file and leaves it
+  out when it has none.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-12-03 — Replication: newest version takes the live path from its FileId conflict copy (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC1 in
+the 0f40c74 official soak (classic #2 runs 0x2 r2, 0x5 r1, 0x5 r3). Two
+FileIds that met at one path left the loser at
+`path.syncfs-conflict-<fileid-hex>`, but nodes disagreed. 0x2 r2: the
+same FileId held the live path on one node and sat only in its conflict
+copy (live path free) on the others. 0x5 r1: the winner was swapped
+across nodes (a Sideline is skipped where the loser still holds the live
+path). This entry is RC1 option 3; option 4 (0x5 r3) is not implemented
+here.
+
+**Options** recorded for RC1 (from the diagnosis; 1 and 2 were not
+chosen): 1. tighten the Sideline guard so `src == from` is skipped only
+when the FileId is the version winner; 2. move a FileId conflict copy
+back when the live path later becomes free; 3. a live "winner takes the
+path" reconcile by Version; 4. for 0x5 r3, an unversioned Remove /
+last-link drop follows the FileId, and a node without a FileRec does not
+stay a committed holder. Options 3 and 4 were chosen (4 is the entry
+above).
+
+For option 3, these forks were recorded and decided:
+
+- When it runs: when `caught_up()` first holds and when apply drains
+  peer lag; a live loop like `suspect_loop`; or after every applied
+  namespace entry and once after catch-up. **Chosen:** a live background
+  loop, bounded `wait_timeout`, that runs while caught up and wakes
+  whenever a peer's namespace entry was applied.
+- What is recorded: a local-only deterministic rearrange; journal the
+  existing `Rename`; or a new journal entry (protocol change).
+  **Chosen:** local only, no journal, no protocol change.
+- Locks and sessions: skip and log; rearrange anyway; or rekey the lock
+  or session. **Chosen:** skip and log if `locked_here` or a session
+  exists for either file; retry on the next pass.
+- Ties: treat equal Versions like unknown; or break ties by FileId.
+  **Chosen:** equal or unknown version: do nothing and log.
+
+**Choice.** Option 3 with those forks, chosen by Claude. A pass
+(`src/repl/place.rs`) compares each FileId conflict copy with its live
+path. If the copy's Version is newer (seq, then node, then disk), the
+live file moves to its own FileId conflict name and the copy takes the
+live path. If the live path is free, the copy moves back. Both moves
+use `RENAME_NOREPLACE`. A pair is also left alone if replication is
+writing either file, a local namespace change is in flight, or either
+file has other links or is not a regular file. Unknown or equal
+versions are looked at again on the next namespace entry, or after 10 s,
+because a Data entry can make a version known without waking the loop.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-12-03 — Locks: always clear locked_here on lease lapse (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), journal
+lag after the 875105f official soak (0x2 r1 and the hundreds-unacked
+shape): a lease lapsed while `acquire_content` / `ensure_fresh` was
+still running, so there was no matching write session.
+`on_lease_lapsed` returned early, `drop_held` had already removed the
+hold, and the later FUSE `release_ref` found the key not held and
+skipped `session_closed`. `locked_here` stayed set, `open_sessions`
+was 0, and a peer Data retried on "the file is locked here" until
+healing timed out.
+
+**Options** (from the diagnosis; 2–4 were not chosen and are not
+implemented here):
+
+1. Always clear `locked_here` on lapse, even when there is no matching
+   write session (and pass a FileId to the callback when version is
+   missing). Keep the existing no-journal + suspect path when a write
+   session does match. Tradeoff: a local op still in `ensure_fresh`
+   can race with peer apply after the exclusive lease is already gone
+   (arguably correct). Must not underflow a live refcount if another
+   reference still holds a real lock.
+2. Do not `drop_held` until the last FUSE release, but still close a
+   matching write session on lapse (partial revert of `drop_held`).
+   Tradeoff: apply stays blocked until FUSE actually releases; a stuck
+   fd never clears `locked_here`. Risk of reawakening "renewals kept
+   alive" if lapsed holds remain in the table and get renewed.
+3. If `release_ref` finds the key is not held (post-`drop_held`), still
+   `session_closed` for that path's FileId when `locked_here` is set.
+   Tradeoff: needs a reliable FileId after the hold is gone; easy to
+   double-close if lapse already decremented a write session, or to
+   close the wrong id if the path was rebound.
+4. Teach `apply` not to wait on `locked_here` unless the lock manager
+   still holds the file (treat a lapsed/missing hold as stale).
+   Tradeoff: does not fix the leaked counter; a wrong "is it held?"
+   check would apply under a live local session. `in_sync` would still
+   ignore the leak unless that is also changed.
+
+**Choice.** Option 1, chosen by Claude. Lapse decrements `locked_here`
+once for the FileId (saturating; a second close after `drop_held` or
+settle is a no-op). A live holder's remaining count is left in place.
+The callback receives the FileId even when the hold has no version
+yet. Write-session lapse is unchanged (no journal, suspect, keep the
+un-journaled `begin_change` version).
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-12-03 — Locks: close a leftover write session when the lock goes away (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), leftover
+sessions after the f0f167c official soak (0x2 r2, 0x5 r2): a lease lapse
+during a partition Stall or Cut left `st.sessions` and `locked_here`
+set, so `in_sync` stayed false and a peer Data waited on the local lock.
+A related unbind path (`unbind_if_removed`) already cleared `locked_here`
+but did not end the session unless a later `settle_dropped` flush ran.
+
+Claude first chose leftover-session fix option 1 (end the write session
+whenever the lock goes away: unbound, dropped, or the lease expires or
+is lost; clear `locked_here` consistently). Options 2–4 of that list
+were not chosen and are not implemented here.
+
+**Options** for a lease lapse while the file still exists (what to
+journal, and how that orders against a waiting apply):
+
+1. Call the existing `end_session` (journal current backing contents as
+   Data/Attr if `data`/`meta` and the path still exists), then
+   `session_closed`. Tradeoff: a mid-write can go out half-finished; a
+   later write on the still-open fd is outside that session.
+2. Close the session and clear `locked_here` without journaling
+   (abandon uncommitted bytes). Tradeoff: a write that already hit the
+   backing may never replicate unless something else resends it.
+3. (C) Close without journaling and mark the FileId suspect so a later
+   compare/resend publishes the backing after the network heals.
+   Tradeoff: recovers content, but is a recovery path, not only
+   `end_session`.
+
+A related question: on lapse, also `drop_held` (stop `LockRenew`; the
+next write does `ensure` and starts a new session), or leave the
+expired hold in `st.held` and keep renewing after the partition heals.
+
+**Options** for the resend version vs a waiting peer Data, once (C) and
+`drop_held` were chosen:
+
+1. Keep the un-journaled `begin_change` version in the index. An older
+   waiting peer Data is superseded and discarded; the suspect resend
+   publishes the current backing at that local version. A newer peer
+   version (for example a later Remove) still applies.
+2. Roll the index version back to what it was before the lapsed
+   session, then let the peer Data apply, then mark suspect. Tradeoff:
+   the resend may publish the peer's content (losing un-journaled local
+   bytes) unless it is given a new version after apply.
+3. Leave the index version, but make `superseded` ignore an
+   un-journaled local version so the peer Data can apply. Tradeoff:
+   changes `superseded` for every apply, not only lapse; last writer is
+   still racy unless apply and resolve are ordered.
+
+**Choice.** C + `drop_held` + version option 1, chosen by Claude. The
+unbind half is included: `end_session` + `session_closed` when
+`unbind_removed` / `unbind_if_removed` succeeds (nothing is journaled
+for a removed file). Suspects reuse `st.suspects` and the durable
+Window; `suspect_loop` waits on the condition variable instead of
+returning when the set is empty.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-12-02 — Replication: move a FileId back to the peer's journaled name after a crash (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2), RC2
+(unclean-stop reconcile). Option 3 as first stated ("reconcile by
+FileId as well as by path") was not a single approach; the options
+below were recorded when that design was stopped.
+
+**Options:**
+
+1. Journal `Rename` from the peer's path to the local path (complete an
+   unrecorded local rename). Tradeoff: a lost hard-link name can be
+   dropped; if both nodes have unrecorded opposite renames, the first
+   to compare wins.
+2. Journal `Rename` from the local path to the peer's path (the peer's
+   last-journaled name wins; this node moves back). Tradeoff: the
+   journal is source of truth, but the crashed node's last unrecorded
+   rename is undone.
+3. Keep both names and do not invent a FileId: `Link` / `restore` the
+   missing name; the current "lost rename leaves both names" policy
+   stays. Tradeoff: extra names can accumulate; unrecorded renames are
+   not completed.
+4. A path only here publishes the FileId already in the index
+   (`FileId::random()` only when there is no record); optionally
+   journal size-0 `Data`. This is RC2 option 1, needed by the 0x1
+   publish-a-new-id trace. Tradeoff: does not move a FileId that lives
+   at different paths, and does not force a skipped compare to run.
+
+**Choice.** Option 2, chosen by Claude. Option 4 and a forced compare
+were not chosen and are not implemented here.
+
+How it is implemented (not a further choice of options): when the
+same-positions compare finds the same FileId at one local path `from`
+and one different peer path `to`, and `to` is not occupied here, this
+node renames `from` to `to` and journals `Rename`. It does not
+publish a new FileId and does not keep both names. Same path with
+different FileIds stays under B4. The existing reconcile loop still
+compares with the first same-positions peer and then returns; this
+change uses that peer's name. Hard links, several names for one
+FileId, or a dest occupied locally are left on the existing path-only
+path (those rules were not chosen).
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-11-30 — Replication: journal a Sideline for a losing incoming Create (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
+classic #2 on the 5187abf official soak (0x1 r1, 0x2 r3, 0x5 r1,
+0x5 r2): `apply_create_at_taken_path` placed a *losing incoming*
+Create at the FileId-hex conflict name with no journal entry, so
+peers where that FileId still occupied the live path never moved it
+aside. A local loser was already journaled as `Rename`.
+
+**Options** (recorded when reusing `Rename` for the incoming-loser
+move was stopped):
+
+1. Reuse `Rename` and skip the apply when `from` is still occupied.
+   Occupancy of `from` cannot tell a local loser that is waiting to be
+   moved from a winner that must stay. Would break or weaken
+   `apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name`.
+2. Reuse `Rename` and skip when the winner rule says this FileId won
+   `from`. `version_for` can be unknown at apply time (the 0x5 r1
+   hole), so the same rule would mis-fire.
+3. A new journal entry type, `Sideline { id, from, to }`, used only
+   for a losing incoming Create's move-aside. Local-loser `Rename`
+   stays as it is. Needs a protocol change (a new `Entry` variant).
+
+**Choice.** Option 3, chosen by Claude.
+
+How it is implemented (not a further choice of options): `Sideline`
+is appended after `Entry::Data` (postcard discriminant 7) and folded
+into the existing unreleased `PROTOCOL_VERSION` 7 bump on
+`bug/grokbot/#2` (`main` is still 6; 7 has not been tagged or
+released). Peers apply `Sideline` so the FileId ends up at the
+conflict name `to`, unless it already occupies the live path `from`
+on this node (it won here — leave it). If the FileId is not here
+(its `Create` may still be in another origin's journal), or `to` is
+taken by a different FileId, apply returns `Ok(false)` (skip, not
+`Retry`) so later journal entries are not stalled.
+
+A 5187abf daemon and a post-`Sideline` daemon would both handshake
+as protocol 7 and then fail to decode `Entry` if a `Sideline`
+appears. Mixed tips of this unreleased branch already require a
+rebuild; the version was not bumped to 8.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`.
+
+## 2026-11-30 — Replication: origin answers gone for a dropped or tombstoned FileId (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2),
+surfaced while merging `origin/main` (including #27 leak b) into
+`bug/grokbot/#2`.
+
+After journal-first / session-final Data is already durable, leak b
+may drop the origin's record of that FileId without a tombstone (for
+example the leak-b test, which raw-deletes the backing file and then
+creates a new file at the path). A peer applying that Data retried
+forever: `no connected node has version …; retrying`.
+`later_replace_known` only skips if a later Remove or newer Data for
+the same FileId is already in the inbox; a later Create of a new
+FileId does not count, and no Remove was journaled because
+`snapshot_displaced` requires a backing `stat`. Main does not have
+this retry path, so the same test passed there. Durable seqs were not
+retracted.
+
+**Options** (recorded when the merge was stopped for a design choice):
+
+1. Tombstone even when the backing dest is already gone, and make the
+   skip see it (`displace_last_link` without requiring `stat`;
+   optionally treat a later Create as a replace). Uses the existing
+   skip path and does not retract a durable seq. Not enough alone if
+   the sender waits for an ack of Data before sending the following
+   entries, because the skip never sees the later op.
+2. Skip Data when no connected node has the version, instead of
+   retrying forever (perhaps after `freshness_timeout`). Simple, no
+   wire change. Risk: skipping Data that is only temporarily
+   unavailable, or hiding real data loss.
+3. The origin answers a pull for a dropped or tombstoned FileId (or a
+   version that no longer exists anywhere it can be served from) with
+   a definitive "gone". The peer skips that Data and continues.
+   Clearest protocol; works even if later journal entries are not yet
+   in the inbox; no retraction of a durable seq. Needs a
+   wire/response change.
+4. Retract unflushed Data when leak-b drops the record. Does not fix
+   this case: Data is already durable before the displacement.
+   Conflicts with "never retract a durable seq" for the usual case.
+
+**Choice.** Option 3, chosen by Claude.
+
+How it is implemented (not a further choice of options): `gone` is
+appended on `BlockDone` (protocol 7). Mixed 6/7 clusters already
+cannot connect: the handshake requires an exact protocol version
+match, and a v6 decoder would reject the trailing byte. An old v6
+peer therefore never sees the new field. The serving node sets `gone`
+only when it is not rebuilding and has no live index record (dropped,
+never known, or only a tombstone), not when a live record's backing
+cannot be opened. The applying peer still tries every other connected
+data peer first (`data_gone_at_the_origin_is_fetched_from_another_peer`).
+It skips only if the journal origin said gone and nobody else has the
+bytes. A gone or absent answer from a relay or any other peer is not
+enough to skip; `found == false && !gone` stays a retry.
+
+**Status.** Decided, not yet merged. Implemented on `bug/grokbot/#2`:
+8081c66 (wire), 2ea843c (origin), f508b47 (peer skip). The leak-b
+test `displaced_file_record_leaves_no_unsent_changes` covers the
+cluster case;
+`pull_is_gone_only_when_the_record_is_absent_or_a_tombstone` covers
+origin gone vs transient.
+
 ## 2026-11-30 — Locks: a lock left bound to a file a rename replaced (#29)
 
 **Issue:** [#29](https://github.com/oliverclaude/syncfs/issues/29)
@@ -146,7 +672,200 @@ went to `main` in merge commit 3c0b465; the leak b fix went in via
 [PR #30](https://github.com/oliverclaude/syncfs/pull/30) (merge commit
 fe91bbd). See the entries above.
 
+## 2026-11-26 — Replication: journal-first Create, Rename and Unlink (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
+
+A SIGKILL after a successful `renameat` (or the same window on unlink
+and create) and before the journal record left the backing tree changed
+and the index and journal stale (soak 0x6 r1). Closing that window by
+journaling before the syscall raised three choices.
+
+**Journal rollback.** Options recorded then:
+
+1. Retract only while the entry is not yet durable: `append` in memory,
+   syscall, then flush; on syscall failure, drop the last in-memory seq
+   and revert the index (`next` goes back). Peers never saw it. Does
+   **not** close the 0x6 SIGKILL window (kill after a successful syscall
+   and before flush is the same hole).
+2. Flush (durable) before the syscall, but do not notify/send until the
+   syscall succeeds. On in-process syscall failure, drop the durable
+   entry from the store and the in-memory journal, and **do not reuse
+   its seq** (`next` stays). On crash between flush and syscall,
+   recovery must choose: redo the syscall (journal is truth) or cancel
+   the unsent durable entry (backing is truth). That recovery rule is a
+   further choice inside this option.
+3. Flush as today so the seq is durable, and on syscall failure append
+   a compensating journal entry (inverse Rename / undelete / drop the
+   Create) and revert the index. Never retract a seq. Peers that already
+   applied the first entry apply the compensate. Crash between durable
+   append and syscall still needs a recovery redo (or the compensate is
+   written on restart).
+
+**Choice.** 3, chosen by Claude. A not-yet-flushed in-memory entry may still be retracted
+if `flush_now` fails before the seq is committed (peers never saw it).
+
+**Unclean start.** After a crash between the durable append and the
+syscall, the journal and index already have the Create/Rename/Remove,
+backing does not, and a peer may already have applied the durable
+entry. Redo and compensate both end with every node agreeing, but they
+agree on opposite outcomes. Options recorded then:
+
+1. On unclean start, redo the syscall so backing matches the
+   already-durable journal and index. If redo fails (ENOSPC, dest
+   taken, `from` gone, …), then write the compensate and revert the
+   index, same as an in-process syscall failure. Peers that already
+   applied the first entry stay on that state when redo succeeds; they
+   only undo if redo cannot complete. User-visible: a published
+   operation is completed when possible.
+2. On unclean start, always write the compensate and revert the index
+   (treat the crash as a failed syscall). Backing is already in the
+   pre-op state, so the origin is consistent as soon as the index is
+   reverted. Peers that already applied the first entry apply the
+   inverse and undo. User-visible: a crash aborts the operation, even
+   if a peer already exposed the new tree. One recovery path; no redo
+   of a syscall that might now fail for a new reason.
+3. Redo if any peer has already acknowledged the durable entry (someone
+   applied it; completing it avoids an undo). Compensate if no peer has
+   acked it yet (the seq is still not reused; the first entry and the
+   compensate are both sent, or both sit durable until sent together).
+   Minimises user-visible undos when no one has seen the op, but the
+   ack set can be stale across a crash, and a peer may have received
+   the entry without acking yet, so this can still undo or still
+   complete in the opposite case.
+
+**Choice.** 3, chosen by Claude. If the redo fails, compensate. A crash after a successful
+syscall, with the inflight marker still set, is treated as already
+done, not compensated. A peer may have received the entry without
+acking yet, and the ack set can be stale across a crash, so this can
+still undo or still complete in the opposite case (the stale-ack
+caveat).
+
+**Create metadata.** `Entry::Create` cannot be filled from a post-syscall
+`stat` if the Create is journaled first: birth times do not exist until
+the inode is created, and `Mutation::Create` previously carried only
+`parent`, `name`, and `kind`. Options recorded then:
+
+1. Extend `Mutation::Create` with the intended metadata already known
+   from the FUSE request and the chown policy (mode after umask,
+   uid/gid, rdev, symlink target). Journal `Create` with those attrs
+   before the syscall. Times are default (zeros, or "now" when a peer
+   applies). After the local syscall, do not append a follow-up `Attr`
+   just to copy birth times. Peers may have a slightly different
+   mtime/atime than the origin.
+2. Same pre-syscall `Create` with intended mode, owner, kind, rdev, and
+   target, then after the syscall succeeds append an `Attr`/`SetAttr`
+   from the real `stat` so peers converge on the origin's times (and
+   any unexpected chown result). Every successful create becomes two
+   journal entries.
+3. Move only Rename and Unlink to journal-first, and keep recording
+   Create from `stat` after the syscall (today's shape). Leaves the 0x6
+   crash window open for create: a SIGKILL after `mknod`/`chown` and
+   before record still yields an unindexed backing file (the same adopt
+   hole, for creates). Incomplete against the brief, but splits the
+   work if Create metadata should stay post-syscall.
+
+**Choice.** 2, chosen by Claude.
+
+**Status.** Implemented on `bug/grokbot/#2`. Decided, not yet merged.
+
+## 2026-11-26 — Replication: apply Rename after a B4 sideline (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
+
+After B4 relocates an incoming `Create` to a FileId conflict path, a
+later journaled `Rename` still named the original `from`. Apply looked
+up `index.get(from)`, returned `Ok(false)` when another FileId was
+there, and `applied` still advanced, so the file stayed at the conflict
+name on some nodes only. Following `path_of(id)` for the source is not
+enough: moving the file onto a dest that another live FileId holds would
+A1-bury that dest, while other nodes had kept it as a B4 conflict copy.
+Options recorded then:
+
+1. Rename follows `path_of(id)`; dest still A1-buried. The moved file
+   reaches the dest path, but the dest FileId is tombstoned there and
+   remains a conflict copy on nodes that sidelined it at `Create` —
+   trees still differ.
+2. Rename follows `path_of(id)`; if dest is a different live FileId,
+   always B4-sideline it (FileId name and a journaled `Rename`) instead
+   of burying. Converges the soak case. Changes rename-over: overwritten
+   files become conflict copies instead of disappearing.
+3. Rename follows `path_of(id)`; B4-sideline dest only when the source
+   currently sits at a conflict-copy path (completing a diverted
+   `Create`). Normal rename-over still A1-buries.
+
+**Choice.** 3, chosen by Claude.
+
+**Status.** Implemented on `bug/grokbot/#2`. Decided, not yet merged.
+
+## 2026-11-26 — Replication: conflict-copy names when two file ids share a path (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
+
+This supersedes the Version-based conflict-copy *name* from the earlier
+26 Nov winner-rule entry. The winner rule itself is unchanged: the
+greater `Version` still wins the path; an unversioned file loses to
+any real `Version`; `FileId` is the last tie-break.
+
+After that entry was implemented, soak runs showed a name split: an
+unversioned local file treated as `0-0-0` produced `path.syncfs-conflict-0-0-0`
+on one node and `path.syncfs-conflict-<node>-<seq>-<disk>` on a node
+that already knew the version. Retrying a file `Create` until a version
+was known also deadlocked apply on empty files that never get a
+`Data`/`Attr`. Options recorded then:
+
+1. Name B4 conflict copies `path.syncfs-conflict-<fileid-hex>` (the
+   FileId is known at `Create`). Stop retrying a file `Create` only
+   because its version is unknown.
+2. Keep Version-based names, but never emit `0-0-0`, and do not Retry
+   forever: Retry only while a `Data`/`Attr` is still ahead in that
+   origin's inbox/journal; if no version will appear, use a FileId-based
+   suffix; rename an existing `…-0-0-0` copy once a real version is
+   recorded.
+3. Journal the B4 sideline as a `Rename` (or `Create`) so peers apply
+   the same name and the copy replicates, combined with 1 or 2.
+
+A related hole in the same runs: directory `Create` `AlreadyExists` had
+been changed to Retry and stalled later journal entries.
+
+**Choice.** 1 plus 3, and Skip for directories, chosen by Claude. The name uses the full
+16-byte lowercase FileId hex. A local loser is journaled as a `Rename`
+to that path. Directory `Create` `AlreadyExists` is Skip again, as
+before the two-FileId change, so `applied` advances.
+
+**Upgrade.** Existing `path.syncfs-conflict-<node>-<seq>-<disk>` and
+`path.syncfs-conflict-0-0-0` names are not rewritten. After upgrade,
+new clashes use the FileId name, so a cluster may briefly have both
+shapes until the old files are removed.
+
+**Status.** Implemented on `bug/grokbot/#2`. Decided, not yet merged.
+
+## 2026-11-26 — Replication: winner rule when two file ids share a path (#2)
+
+**Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
+
+The 26 Nov choices for the remaining #2 fixes had left the winner
+rule open. Options recorded when implementing the two-FileId case:
+
+1. The greater `Version` wins the path (`Version` order: sequence,
+   then node, then disk). The loser is kept as a conflict copy that
+   is a normal replicating file and reaches every node.
+2. The greater `FileId` wins.
+3. The lower creator node id wins, with `FileId` as the last tie-break.
+
+**Choice.** 1, chosen by Claude. An existing rule (`diverged` / incoming-wins for the
+same FileId) does not apply to two different FileIds. The chosen
+order is the one `Version` already uses elsewhere. A missing version
+loses to any real version; `FileId` breaks a remaining tie.
+
+**Status of the 26 Nov #2 choices.** Stalls (apply-side `Remove` when a
+peer's Create or Rename drops a last link), same version with different
+bytes (verify the whole file on the session-final `Data` entry), and
+this winner rule are implemented on `bug/grokbot/#2`. Decided, not
+yet merged.
+
 ## 2026-11-26 — Replication: remaining #2 fixes
+
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2)
 

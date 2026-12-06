@@ -9,7 +9,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::NodeId;
-use crate::net::wire::{Attrs, BlockHash, FileId, FileMeta, Message, Presence, PullMode, Version};
+use crate::net::wire::{
+    Attrs, BlockHash, Entry, FileId, FileMeta, Message, Presence, PullMode, Version,
+};
 
 use super::backing::{hash_block, Backing};
 use super::core::{lock, Repl};
@@ -69,6 +71,20 @@ pub(crate) fn start(repl: &Arc<Repl>) {
             .name("syncfs-repl-suspects".into())
             .spawn(move || super::fresh::suspect_loop(weak))
             .expect("spawning the suspect checker"),
+    );
+    let weak = Arc::downgrade(repl);
+    threads.push(
+        std::thread::Builder::new()
+            .name("syncfs-repl-place".into())
+            .spawn(move || super::place::placement_loop(weak))
+            .expect("spawning the placement checker"),
+    );
+    let weak = Arc::downgrade(repl);
+    threads.push(
+        std::thread::Builder::new()
+            .name("syncfs-repl-repair".into())
+            .spawn(move || super::repair::repair_loop(weak))
+            .expect("spawning the stale-record repair"),
     );
 }
 
@@ -306,7 +322,7 @@ impl Repl {
         }
     }
 
-    fn on_ack(&self, peer: NodeId, seq: u64) {
+    pub(crate) fn on_ack(&self, peer: NodeId, seq: u64) {
         let mut announce = Vec::new();
         {
             let mut st = self.state();
@@ -320,8 +336,18 @@ impl Repl {
             );
             let peers: Vec<NodeId> = st.journal.peers().collect();
             for (s, id, v) in done {
+                // This node holds what it journaled while it has a record
+                // of the file (`holders` is not kept over a restart, so add
+                // it again); without one it no longer does, and the set
+                // sent without it says so (see `on_holders_from`).
+                let here = st.index.has_record(&id);
                 let h = st.holders.entry((id, v)).or_default();
-                if h.insert(peer) {
+                let me_changed = if here {
+                    h.insert(self.me)
+                } else {
+                    h.remove(&self.me)
+                };
+                if h.insert(peer) || me_changed {
                     announce.push((id, v, h.iter().copied().collect::<Vec<_>>()));
                 }
                 if peers.iter().all(|p| h.contains(p)) {
@@ -364,6 +390,17 @@ impl Repl {
 
     fn pull_max_blocks(&self) -> u64 {
         (PULL_BYTES / self.block_size).max(1)
+    }
+
+    /// Whether a `BlockPull` for `file` should be answered as
+    /// definitively gone: this node has no live record of the FileId
+    /// (it was dropped or never known) or only a tombstone. A rebuild,
+    /// or a live record whose backing cannot be opened, is not gone.
+    pub(crate) fn pull_is_gone(&self, file: &FileId) -> bool {
+        if self.rebuild_missing(file) {
+            return false;
+        }
+        self.state().index.rec(file).is_none()
     }
 
     fn serve_pull(&self, peer: NodeId, req: u64, file: FileId, mode: PullMode) {
@@ -432,6 +469,7 @@ impl Repl {
             }
             _ => false,
         };
+        let gone = self.pull_is_gone(&file);
         self.net.send(
             peer,
             Message::BlockDone {
@@ -441,6 +479,7 @@ impl Repl {
                 size,
                 version,
                 more,
+                gone: gone && !found,
             },
         );
     }
@@ -638,6 +677,7 @@ impl Repl {
                     size,
                     version,
                     more,
+                    gone,
                     ..
                 } => {
                     done = Some((
@@ -647,6 +687,7 @@ impl Repl {
                             size,
                             version,
                             more,
+                            gone,
                         },
                     ));
                 }
@@ -678,6 +719,9 @@ pub(crate) struct Pulled {
     #[allow(dead_code)]
     pub version: Option<Version>,
     pub more: bool,
+    /// Definitive: the sender has no record or only a tombstone.
+    /// See [`Message::BlockDone`].
+    pub gone: bool,
 }
 
 /// Answers to one request; unregisters on drop.
@@ -813,6 +857,17 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             }
             st.applied.insert(origin, seq);
             st.applied_changed = true;
+            if matches!(
+                q.entry,
+                Entry::Create { .. }
+                    | Entry::Link { .. }
+                    | Entry::Remove { .. }
+                    | Entry::Rename { .. }
+                    | Entry::Sideline { .. }
+            ) {
+                r.placement_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             st.relay.keep(
                 origin,
                 seq,

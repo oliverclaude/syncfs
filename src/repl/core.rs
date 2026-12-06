@@ -16,7 +16,7 @@ use crate::lock::LockManager;
 use crate::net::wire::{Entry, FileId, Message, Version};
 use crate::net::Network;
 
-use super::backing::{attrs_of, kind_of, Backing};
+use super::backing::{attrs_of, Backing};
 use super::dirty::Dirty;
 use super::files::Index;
 use super::journal::Journal;
@@ -105,6 +105,9 @@ pub(crate) struct State {
     /// session). A peer's entry for one of them is older than the session
     /// and waits until it ends.
     pub locked_here: HashMap<FileId, usize>,
+    /// A namespace change journaled and not yet confirmed (or compensated).
+    pub inflight: Option<super::prepare::Inflight>,
+    pub inflight_changed: bool,
 }
 
 const CLEAN_KEY: &[u8] = b"clean";
@@ -119,8 +122,11 @@ impl State {
     /// (see [`Index::take_dropped`](super::files::Index::take_dropped)):
     /// their unsent changes and their sessions. Nothing can send or end
     /// them for a file without a record (#27).
-    pub(crate) fn settle_dropped(&mut self) {
-        for id in self.index.take_dropped() {
+    /// Returns how many records were dropped.
+    pub(crate) fn settle_dropped(&mut self) -> usize {
+        let dropped = self.index.take_dropped();
+        let n = dropped.len();
+        for id in dropped {
             if self.dirty.has(&id) {
                 super::trace::marks("cleared", id, None, None, "record dropped");
                 self.dirty.forget(id);
@@ -130,6 +136,7 @@ impl State {
                 self.window_drop.insert(id);
             }
         }
+        n
     }
 }
 
@@ -177,7 +184,7 @@ pub fn path_bytes(p: &Path) -> Vec<u8> {
     p.as_os_str().as_bytes().to_vec()
 }
 
-fn join(parent: &[u8], name: &std::ffi::OsStr) -> Vec<u8> {
+pub(crate) fn join(parent: &[u8], name: &std::ffi::OsStr) -> Vec<u8> {
     let mut p = parent.to_vec();
     if !p.is_empty() {
         p.push(b'/');
@@ -203,6 +210,12 @@ pub struct Repl {
     /// data); others wait.
     pub(crate) busy: Mutex<HashSet<FileId>>,
     pub(crate) busy_cv: Condvar,
+    /// Taken by a local namespace change from its prepare until its
+    /// confirm or abort: `State::inflight` holds one change, so a second
+    /// one waits instead of taking the first for a crash leftover (see
+    /// `prepare`).
+    pub(crate) namespace_turn: Mutex<bool>,
+    pub(crate) namespace_turn_cv: Condvar,
     pub(crate) rpc: Mutex<HashMap<u64, std::sync::mpsc::Sender<Message>>>,
     pub(crate) next_req: AtomicU64,
     pub(crate) stop: AtomicBool,
@@ -225,7 +238,10 @@ pub struct Repl {
     /// makes changes wait (see `rejoin`).
     pub(crate) pause_limit: LiveDuration,
     pub(crate) rebuild: Mutex<super::rebuild::Rebuild>,
-    this: std::sync::OnceLock<Weak<Repl>>,
+    /// Bumped when a peer's namespace entry was applied (or skipped): the
+    /// placement loop looks at the conflict copies again (see `place`).
+    pub(crate) placement_gen: AtomicU64,
+    pub(crate) this: std::sync::OnceLock<Weak<Repl>>,
     /// Drops the kernel's cached attributes and data of a backing file.
     invalidator: std::sync::OnceLock<Invalidator>,
     entry_invalidator: std::sync::OnceLock<EntryInvalidator>,
@@ -383,6 +399,8 @@ impl Repl {
                 counters: Counters::default(),
                 tombstones_expired: None,
                 locked_here: HashMap::new(),
+                inflight: Repl::load_inflight(store.as_ref())?,
+                inflight_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -390,6 +408,8 @@ impl Repl {
             locks,
             busy: Mutex::new(HashSet::new()),
             busy_cv: Condvar::new(),
+            namespace_turn: Mutex::new(false),
+            namespace_turn_cv: Condvar::new(),
             rpc: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             stop: AtomicBool::new(false),
@@ -415,6 +435,7 @@ impl Repl {
                 }),
                 ..Default::default()
             }),
+            placement_gen: AtomicU64::new(0),
             this: std::sync::OnceLock::new(),
             invalidator: std::sync::OnceLock::new(),
             stats: std::sync::OnceLock::new(),
@@ -460,6 +481,17 @@ impl Repl {
                     })
             }),
         });
+        let lapse = Arc::downgrade(&repl);
+        repl.locks.set_on_lapse(Box::new(move |id, version| {
+            if let Some(r) = lapse.upgrade() {
+                if let Some(id) = id {
+                    r.on_lease_lapsed(id, version);
+                }
+            }
+        }));
+        if repl.state().inflight.is_some() {
+            repl.recover_inflight()?;
+        }
         Ok(repl)
     }
 
@@ -554,6 +586,25 @@ impl Repl {
         }
         b.insert(id);
         BusyGuard { repl: self, id }
+    }
+
+    /// Like [`hold`](Self::hold) for both files, but gives up instead of
+    /// waiting if replication is writing either of them.
+    pub(crate) fn try_hold_both(
+        &self,
+        a: FileId,
+        b: Option<FileId>,
+    ) -> Option<(BusyGuard<'_>, Option<BusyGuard<'_>>)> {
+        let mut busy = lock(&self.busy);
+        if busy.contains(&a) || b.is_some_and(|b| busy.contains(&b)) {
+            return None;
+        }
+        busy.insert(a);
+        let b = b.filter(|b| *b != a).map(|b| {
+            busy.insert(b);
+            BusyGuard { repl: self, id: b }
+        });
+        Some((BusyGuard { repl: self, id: a }, b))
     }
 
     /// The id of the file at `path` (adopting it if new to the index).
@@ -733,31 +784,85 @@ impl Repl {
         self.state().counters.unrecorded_changes += 1;
     }
 
+    /// If `path` is the last link of a live file, bury it and append a
+    /// Remove/tombstone so a peer applying an earlier Data for that
+    /// FileId can skip instead of stalling when the bytes are gone
+    /// (issue #2). Other links stay; `insert` / `rename` drop only this
+    /// path. No-op when the path is free or is one of several links.
+    pub(crate) fn displace_last_link(&self, st: &mut State, path: &[u8]) {
+        let Some(id) = st.index.get(path) else {
+            return;
+        };
+        let Some(rec) = st.index.rec(&id) else {
+            return;
+        };
+        if rec.paths.len() != 1 {
+            return;
+        }
+        let version = st.sessions.get(&id).map(|s| s.version).or(rec.version);
+        let superseded = st.sessions.get(&id).and_then(|s| s.superseded);
+        if let Some(version) = version {
+            st.index.bury(id, version);
+            if let Some(v) = superseded.filter(|v| *v < version) {
+                st.index.note_lineage(id, v);
+            }
+            st.dirty.forget(id);
+            st.sessions.remove(&id);
+            st.window_drop.insert(id);
+            let lineage = st.index.lineage(&id);
+            let seq = self.append(
+                st,
+                Entry::Remove {
+                    id: Some(id),
+                    path: path.to_vec(),
+                    dir: false,
+                    version: Some(version),
+                    lineage,
+                    last_link: true,
+                },
+            );
+            st.awaiting.insert(seq, (id, version));
+            st.holders.entry((id, version)).or_default().insert(self.me);
+        } else {
+            let id = st.index.remove_path(path).unwrap_or(id);
+            st.dirty.forget(id);
+            st.sessions.remove(&id);
+            self.append(
+                st,
+                Entry::Remove {
+                    id: Some(id),
+                    path: path.to_vec(),
+                    dir: false,
+                    version: None,
+                    lineage: Vec::new(),
+                    last_link: true,
+                },
+            );
+        }
+    }
+
     fn try_record(&self, op: &Mutation<'_>) -> std::io::Result<()> {
         match *op {
-            Mutation::Create { parent, name, .. } => {
+            Mutation::Create {
+                parent,
+                name,
+                kind,
+                mode,
+                uid,
+                gid,
+                rdev,
+                target,
+            } => {
+                // Namespace creates go through `prepare` (journal first).
+                // Kept for any leftover record() caller.
                 let path = join(&path_bytes(&parent.path()?), name);
-                let st = parent.stat_child(name)?;
-                let kind = kind_of(&st);
-                let target = if kind == crate::net::wire::NodeKind::Symlink {
-                    parent.readlink_child(name)?
-                } else {
-                    Vec::new()
-                };
-                let id = FileId::random();
-                let mut s = self.state();
-                s.index.insert(&path, id);
-                self.append(
-                    &mut s,
-                    Entry::Create {
-                        id,
-                        path,
-                        kind,
-                        attrs: attrs_of(&st),
-                        rdev: st.st_rdev,
-                        target,
-                    },
-                );
+                self.prepare_create(
+                    path,
+                    super::prepare::node_kind(kind),
+                    super::prepare::intended_attrs(mode, uid, gid),
+                    rdev,
+                    target,
+                )?;
             }
             Mutation::Link {
                 node,
@@ -825,6 +930,7 @@ impl Repl {
                             dir: false,
                             version: Some(version),
                             lineage,
+                            last_link: true,
                         },
                     );
                     s.awaiting.insert(seq, (id, version));
@@ -834,6 +940,7 @@ impl Repl {
                     return Ok(());
                 }
                 let id = s.index.remove_path(&path);
+                let last_link = !is_dir && id.is_some_and(|id| s.index.rec(&id).is_none());
                 if let Some(id) = id {
                     if s.index.rec(&id).is_none() {
                         s.dirty.forget(id);
@@ -856,6 +963,7 @@ impl Repl {
                         dir: is_dir,
                         version: None,
                         lineage: Vec::new(),
+                        last_link,
                     },
                 );
             }
@@ -874,6 +982,13 @@ impl Repl {
                 if flags & libc::RENAME_EXCHANGE != 0 {
                     s.index.exchange(&from, &to);
                 } else {
+                    // POSIX unlinks the destination first. A last link
+                    // needs a tombstone in the journal before the Rename
+                    // so a peer can skip earlier Data for that FileId.
+                    // RENAME_EXCHANGE swaps two paths; nothing is dropped.
+                    if replaced.filter(|r| Some(*r) != id).is_some() {
+                        self.displace_last_link(&mut s, &to);
+                    }
                     s.index.rename(&from, &to);
                     if let Some(r) = replaced.filter(|r| Some(*r) != id) {
                         if s.index.rec(&r).is_none() {
@@ -899,6 +1014,8 @@ impl Repl {
                         flags,
                     },
                 );
+                drop(s);
+                self.cv.notify_all();
             }
             Mutation::SetAttr { node, change } => {
                 let path = path_bytes(&node.path()?);
@@ -1041,10 +1158,64 @@ impl Repl {
         self.cv.notify_all();
     }
 
+    /// A local lock's lease lapsed: always drop one `locked_here` count
+    /// for the FileId (even when there is no write session, e.g. while
+    /// `ensure_fresh` is still running). If a matching write session
+    /// exists, close it without journaling, keep the un-journaled
+    /// `begin_change` version in the index, and mark the FileId suspect
+    /// so a later resend publishes the backing after the network heals.
+    /// A later `session_closed` (release after `drop_held`, or settle)
+    /// is a no-op once the count is already gone; another genuine
+    /// holder's count is left in place.
+    pub(crate) fn on_lease_lapsed(&self, id: FileId, version: Option<Version>) {
+        let mut st = self.state();
+        let abandon = version.is_some_and(|v| st.sessions.get(&id).is_some_and(|s| s.version == v));
+        if abandon {
+            let version = version.expect("abandon requires a version");
+            st.sessions.remove(&id);
+            super::trace::session(
+                "closed",
+                id,
+                Some(version),
+                st.index.path_of(&id),
+                "lease lapsed",
+            );
+            if st.index.path_of(&id).is_some() {
+                st.window_drop.remove(&id);
+                if st.window.insert(id) {
+                    st.window_add.insert(id);
+                }
+                st.suspects.insert(id);
+                if st.dirty.has(&id) {
+                    st.dirty.forget(id);
+                }
+            } else {
+                st.window_drop.insert(id);
+            }
+        }
+        // Always one decrement: do not clear a live holder's remaining
+        // count, and do not underflow if the count is already gone.
+        if let Some(n) = st.locked_here.get_mut(&id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.locked_here.remove(&id);
+            }
+        }
+        let flush = abandon && st.window_add.contains(&id);
+        drop(st);
+        self.cv.notify_all();
+        if flush {
+            let _ = self.flusher.flush_now();
+        }
+    }
+
     /// Changes for the next flush.
     fn batch(&self) -> Batch {
         let mut st = self.state();
-        st.settle_dropped();
+        if st.settle_dropped() > 0 {
+            // This node may still be listed as holding them.
+            self.placement_gen.fetch_add(1, Ordering::SeqCst);
+        }
         // Long sessions: send what they changed so far now and then.
         let now = Instant::now();
         let due: Vec<FileId> = st
@@ -1098,6 +1269,13 @@ impl Repl {
         for id in leaving {
             st.window.remove(&id);
             ops.push((Table::Window, id.0.to_vec(), None));
+        }
+        if std::mem::take(&mut st.inflight_changed) {
+            ops.push((
+                Table::Meta,
+                super::prepare::INFLIGHT_KEY.to_vec(),
+                st.inflight.as_ref().map(encode),
+            ));
         }
         drop(st);
         let weak: Weak<Repl> = self.this.get().cloned().unwrap_or_default();
