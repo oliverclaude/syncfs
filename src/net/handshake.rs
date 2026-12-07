@@ -1,5 +1,13 @@
 //! Connection setup: preamble exchange, `Hello` / `Welcome` / `Reject`.
 //!
+//! Two handshake generations (issue #33). The plain one (preamble 7,
+//! `Hello`/`Welcome`) is what protocol 7 builds speak. The extended one
+//! (preamble [`EXTENDED_PREAMBLE`], `HelloExt`/`WelcomeExt`) also carries
+//! each side's protocol range. A dialer offers the extended handshake and
+//! falls back to the plain one when the peer answers with preamble 7; an
+//! acceptor reads the dialer's preamble before writing its own and answers
+//! in kind.
+//!
 //! Exactly one connection exists per pair of nodes, opened by the node with
 //! the lower id. The dialer sends `Hello`; the acceptor checks it with
 //! [`Identity::check_hello`] and answers `Welcome` or `Reject` (then
@@ -11,9 +19,10 @@ use std::net::TcpStream;
 
 use thiserror::Error;
 
+use super::protocol::Range;
 use super::wire::{
-    self, Hello, Message, Reject, RejectReason, Role, Welcome, WireError, HANDSHAKE_MAX_FRAME_LEN,
-    PREAMBLE_LEN, PROTOCOL_VERSION,
+    self, Hello, HelloExt, Message, Reject, RejectReason, Role, Welcome, WelcomeExt, WireError,
+    EXTENDED_PREAMBLE, HANDSHAKE_MAX_FRAME_LEN, PLAIN_PREAMBLE, PREAMBLE_LEN,
 };
 use crate::config::{Config, NodeId};
 
@@ -135,12 +144,45 @@ impl Identity {
     }
 }
 
+/// How a connection's handshake went: the plain handshake of protocol 7
+/// builds, or the extended one with the peer's protocol range (#33).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerProtocol {
+    Plain,
+    Extended(Range),
+}
+
+impl PeerProtocol {
+    /// What the peer speaks: a plain-7 peer speaks 7 only.
+    pub fn range(&self) -> Range {
+        match self {
+            PeerProtocol::Plain => Range {
+                min: PLAIN_PREAMBLE,
+                max: PLAIN_PREAMBLE,
+                active: PLAIN_PREAMBLE,
+            },
+            PeerProtocol::Extended(r) => *r,
+        }
+    }
+
+    pub fn is_extended(&self) -> bool {
+        matches!(self, PeerProtocol::Extended(_))
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HandshakeError {
     #[error("{0}")]
     Wire(#[from] WireError),
     #[error("peer speaks protocol version {theirs}, this node {ours}")]
     Version { ours: u16, theirs: u16 },
+    /// We offered the extended handshake and the peer answered with the
+    /// plain-7 preamble (it closes): redial with the plain handshake.
+    #[error("peer speaks only the plain protocol 7 handshake")]
+    PlainPeer,
+    /// The peer speaks protocol 7 only, and the cluster has moved past it.
+    #[error("it speaks protocol 7 only; the cluster's protocol target is {target}")]
+    BelowTarget { target: u16 },
     #[error("rejected by peer ({:?}): {}", .0.reason, .0.detail)]
     Rejected(Reject),
     #[error("refused ({:?}): {}", .0.reason, .0.detail)]
@@ -157,61 +199,137 @@ impl From<std::io::Error> for HandshakeError {
     }
 }
 
-/// Sends our preamble and checks the peer's.
-pub fn exchange_preamble(s: &mut TcpStream) -> Result<(), HandshakeError> {
-    s.write_all(&wire::preamble())?;
+fn read_preamble(s: &mut TcpStream) -> Result<u16, HandshakeError> {
     let mut p = [0; PREAMBLE_LEN];
     s.read_exact(&mut p)?;
-    let theirs = wire::parse_preamble(&p)?;
-    if theirs != PROTOCOL_VERSION {
-        return Err(HandshakeError::Version {
-            ours: PROTOCOL_VERSION,
-            theirs,
-        });
-    }
-    Ok(())
+    Ok(wire::parse_preamble(&p)?)
 }
 
 /// Dialer side. Returns the peer's `Welcome`.
 pub fn dial(s: &mut TcpStream, me: &Identity, expect: NodeId) -> Result<Welcome, HandshakeError> {
-    dial_lane(s, me, expect, wire::Lane::Main)
+    dial_lane(s, me, expect, wire::Lane::Main, None).map(|(w, _)| w)
 }
 
-/// Dialer side of a connection on `lane`.
+/// Dialer side of a connection on `lane`. With `offer`, opens with the
+/// extended handshake advertising that range; a plain-7 peer then answers
+/// with its plain preamble and closes ([`HandshakeError::PlainPeer`]), and
+/// the caller may redial without an offer. The dialer always writes its
+/// preamble first.
 pub fn dial_lane(
     s: &mut TcpStream,
     me: &Identity,
     expect: NodeId,
     lane: wire::Lane,
-) -> Result<Welcome, HandshakeError> {
-    exchange_preamble(s)?;
+    offer: Option<Range>,
+) -> Result<(Welcome, PeerProtocol), HandshakeError> {
+    let ours = if offer.is_some() {
+        EXTENDED_PREAMBLE
+    } else {
+        PLAIN_PREAMBLE
+    };
+    s.write_all(&wire::preamble_of(ours))?;
+    let theirs = read_preamble(s)?;
+    if theirs != ours {
+        return Err(if offer.is_some() && theirs == PLAIN_PREAMBLE {
+            HandshakeError::PlainPeer
+        } else {
+            HandshakeError::Version { ours, theirs }
+        });
+    }
     let mut hello = me.hello();
     hello.lane = lane;
-    wire::write_frame(s, &Message::Hello(hello))?;
-    match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
-        Message::Welcome(w) if w.node_id == expect => Ok(w),
-        Message::Welcome(w) => Err(HandshakeError::WrongNode {
-            expected: expect,
-            got: w.node_id,
-        }),
-        Message::Reject(r) => Err(HandshakeError::Rejected(r)),
-        other => Err(HandshakeError::Unexpected(other.kind())),
+    let check = |w: Welcome, p: PeerProtocol| {
+        if w.node_id == expect {
+            Ok((w, p))
+        } else {
+            Err(HandshakeError::WrongNode {
+                expected: expect,
+                got: w.node_id,
+            })
+        }
+    };
+    match offer {
+        None => {
+            wire::write_frame(s, &Message::Hello(hello))?;
+            match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
+                Message::Welcome(w) => check(w, PeerProtocol::Plain),
+                Message::Reject(r) => Err(HandshakeError::Rejected(r)),
+                other => Err(HandshakeError::Unexpected(other.kind())),
+            }
+        }
+        Some(protocol) => {
+            wire::write_frame(s, &Message::HelloExt(HelloExt { hello, protocol }))?;
+            match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
+                Message::WelcomeExt(w) => check(w.welcome, PeerProtocol::Extended(w.protocol)),
+                Message::Reject(r) => Err(HandshakeError::Rejected(r)),
+                other => Err(HandshakeError::Unexpected(other.kind())),
+            }
+        }
     }
 }
 
-/// Acceptor side. Returns the accepted `Hello`.
-pub fn accept(s: &mut TcpStream, me: &Identity) -> Result<Hello, HandshakeError> {
-    exchange_preamble(s)?;
-    let h = match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
-        Message::Hello(h) => h,
-        other => return Err(HandshakeError::Unexpected(other.kind())),
+/// Acceptor side. Reads the dialer's preamble before writing its own, so
+/// it can answer a plain-7 dialer in kind. `own` is this node's range and
+/// `target` the cluster's protocol target: while the target is newer than
+/// 7, a plain-7 dialer is turned away at the preamble (it sees a version
+/// mismatch and closes). Returns the accepted `Hello` and how the
+/// handshake went.
+pub fn accept(
+    s: &mut TcpStream,
+    me: &Identity,
+    own: Range,
+    target: u16,
+) -> Result<(Hello, PeerProtocol), HandshakeError> {
+    let theirs = match read_preamble(s) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = s.write_all(&wire::preamble_of(PLAIN_PREAMBLE));
+            return Err(e);
+        }
+    };
+    let extended = match theirs {
+        EXTENDED_PREAMBLE => true,
+        PLAIN_PREAMBLE if target > PLAIN_PREAMBLE => {
+            let _ = s.write_all(&wire::preamble_of(EXTENDED_PREAMBLE));
+            return Err(HandshakeError::BelowTarget { target });
+        }
+        PLAIN_PREAMBLE => false,
+        _ => {
+            let _ = s.write_all(&wire::preamble_of(PLAIN_PREAMBLE));
+            return Err(HandshakeError::Version {
+                ours: PLAIN_PREAMBLE,
+                theirs,
+            });
+        }
+    };
+    let (h, peer) = if extended {
+        s.write_all(&wire::preamble_of(EXTENDED_PREAMBLE))?;
+        match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
+            Message::HelloExt(h) => (h.hello, PeerProtocol::Extended(h.protocol)),
+            other => return Err(HandshakeError::Unexpected(other.kind())),
+        }
+    } else {
+        s.write_all(&wire::preamble_of(PLAIN_PREAMBLE))?;
+        match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
+            Message::Hello(h) => (h, PeerProtocol::Plain),
+            other => return Err(HandshakeError::Unexpected(other.kind())),
+        }
     };
     if let Err(r) = me.check_hello(&h) {
         let _ = wire::write_frame(s, &Message::Reject(r.clone()));
         return Err(HandshakeError::Refused(r));
     }
-    wire::write_frame(s, &Message::Welcome(me.welcome()))?;
-    Ok(h)
+    let welcome = me.welcome();
+    let answer = if extended {
+        Message::WelcomeExt(WelcomeExt {
+            welcome,
+            protocol: own,
+        })
+    } else {
+        Message::Welcome(welcome)
+    };
+    wire::write_frame(s, &answer)?;
+    Ok((h, peer))
 }
 
 #[cfg(test)]

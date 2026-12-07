@@ -149,6 +149,12 @@ impl Agreement {
         true
     }
 
+    /// Marks the target for persisting again (a flush that should have
+    /// written it failed).
+    pub fn repersist_target(&mut self) {
+        self.changed_target = true;
+    }
+
     /// The target if it changed, and the peers whose advertisement changed,
     /// since the last call.
     pub fn take_changed(&mut self) -> (Option<u16>, Vec<(NodeId, Range)>) {

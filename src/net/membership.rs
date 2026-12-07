@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,9 +36,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 
-use super::handshake::{self, HandshakeError, Identity};
-use super::wire::{self, Heartbeat, Lane, Message, Role, Welcome, MAX_FRAME_LEN};
+use super::handshake::{self, HandshakeError, Identity, PeerProtocol};
+use super::protocol::{Agreement, Range, BASELINE};
+use super::wire::{
+    self, Heartbeat, HeartbeatExt, Lane, Message, Role, Welcome, MAX_FRAME_LEN, PLAIN_PREAMBLE,
+};
 use crate::config::{Config, LiveDuration, NodeId};
+use crate::repl::store::Flusher;
 use crate::status::{FnProvider, Provider};
 
 /// A peer silent for this many heartbeat intervals is considered down.
@@ -91,6 +95,21 @@ pub struct PeerStatus {
     pub role: Option<Role>,
     /// The bulk lane to the peer is open.
     pub bulk_lane: bool,
+    /// `plain` or `extended`: how the last handshake with the peer went
+    /// (issue #33).
+    pub handshake: Option<&'static str>,
+    /// The protocol range the peer advertised in its last handshake (a
+    /// plain-7 peer: 7 only). For this node: its own range.
+    pub protocol: Option<Range>,
+}
+
+/// The protocol state a network starts from, persisted by mounts and
+/// voters (issue #33). Without it the agreement starts at the baseline
+/// and is not persisted.
+pub struct ProtocolStore {
+    pub agreement: Arc<Mutex<Agreement>>,
+    /// Where the agreement is persisted; `None` keeps it in memory.
+    pub flusher: Option<Arc<Flusher>>,
 }
 
 /// Membership at one instant.
@@ -153,6 +172,8 @@ struct PeerInfo {
     lane_id: u64,
     /// Why the bulk lane closed the session, if it did.
     lane_failed: Option<String>,
+    /// How the last main-connection handshake went.
+    protocol: Option<PeerProtocol>,
 }
 
 struct Slot {
@@ -180,6 +201,12 @@ struct Shared {
     logged: Mutex<HashMap<String, Instant>>,
     acceptor: Mutex<Option<std::thread::JoinHandle<()>>>,
     handlers: std::sync::RwLock<Vec<(Filter, Handler)>>,
+    /// What every configured node supports, and the protocol target.
+    protocol: Arc<Mutex<Agreement>>,
+    /// Persists a raised target before heartbeats announce it.
+    flusher: Option<Arc<Flusher>>,
+    /// The target heartbeats announce: only ever one that is persisted.
+    announced: AtomicU16,
 }
 
 /// Receives the messages its filter accepts (never handshake, heartbeat
@@ -215,6 +242,16 @@ impl Network {
     /// Like [`start`](Self::start), announcing the backing directory's
     /// disk id to peers.
     pub fn start_with_disk(cfg: &Config, disk: u64) -> io::Result<Network> {
+        Self::start_with(cfg, disk, None)
+    }
+
+    /// Like [`start_with_disk`](Self::start_with_disk), with the persisted
+    /// protocol agreement (issue #33).
+    pub fn start_with(
+        cfg: &Config,
+        disk: u64,
+        store: Option<ProtocolStore>,
+    ) -> io::Result<Network> {
         let mut me = Identity::from_config(cfg, random_u64());
         me.role.disk = disk;
         let heartbeat = cfg.heartbeat_interval.get();
@@ -242,6 +279,7 @@ impl Network {
                     lane: None,
                     lane_id: 0,
                     lane_failed: None,
+                    protocol: None,
                 }),
             })
             .collect();
@@ -250,6 +288,19 @@ impl Network {
             .iter()
             .find(|p| p.id == cfg.node_id)
             .map_or_else(|| cfg.listen.to_string(), |p| p.address.clone());
+        let (protocol, flusher) = match store {
+            Some(s) => (s.agreement, s.flusher),
+            None => (
+                Arc::new(Mutex::new(Agreement::new(
+                    me.node_id,
+                    &me.members,
+                    Range::own(cfg.max_protocol, BASELINE),
+                    BASELINE,
+                ))),
+                None,
+            ),
+        };
+        let announced = AtomicU16::new(lock(&protocol).target());
         let shared = Arc::new(Shared {
             me,
             self_address,
@@ -264,7 +315,11 @@ impl Network {
             logged: Mutex::new(HashMap::new()),
             acceptor: Mutex::new(None),
             handlers: std::sync::RwLock::new(Vec::new()),
+            protocol,
+            flusher,
+            announced,
         });
+        shared.maybe_upgrade();
         if shared.slots.is_empty() {
             return Ok(Network {
                 shared,
@@ -320,6 +375,16 @@ impl Network {
     /// The members other than this node.
     pub fn peer_ids(&self) -> Vec<NodeId> {
         self.shared.slots.iter().map(|s| s.id).collect()
+    }
+
+    /// The cluster's protocol target as this node has it (issue #33).
+    pub fn protocol_target(&self) -> u16 {
+        self.shared.target()
+    }
+
+    /// The target this node's heartbeats announce (persisted).
+    pub fn protocol_announced(&self) -> u16 {
+        self.shared.announced.load(Ordering::SeqCst)
     }
 
     /// The bound listen address (`None` for a standalone node).
@@ -484,6 +549,12 @@ impl Network {
                 "cluster_name": sh.me.cluster_name,
                 "node_id": sh.me.node_id,
                 "protocol_version": wire::PROTOCOL_VERSION,
+                "protocol": {
+                    "own": sh.own_range(),
+                    "target": sh.target(),
+                    "announced": sh.announced.load(Ordering::SeqCst),
+                    "heard": lock(&sh.protocol).heard().clone(),
+                },
                 "listen": net.listen.map(|a| a.to_string()),
                 "heartbeat_ms": sh.heartbeat.get().as_millis() as u64,
                 "down_after_ms": sh.down_after().as_millis() as u64,
@@ -518,33 +589,41 @@ impl Shared {
     fn snapshot(&self) -> Snapshot {
         let now = Instant::now();
         let ms = |d: Duration| d.as_millis() as u64;
-        let mut peers: Vec<PeerStatus> = self
-            .slots
-            .iter()
-            .map(|s| {
-                let i = lock(&s.info);
-                PeerStatus {
-                    id: s.id,
-                    address: s.address.clone(),
-                    is_self: false,
-                    state: i.state,
-                    state_age_ms: ms(now - i.since),
-                    last_seen_ms_ago: i.last_seen.map(|t| ms(now - t)),
-                    direction: if self.me.dials(s.id) {
-                        "outbound"
-                    } else {
-                        "inbound"
-                    },
-                    connects: i.connects,
-                    incarnation: i.incarnation,
-                    last_error: i.last_error.clone(),
-                    sees: i.sees.clone(),
-                    members_mismatch: i.members_mismatch.clone(),
-                    role: i.role,
-                    bulk_lane: i.lane.is_some(),
-                }
-            })
-            .collect();
+        let mut peers: Vec<PeerStatus> =
+            self.slots
+                .iter()
+                .map(|s| {
+                    let i = lock(&s.info);
+                    PeerStatus {
+                        id: s.id,
+                        address: s.address.clone(),
+                        is_self: false,
+                        state: i.state,
+                        state_age_ms: ms(now - i.since),
+                        last_seen_ms_ago: i.last_seen.map(|t| ms(now - t)),
+                        direction: if self.me.dials(s.id) {
+                            "outbound"
+                        } else {
+                            "inbound"
+                        },
+                        connects: i.connects,
+                        incarnation: i.incarnation,
+                        last_error: i.last_error.clone(),
+                        sees: i.sees.clone(),
+                        members_mismatch: i.members_mismatch.clone(),
+                        role: i.role,
+                        bulk_lane: i.lane.is_some(),
+                        handshake: i.protocol.map(|p| {
+                            if p.is_extended() {
+                                "extended"
+                            } else {
+                                "plain"
+                            }
+                        }),
+                        protocol: i.protocol.map(|p| p.range()),
+                    }
+                })
+                .collect();
         let warnings: Vec<String> = self
             .slots
             .iter()
@@ -573,6 +652,8 @@ impl Shared {
             members_mismatch: None,
             role: Some(self.me.role),
             bulk_lane: false,
+            handshake: None,
+            protocol: Some(lock(&self.protocol).own()),
         });
         peers.sort_by_key(|p| p.id);
         let reachable = up + 1;
@@ -610,6 +691,99 @@ impl Shared {
         }
         drop(i);
         self.notify();
+    }
+
+    fn own_range(&self) -> Range {
+        lock(&self.protocol).own()
+    }
+
+    fn target(&self) -> u16 {
+        lock(&self.protocol).target()
+    }
+
+    /// Records what `peer` advertised in a handshake (persisted with the
+    /// next flush) and checks whether the cluster can move on.
+    fn hear(&self, peer: NodeId, p: PeerProtocol) {
+        lock(&self.protocol).hear(peer, p.range());
+        self.maybe_upgrade();
+    }
+
+    /// The first node to see that every configured node supports a newer
+    /// version persists it as the target and announces it.
+    fn maybe_upgrade(&self) {
+        let raised = {
+            let mut a = lock(&self.protocol);
+            let was = a.target();
+            match a.full_support() {
+                Some(v) if a.raise(v) => Some((was, v)),
+                _ => None,
+            }
+        };
+        if let Some((was, v)) = raised {
+            log::info!(
+                "protocol: every configured node supports protocol {v}: the cluster's \
+                 target is now {v} (was {was})"
+            );
+            self.announce(v);
+        }
+    }
+
+    /// A peer's heartbeat announced `target`: adopt it if it is newer and
+    /// this node speaks it (a rebuilt node that lost its target, or one
+    /// that was down when the target moved).
+    fn adopt(&self, from: NodeId, target: u16) {
+        let (raised, max) = {
+            let mut a = lock(&self.protocol);
+            if target <= a.target() {
+                return;
+            }
+            (a.raise(target), a.own().max)
+        };
+        if raised {
+            log::info!("protocol: adopting the cluster's target {target} announced by node {from}");
+            self.announce(target);
+        } else {
+            self.warn_limited(format!(
+                "protocol: node {from} announces the cluster's target {target}, but this node \
+                 speaks at most {max}"
+            ));
+        }
+    }
+
+    /// Persists the agreement, then lets heartbeats announce `v`. If the
+    /// store cannot be written, nothing is announced; the next heartbeat
+    /// tries again.
+    fn announce(&self, v: u16) {
+        if let Some(f) = &self.flusher {
+            if let Err(e) = f.flush_now() {
+                lock(&self.protocol).repersist_target();
+                log::error!("protocol: persisting target {v} failed, not announcing it yet: {e}");
+                return;
+            }
+        }
+        self.announced.fetch_max(v, Ordering::SeqCst);
+    }
+
+    /// The target heartbeats carry.
+    fn announced_target(&self) -> u16 {
+        let t = self.target();
+        if t > self.announced.load(Ordering::SeqCst) {
+            self.announce(t);
+        }
+        self.announced.load(Ordering::SeqCst)
+    }
+
+    /// The configured peer whose address resolves to `ip`, if exactly one.
+    fn node_at(&self, ip: std::net::IpAddr) -> Option<NodeId> {
+        let mut found = self.slots.iter().filter(|s| {
+            s.address
+                .to_socket_addrs()
+                .is_ok_and(|mut a| a.any(|a| a.ip() == ip))
+        });
+        match (found.next(), found.next()) {
+            (Some(s), None) => Some(s.id),
+            _ => None,
+        }
     }
 
     /// Logs at warn, or at debug when the same text was warned about in
@@ -650,16 +824,17 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-    match handshake::accept(&mut stream, &sh.me) {
-        Ok(hello) => {
+    match handshake::accept(&mut stream, &sh.me, sh.own_range(), sh.target()) {
+        Ok((hello, peer)) => {
             if sh.stopping() {
                 return;
             }
             let Some(slot) = sh.slots.iter().find(|s| s.id == hello.node_id) else {
                 return; // check_hello guarantees membership
             };
+            sh.hear(slot.id, peer);
             if hello.lane == Lane::Bulk {
-                accept_lane(&sh, slot, stream, hello.incarnation);
+                accept_lane(&sh, slot, stream, hello.incarnation, peer);
                 return;
             }
             run_session(
@@ -669,7 +844,19 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
                 hello.incarnation,
                 &hello.members,
                 hello.role,
+                peer,
             );
+        }
+        Err(HandshakeError::BelowTarget { target }) => {
+            let node = stream
+                .peer_addr()
+                .ok()
+                .and_then(|a| sh.node_at(a.ip()))
+                .map_or_else(String::new, |id| format!(" (node {id})"));
+            sh.warn_limited(format!(
+                "refused connection from {peer_addr}{node}: it speaks protocol 7 only; the \
+                 cluster's protocol target is {target}"
+            ));
         }
         Err(HandshakeError::Refused(r)) => {
             sh.warn_limited(format!(
@@ -688,15 +875,33 @@ fn backoff_bounds(heartbeat: Duration) -> (Duration, Duration) {
     (initial, cap)
 }
 
-fn connect(sh: &Shared, slot: &Slot) -> Result<(TcpStream, Welcome), HandshakeError> {
+type Connected = (TcpStream, Welcome, PeerProtocol);
+
+fn connect(sh: &Shared, slot: &Slot) -> Result<Connected, HandshakeError> {
     connect_lane(sh, slot, Lane::Main)
 }
 
-fn connect_lane(
+/// Dials with the extended handshake; a plain-7 peer is redialed with the
+/// plain one, unless the cluster has moved past protocol 7.
+fn connect_lane(sh: &Shared, slot: &Slot, lane: Lane) -> Result<Connected, HandshakeError> {
+    match connect_as(sh, slot, lane, Some(sh.own_range())) {
+        Err(HandshakeError::PlainPeer) => {
+            let target = sh.target();
+            if target > PLAIN_PREAMBLE {
+                return Err(HandshakeError::BelowTarget { target });
+            }
+            connect_as(sh, slot, lane, None)
+        }
+        r => r,
+    }
+}
+
+fn connect_as(
     sh: &Shared,
     slot: &Slot,
     lane: Lane,
-) -> Result<(TcpStream, Welcome), HandshakeError> {
+    offer: Option<Range>,
+) -> Result<Connected, HandshakeError> {
     let addrs: Vec<SocketAddr> = slot.address.to_socket_addrs()?.collect();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "address resolved to nothing");
     for addr in addrs {
@@ -705,8 +910,8 @@ fn connect_lane(
                 let _ = s.set_nodelay(true);
                 s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
                 s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-                let w = handshake::dial_lane(&mut s, &sh.me, slot.id, lane)?;
-                return Ok((s, w));
+                let (w, p) = handshake::dial_lane(&mut s, &sh.me, slot.id, lane, offer)?;
+                return Ok((s, w, p));
             }
             Err(e) => last = e,
         }
@@ -727,14 +932,16 @@ fn dial_loop(sh: Arc<Shared>, index: usize) {
             sh.set_state(slot, PeerState::Connecting, None);
         }
         match connect(&sh, slot) {
-            Ok((stream, w)) => {
+            Ok((stream, w, peer)) => {
                 backoff = initial;
-                run_session(&sh, slot, stream, w.incarnation, &w.members, w.role);
+                sh.hear(slot.id, peer);
+                run_session(&sh, slot, stream, w.incarnation, &w.members, w.role, peer);
             }
             Err(e) => {
                 let state = match e {
                     HandshakeError::Rejected(_)
                     | HandshakeError::Version { .. }
+                    | HandshakeError::BelowTarget { .. }
                     | HandshakeError::WrongNode { .. } => {
                         sh.warn_limited(format!("node {} at {}: {e}", slot.id, slot.address));
                         PeerState::Rejected
@@ -780,6 +987,7 @@ fn run_session(
     incarnation: u64,
     members: &[NodeId],
     role: Role,
+    peer: PeerProtocol,
 ) {
     let warning = sh.me.membership_warning(slot.id, members);
     if let Some(w) = &warning {
@@ -816,6 +1024,7 @@ fn run_session(
         });
         i.warning = warning;
         i.role = Some(role);
+        i.protocol = Some(peer);
         i.session = session;
         i.conn = Some(Conn {
             stream: handle,
@@ -842,7 +1051,7 @@ fn run_session(
     let spawned = std::thread::Builder::new()
         .stack_size(NET_THREAD_STACK)
         .name(format!("syncfs-tx-{}", slot.id))
-        .spawn(move || write_loop(&wsh, writer, &rx, &wbulk));
+        .spawn(move || write_loop(&wsh, writer, &rx, &wbulk, peer.is_extended()));
     let reason = if spawned.is_err() {
         "cannot start writer thread".to_string()
     } else {
@@ -878,8 +1087,8 @@ fn dial_lane(sh: &Arc<Shared>, id: NodeId, session: u64, incarnation: u64) {
             return;
         }
         match connect_lane(sh, slot, Lane::Bulk) {
-            Ok((stream, w)) if w.incarnation == incarnation => {
-                run_lane(sh, slot, stream, session);
+            Ok((stream, w, peer)) if w.incarnation == incarnation => {
+                run_lane(sh, slot, stream, session, peer);
                 return;
             }
             Ok(_) => return, // the peer restarted: a new session follows
@@ -892,7 +1101,13 @@ fn dial_lane(sh: &Arc<Shared>, id: NodeId, session: u64, incarnation: u64) {
 
 /// Acceptor side: attaches a bulk lane from the process `incarnation` to
 /// its main connection (which may still be registering).
-fn accept_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, incarnation: u64) {
+fn accept_lane(
+    sh: &Arc<Shared>,
+    slot: &Slot,
+    stream: TcpStream,
+    incarnation: u64,
+    peer: PeerProtocol,
+) {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         let session = {
@@ -900,7 +1115,7 @@ fn accept_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, incarnation: u6
             (i.conn.is_some() && i.incarnation == Some(incarnation)).then_some(i.session)
         };
         if let Some(session) = session {
-            run_lane(sh, slot, stream, session);
+            run_lane(sh, slot, stream, session, peer);
             return;
         }
         if Instant::now() >= deadline || sh.stopping() {
@@ -912,7 +1127,7 @@ fn accept_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, incarnation: u6
 }
 
 /// Runs the bulk lane of main session `session` until either fails.
-fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64) {
+fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64, peer: PeerProtocol) {
     let (Ok(writer), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
@@ -942,7 +1157,7 @@ fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64) {
     let spawned = std::thread::Builder::new()
         .stack_size(NET_THREAD_STACK)
         .name(format!("syncfs-ltx-{}", slot.id))
-        .spawn(move || write_loop(&wsh, writer, &rx, &bulk));
+        .spawn(move || write_loop(&wsh, writer, &rx, &bulk, peer.is_extended()));
     let reason = if spawned.is_err() {
         "cannot start bulk lane writer".to_string()
     } else {
@@ -986,8 +1201,17 @@ fn read_loop(sh: &Shared, slot: &Slot, mut stream: &TcpStream) -> String {
         i.last_seen = Some(Instant::now());
         match msg {
             Message::Heartbeat(h) => i.sees = h.up,
+            Message::HeartbeatExt(h) => {
+                i.sees = h.up;
+                drop(i);
+                sh.adopt(slot.id, h.target);
+            }
             Message::Goodbye { reason } => return format!("left: {reason}"),
-            m @ (Message::Hello(_) | Message::Welcome(_) | Message::Reject(_)) => {
+            m @ (Message::Hello(_)
+            | Message::Welcome(_)
+            | Message::Reject(_)
+            | Message::HelloExt(_)
+            | Message::WelcomeExt(_)) => {
                 return format!("protocol error: {} after handshake", m.kind())
             }
             other => {
@@ -1013,6 +1237,7 @@ fn write_loop(
     mut stream: TcpStream,
     rx: &mpsc::Receiver<Out>,
     bulk: &Mutex<std::collections::VecDeque<Message>>,
+    extended: bool,
 ) {
     let mut seq = 0u64;
     let mut next_beat = Instant::now();
@@ -1023,10 +1248,19 @@ fn write_loop(
         let out = if now >= next_beat {
             next_beat = now + sh.heartbeat.get();
             seq += 1;
-            Out::Msg(Message::Heartbeat(Heartbeat {
-                seq,
-                up: sh.up_ids(),
-            }))
+            // Only an extended connection's peer can decode the target.
+            Out::Msg(if extended {
+                Message::HeartbeatExt(HeartbeatExt {
+                    seq,
+                    up: sh.up_ids(),
+                    target: sh.announced_target(),
+                })
+            } else {
+                Message::Heartbeat(Heartbeat {
+                    seq,
+                    up: sh.up_ids(),
+                })
+            })
         } else if queued > 0 {
             // Control messages first, then one bulk message.
             match rx.try_recv() {
