@@ -83,9 +83,9 @@ message).
   trailing-byte trick). **Deferred** to the protocol 8 change, leaning
   mirror types.
 
-**Status:** decided, partly implemented on branch `bug/grokbot/#33`
-(F-A, F-B, F-D for plain-7 peers, F-E, F-G); the F-C in-band switch and
-F-D2 are not built yet, F-F waits for protocol 8.
+**Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
+merged): F-A, F-B (`HeartbeatExt`), F-C with the marker shape, F-D,
+F-D2, F-E, F-G. F-F waits for protocol 8.
 
 ## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
 
@@ -130,7 +130,7 @@ control file, a config option with reload, or a signal.
 8. The active/target version is stored as a `Meta` key in `store.redb`.
 
 **Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
-merged), except the switch of established connections (see F-C above).
+merged).
 
 ## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
 

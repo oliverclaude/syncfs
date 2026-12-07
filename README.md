@@ -394,7 +394,7 @@ steps are logged and ignored.
 |----------|---------|
 | `Hello`, `Welcome`, `Reject` | handshake (step 4) |
 | `Heartbeat {seq, up}`, `Goodbye {reason}` | liveness (step 4) |
-| `HelloExt`, `WelcomeExt`, `HeartbeatExt {seq, up, target}` | extended handshake and heartbeat (issue #33); appended after `LockFreshReply` |
+| `HelloExt`, `WelcomeExt`, `HeartbeatExt {seq, up, target}`, `Switch {version}` | extended handshake, heartbeat and in-place version switch (issue #33); appended after `LockFreshReply` |
 | `LockRequest`, `LockGrant`, `LockDeny`, `LockConfirm`, `LockConfirmed`, `LockRenew`, `LockRenewed`, `LockRelease` | write locks (step 5) |
 | `VersionHolders` | file versions (step 7): nodes that hold a version |
 | `JournalEntry`, `JournalAck`, `BlockPull`, `BlockData`, `BlockDone`, `HashRequest`, `HashReply` | replication (step 7) |
@@ -416,6 +416,8 @@ or bulk).
    - the dialer's id is not in the acceptor's peers (`UnknownNode`): the
      acceptor has no address or slot for it
    - the dialer has the higher id (`WrongDirection`)
+   - extended handshake only: the dialer's newest protocol is older than
+     the acceptor's target (`ProtocolBelowTarget {target}`)
 3. Otherwise the acceptor answers `Welcome`, with its id, incarnation and
    sorted node ids.
 4. The dialer checks that the node that answered is the one it meant to
@@ -456,22 +458,44 @@ speak it. There is no manual trigger.
   heard everyone (for example one rebuilt with an empty store) adopts a
   newer announced target it can speak; one it cannot speak is logged and
   ignored. A node that speaks only 7, plain or capped, holds the cluster
-  at 7.
+  at 7. In the handshake each side's `active` is its persisted target.
 - **`max_protocol`** caps the newest version this node advertises, which
   holds the whole cluster below it. It is fixed for the life of the process
   (refused on reload).
-- **After the switch.** Once the target is past 7, plain-7 nodes are turned
-  away at the preamble (the acceptor writes the extended preamble and
-  closes; a dialer does not fall back to plain), with a warning naming the
-  node and the target, and they show as `rejected`. A node whose store
-  holds a target its build (or `max_protocol`) cannot speak refuses to
-  start with an error naming the target.
+- **Switching in place.** A new connection starts at the newer of the two
+  sides' targets. When a node's persisted target moves past the version a
+  connection runs at, each lane's writer (main and bulk) sends
+  `Switch {version}` as its last frame at the old version and writes every
+  later frame at the new one; the reader changes decoding when it reads
+  the marker, so frames in flight are read at the version they were
+  written at. The two directions are independent: both sides switching at
+  once needs no tie-break. The session counts as switched once all its
+  markers (both directions of every lane) are sent and received;
+  `.syncfs/peers` shows it as each peer's `session_protocol`. A message
+  that exists only at a newer version (`Network::send_at`) waits until
+  then, and so does everything sent after it on its lane, which keeps the
+  order. Heartbeats and goodbyes never wait. A lane dropping mid-switch
+  drops the whole session, as any lane failure does; it reconnects at the
+  target.
+- **Nodes that cannot speak the target.** Once the target is past 7,
+  plain-7 nodes are turned away at the preamble (the acceptor writes the
+  extended preamble and closes; a dialer does not fall back to plain). An
+  extended node whose newest version is older than the target gets
+  `Reject {ProtocolBelowTarget}` from an acceptor, and a dialer refuses
+  such an acceptor after its `WelcomeExt`; an acceptor that cannot speak
+  a dialer's target answers and then drops the connection. A connected
+  peer that cannot speak a newly adopted target is disconnected without
+  a marker. Each case logs a warning naming the node and the target, and
+  the peer shows as `rejected`. A node whose store holds a target its
+  build (or `max_protocol`) cannot speak refuses to start with an error
+  naming the target.
 - **One way.** The target never goes down. Running an older binary after
   the cluster has switched is not supported; a downgrade command may come
   later.
-- **Not yet built.** Moving an established connection (main and bulk
-  lanes) to the new version in-band is still being designed; until a
-  build speaks 8 there is nothing to switch to.
+- **Framing per version.** `wire::Dialect` frames messages at one
+  version; protocol 7 is plain postcard. Until a build speaks 8 there is
+  nothing to switch to in practice; `tests/protocol.rs` defines a fake 8
+  (`wire::define_test_dialect`) to exercise live switches.
 
 The status file's `protocol` object shows this node's range (`own`), the
 `target`, the target its heartbeats `announced` (persisted), and the
@@ -1127,8 +1151,9 @@ recorded, so peers never get it: a bug, logged as a warning)), and
   the root and multi-user cases; CI does both on x86_64 and arm64.
 - `tests/net.rs` runs membership in process: handshake rejections, leave
   and rejoin, and a 25-node mesh. `tests/protocol.rs` runs the protocol
-  handshake generations and the automatic upgrade in process, against raw
-  plain-7 peers too. `tests/cluster.rs` runs 3- and 5-node
+  handshake generations, the automatic upgrade and in-place switches (to a
+  fake protocol 8, with traffic on both lanes, both sides switching at
+  once, and a lane dropping mid-switch) in process, against raw peers too. `tests/cluster.rs` runs 3- and 5-node
   clusters of real processes (mounts and daemons), kills, stops and
   restarts nodes, and requires every survivor's view to converge within
   8 s. `cargo test --release --test cluster -- --ignored` adds a 99-process
