@@ -28,7 +28,7 @@ pub fn classify(setting: &str) -> Class {
         // cluster_name, node_id, mode, listen, peers, backing_dir,
         // mountpoint, state_dir, block_size, allow_other, allow_root,
         // debug (FUSE debug output and foreground), foreground (whether
-        // the process daemonized): fixed.
+        // the process daemonized), max_protocol (issue #33): fixed.
         _ => Class::Refused,
     }
 }
@@ -207,6 +207,7 @@ mod tests {
             "allow_other",
             "allow_root",
             "foreground",
+            "max_protocol",
         ];
         let live = ["lock_wait", "freshness_timeout", "log_level"];
         let cluster = ["lock_lease_timeout", "heartbeat_interval"];

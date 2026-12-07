@@ -154,6 +154,7 @@ syncfs --mode daemon --node-id 3 --print-config
 | `allow_root`         | `allow_root`                  | `--allow-root`           | `false`                         |
 | `log_level`          | `log_level=LEVEL`             | `--log-level LEVEL`      | `info` (`debug` if debug is on) |
 | `foreground`         | `foreground`                  | `-f`, `--foreground`     | `false` (`true` if debug is on) |
+| `max_protocol`       | `max_protocol=N`              | `--max-protocol N`       | none (the newest this build speaks) |
 
 Booleans in `-o` accept `flag`, `flag=true|false|yes|no|on|off|1|0`, and
 `noflag` to turn a flag off. A `peers` list given via `-o` or the CLI
@@ -256,7 +257,7 @@ the config file with the options in effect.
 |----------|-----------|
 | `log_level`, `lock_wait`, `freshness_timeout` | applied at once |
 | `lock_lease_timeout`, `heartbeat_interval` | applied at once, with a warning: every node relies on them, so change them to the same value on all nodes (and in the config file or fstab, or a restart brings the old value back). Until all agree, a voter refuses lock requests and renewals asking for a longer lease than its own, and nodes with different heartbeats may call each other down. Lowering the lease is safe in any order |
-| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
+| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
 
 All or nothing: if any refused setting differs, the daemon logs an error
 naming each one and changes nothing; otherwise it logs every change (`old

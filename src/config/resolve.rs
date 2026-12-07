@@ -12,6 +12,7 @@ use thiserror::Error;
 use super::partial::PartialConfig;
 use super::types::{check_host_port, LogLevel, Mode, NodeId, Peer};
 use super::units::{ByteSize, HumanDuration};
+use crate::net::protocol::{MAX_SUPPORTED, MIN_SUPPORTED};
 
 /// Config file read when none is given with `--config` / `-o config=`.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/syncfs/syncfs.yaml";
@@ -128,6 +129,10 @@ pub struct Config {
     pub log_level: LogLevel,
     /// Stay in the foreground instead of daemonizing. Implied by `debug`.
     pub foreground: bool,
+    /// Newest protocol version this node advertises (issue #33). `None`:
+    /// the newest this build speaks. A lower value holds the automatic
+    /// protocol upgrade of the whole cluster.
+    pub max_protocol: Option<u16>,
 }
 
 impl Config {
@@ -196,6 +201,8 @@ pub enum ValidationError {
     BadBlockSize(ByteSize),
     #[error("allow_other and allow_root cannot both be set")]
     AllowOtherAndRoot,
+    #[error("max_protocol {0} is older than the oldest protocol this build speaks ({1})")]
+    MaxProtocolTooOld(u16, u16),
 }
 
 /// All problems found in a configuration, reported together.
@@ -320,6 +327,17 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
         errors.push(ValidationError::AllowOtherAndRoot);
     }
 
+    let max_protocol = p.max_protocol;
+    if let Some(v) = max_protocol {
+        if v < MIN_SUPPORTED {
+            errors.push(ValidationError::MaxProtocolTooOld(v, MIN_SUPPORTED));
+        } else if v > MAX_SUPPORTED {
+            warnings.push(format!(
+                "max_protocol {v} is newer than this build speaks; using {MAX_SUPPORTED}"
+            ));
+        }
+    }
+
     if !errors.is_empty() {
         return Err(ValidationErrors(errors));
     }
@@ -343,6 +361,7 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
             allow_root,
             log_level,
             foreground,
+            max_protocol,
         },
         warnings,
     })
@@ -729,6 +748,37 @@ mod tests {
             p.block_size = Some(ByteSize(bytes));
             assert_eq!(resolve(p, &env()).is_ok(), ok, "{bytes}");
         }
+    }
+
+    #[test]
+    fn max_protocol_rules() {
+        let c = resolve(mount_layer(), &env()).unwrap();
+        assert_eq!(c.config.max_protocol, None);
+
+        let mut p = mount_layer();
+        p.max_protocol = Some(MIN_SUPPORTED);
+        let c = resolve(p, &env()).unwrap();
+        assert_eq!(c.config.max_protocol, Some(MIN_SUPPORTED));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+        let mut p = mount_layer();
+        p.max_protocol = Some(MIN_SUPPORTED - 1);
+        assert_eq!(
+            errs(p),
+            vec![ValidationError::MaxProtocolTooOld(
+                MIN_SUPPORTED - 1,
+                MIN_SUPPORTED
+            )]
+        );
+
+        let mut p = mount_layer();
+        p.max_protocol = Some(MAX_SUPPORTED + 1);
+        let c = resolve(p, &env()).unwrap();
+        assert!(
+            c.warnings.iter().any(|w| w.contains("max_protocol")),
+            "{:?}",
+            c.warnings
+        );
     }
 
     #[test]
