@@ -22,8 +22,8 @@ say so (`decided, not yet merged` or `decided, not yet implemented`).
 
 **Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33).
 Follows the entry below. Forks raised while building it, answered by
-Claude at 13:03 (F-A to F-G) and 13:59 (F-C shape, F-D2, heartbeat
-message).
+Claude at 13:03 (F-A to F-G), 13:59 (F-C shape, F-D2, heartbeat
+message) and 15:05 (the F-D2 edge case).
 
 **Options and choices** (all chosen by Claude on 2026-12-07):
 
@@ -69,6 +69,12 @@ message).
   appended reason `ProtocolBelowTarget {target}`; (2) close without a
   reason; (3) accept it at its version. **Chosen: (1)**, the
   recommendation; the peer shows `rejected` with that reason.
+- **F-D2 edge case, a dialled node that cannot speak the dialler's
+  target** (15:05). As built first, it answered `WelcomeExt` and then
+  dropped the connection, so only it logged a reason and the dialler saw
+  a closed connection. **Chosen by Claude:** it answers
+  `Reject {ProtocolBelowTarget {target}}` (the dialler's target) instead
+  of `WelcomeExt`, so both sides see the reason.
 - **F-D, a node that cannot speak the target.** Options: (1) turn it
   away at the preamble with today's version mismatch and a clear log;
   (2) a new reject reason; (3) accept it at its version. **Chosen: (1)**,
