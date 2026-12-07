@@ -58,6 +58,8 @@ pub enum WireError {
     Decode(#[from] postcard::Error),
     #[error("{0} trailing bytes after the message")]
     Trailing(usize),
+    #[error("no framing for protocol {0}")]
+    UnknownVersion(u16),
 }
 
 impl WireError {
@@ -129,6 +131,76 @@ pub fn read_frame(r: &mut impl Read, max: u32) -> Result<Message, WireError> {
     let mut payload = vec![0; n];
     r.read_exact(&mut payload)?;
     decode_payload(&payload)
+}
+
+/// How message payloads are written at one protocol version. Protocol 7
+/// is plain postcard ([`encode`] / [`decode_payload`]); a later version
+/// that changes shapes (issue #33, F-F) adds its own.
+pub trait Dialect: Send + Sync {
+    fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8>;
+    fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError>;
+}
+
+struct Plain;
+
+impl Dialect for Plain {
+    fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8> {
+        postcard::to_extend(msg, out).expect("serializing to a Vec cannot fail")
+    }
+    fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError> {
+        decode_payload(payload)
+    }
+}
+
+static TEST_DIALECTS: std::sync::RwLock<Vec<(u16, &'static dyn Dialect)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// The framing of protocol `v`, if this build has one.
+pub fn dialect(v: u16) -> Option<&'static dyn Dialect> {
+    if v == PROTOCOL_VERSION {
+        return Some(&Plain);
+    }
+    TEST_DIALECTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(w, _)| *w == v)
+        .map(|(_, d)| *d)
+}
+
+/// Tests only: defines the framing of a version this build does not have,
+/// to exercise a switch (`tests/protocol.rs` fakes protocol 8). The first
+/// definition of a version wins.
+#[doc(hidden)]
+pub fn define_test_dialect(v: u16, d: &'static dyn Dialect) {
+    let mut l = TEST_DIALECTS.write().unwrap_or_else(|e| e.into_inner());
+    if v != PROTOCOL_VERSION && !l.iter().any(|(w, _)| *w == v) {
+        l.push((v, d));
+    }
+}
+
+/// Writes `msg` as one frame at protocol `v`.
+pub fn write_frame_at(w: &mut impl Write, msg: &Message, v: u16) -> Result<(), WireError> {
+    let d = dialect(v).ok_or(WireError::UnknownVersion(v))?;
+    let mut out = d.encode_payload(msg, vec![0; 4]);
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    w.write_all(&out)?;
+    Ok(())
+}
+
+/// Reads one frame of at most `max` payload bytes at protocol `v`.
+pub fn read_frame_at(r: &mut impl Read, max: u32, v: u16) -> Result<Message, WireError> {
+    let d = dialect(v).ok_or(WireError::UnknownVersion(v))?;
+    let mut len = [0; 4];
+    r.read_exact(&mut len)?;
+    let n = check_len(u32::from_be_bytes(len), max)?;
+    let mut payload = vec![0; n];
+    r.read_exact(&mut payload)?;
+    if payload.is_empty() {
+        return Err(WireError::Empty);
+    }
+    d.decode_payload(&payload)
 }
 
 /// Incremental frame decoder for byte streams that arrive in pieces.
@@ -386,6 +458,12 @@ pub enum Message {
     /// The heartbeat of an extended connection: also announces the
     /// sender's protocol target.
     HeartbeatExt(HeartbeatExt),
+    /// The sender's last frame on this lane at the lane's current
+    /// version: every later frame from it on this lane is at `version`.
+    /// Sent once per lane and direction when the target moves (F-C).
+    Switch {
+        version: u16,
+    },
 }
 
 impl Message {
@@ -471,6 +549,7 @@ impl Message {
             Message::HelloExt(_) => "hello-ext",
             Message::WelcomeExt(_) => "welcome-ext",
             Message::HeartbeatExt(_) => "heartbeat-ext",
+            Message::Switch { .. } => "switch",
         }
     }
 }
@@ -537,6 +616,10 @@ pub enum RejectReason {
     SameNodeId,
     /// Only the lower node id dials; a higher one dialed.
     WrongDirection,
+    /// The dialer's newest protocol is older than the cluster's target
+    /// (sent only after `HelloExt`; plain-7 dialers are turned away at the
+    /// preamble).
+    ProtocolBelowTarget { target: u16 },
 }
 
 /// What a node stores.
@@ -870,6 +953,12 @@ mod tests {
             fresh: true,
         });
         assert_eq!(plain[4], 27, "last plain-7 variant keeps its index");
+        assert_eq!(encode(&Message::Switch { version: 8 }), [0, 0, 0, 2, 31, 8]);
+        let r = Reject {
+            reason: RejectReason::ProtocolBelowTarget { target: 8 },
+            detail: String::new(),
+        };
+        assert_eq!(encode(&Message::Reject(r)), [0, 0, 0, 4, 2, 5, 8, 0]);
     }
 
     #[test]
@@ -968,5 +1057,36 @@ mod tests {
                 prop_assert_eq!(read_frame(&mut again.as_slice(), MAX_FRAME_LEN).unwrap(), m);
             }
         }
+    }
+
+    #[test]
+    fn protocol_7_frames_at_version_are_the_plain_frames() {
+        let m = Message::Switch { version: 8 };
+        let mut out = Vec::new();
+        write_frame_at(&mut out, &m, PROTOCOL_VERSION).unwrap();
+        assert_eq!(out, encode(&m));
+        assert_eq!(
+            read_frame_at(&mut &out[..], MAX_FRAME_LEN, PROTOCOL_VERSION).unwrap(),
+            m
+        );
+    }
+
+    #[test]
+    fn a_version_without_framing_is_refused() {
+        let v = PROTOCOL_VERSION + 100;
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_frame_at(&mut out, &Message::Switch { version: 1 }, v),
+            Err(WireError::UnknownVersion(w)) if w == v
+        ));
+        assert!(out.is_empty());
+        assert!(matches!(
+            read_frame_at(
+                &mut &encode(&Message::Switch { version: 1 })[..],
+                MAX_FRAME_LEN,
+                v
+            ),
+            Err(WireError::UnknownVersion(_))
+        ));
     }
 }
