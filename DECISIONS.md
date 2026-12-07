@@ -18,6 +18,51 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-07 — Network: protocol upgrade details (#33)
+
+**Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33).
+Follows the entry below. Forks raised while building it, answered by
+Claude at 13:03.
+
+**Options and choices** (all chosen by Claude on 2026-12-07):
+
+- **F-A, nodes already on plain protocol 7 and the handshake shape.**
+  Options: (1) a separate handshake generation in the preamble, with
+  extended `Hello`/`Welcome` carrying min/max/active, and a fallback to
+  the plain-7 handshake for plain-7 peers; (2) keep preamble 7 and append
+  the range to `Hello`/`Welcome` (one-time flag-day, decode errors on
+  plain-7 nodes); (3) preamble 8 for the extended handshake (flag-day,
+  and 8 would not be the first gated bump). **Chosen: (1)**, no flag-day;
+  plain-7 peers are treated as speaking 7 only and simply hold the
+  upgrade.
+- **F-B, how the target is announced.** Options: (1) a new message type
+  plus the target in `Hello`/`Welcome`; (2) only in `Hello`/`Welcome`;
+  (3) a field on the heartbeat. **Chosen: (3)** (the recommendation was
+  1): the target is announced as a heartbeat field, sent only on
+  extended-handshake connections (plain-7 peers cannot decode it).
+  Rebuilt nodes that lost their `Meta` keys adopt the target from peers'
+  heartbeats.
+- **F-C, how connections switch, bulk lane included.** Options: (1) drop
+  the main connection and its bulk lane and redial at the new version;
+  (2) switch in-band after both lanes acknowledge. **Chosen: (2)** (the
+  recommendation was 1). Shape choices inside the in-band switch go back
+  to Claude before they are built.
+- **F-D, a node that cannot speak the target.** Options: (1) turn it
+  away at the preamble with today's version mismatch and a clear log;
+  (2) a new reject reason; (3) accept it at its version. **Chosen: (1)**,
+  with a clear log naming the node and the target.
+- **F-E, a `max_protocol` cap below an already-persisted target at
+  start.** Options: (1) refuse to start with a clear error; (2) warn and
+  ignore the cap; (3) start but stay isolated. **Chosen: (1).**
+- **F-G, voters.** Options: (1) full participants (advertise, and may be
+  the first to persist and announce the target); (2) advertise only.
+  **Chosen: (1).**
+- **F-F, how old message shapes are encoded** (mirror types or the
+  trailing-byte trick). **Deferred** to the protocol 8 change, leaning
+  mirror types.
+
+**Status:** decided, not yet implemented (branch `bug/grokbot/#33`).
+
 ## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
 
 **Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33). Today
