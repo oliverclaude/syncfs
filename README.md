@@ -417,7 +417,9 @@ or bulk).
      acceptor has no address or slot for it
    - the dialer has the higher id (`WrongDirection`)
    - extended handshake only: the dialer's newest protocol is older than
-     the acceptor's target (`ProtocolBelowTarget {target}`)
+     the acceptor's target, or the dialer's own target is newer than the
+     acceptor speaks (`ProtocolBelowTarget {target}`, naming whichever
+     target is out of reach)
 3. Otherwise the acceptor answers `Welcome`, with its id, incarnation and
    sorted node ids.
 4. The dialer checks that the node that answered is the one it meant to
@@ -481,9 +483,10 @@ speak it. There is no manual trigger.
   plain-7 nodes are turned away at the preamble (the acceptor writes the
   extended preamble and closes; a dialer does not fall back to plain). An
   extended node whose newest version is older than the target gets
-  `Reject {ProtocolBelowTarget}` from an acceptor, and a dialer refuses
-  such an acceptor after its `WelcomeExt`; an acceptor that cannot speak
-  a dialer's target answers and then drops the connection. A connected
+  `Reject {ProtocolBelowTarget}` from an acceptor; so does a dialer whose
+  target the acceptor cannot speak (in place of `WelcomeExt`, so both
+  sides see the reason). A dialer also refuses an acceptor whose
+  `WelcomeExt` range is below its target. A connected
   peer that cannot speak a newly adopted target is disconnected without
   a marker. Each case logs a warning naming the node and the target, and
   the peer shows as `rejected`. A node whose store holds a target its
