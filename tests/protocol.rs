@@ -356,3 +356,69 @@ fn a_target_this_node_cannot_speak_is_not_adopted() {
     n1.shutdown();
     n2.shutdown();
 }
+
+/// F-E: a node whose store says the cluster switched past what its build
+/// speaks refuses to start, naming the target (a voter here; mounts share
+/// the same check).
+#[test]
+fn a_node_refuses_to_start_past_the_protocol_it_speaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let target = protocol::MAX_SUPPORTED + 1;
+    {
+        let store = Store::open(&state).unwrap();
+        store
+            .commit(&[(
+                Table::Meta,
+                protocol::TARGET_KEY.to_vec(),
+                Some(syncfs::repl::store::encode(&target)),
+            )])
+            .unwrap();
+    }
+    let m = members(2);
+    let mut child = std::process::Command::new(common::BIN)
+        .args([
+            "--mode",
+            "daemon",
+            "--cluster-name",
+            "proto",
+            "--node-id",
+            "1",
+        ])
+        .args(["--listen", &format!("127.0.0.1:{}", m[0].1)])
+        .args(["--peer", &format!("1@127.0.0.1:{}", m[0].1)])
+        .args(["--peer", &format!("2@127.0.0.1:{}", m[1].1)])
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--foreground")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the node started although its store's target is {target}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(!status.success());
+    assert!(
+        err.contains("refusing to start") && err.contains(&format!("protocol target is {target}")),
+        "{err}"
+    );
+}

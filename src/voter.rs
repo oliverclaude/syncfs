@@ -17,7 +17,7 @@ use signal_hook::iterator::Signals;
 
 use crate::config::Config;
 use crate::lock::{LockManager, Settings};
-use crate::net::Network;
+use crate::net::{Network, ProtocolStore};
 use crate::process;
 use crate::reload::{self, Registration, Reloader};
 use crate::repl::store::{Flusher, Store};
@@ -52,8 +52,11 @@ pub fn run(cfg: &Config, base: reload::Base) -> anyhow::Result<()> {
         let flusher = Flusher::new(Arc::new(store));
         let settings = Settings::from_config(cfg);
         let versions = version::persisted(settings.quorum(), &flusher)?;
+        // Voters are full participants in the protocol agreement (F-G).
+        let protocol = ProtocolStore::open(&flusher, cfg)?;
         let flush_thread = flusher.start();
-        let net = Network::start(cfg).with_context(|| format!("listening on {}", cfg.listen))?;
+        let net = Network::start_with(cfg, 0, Some(protocol))
+            .with_context(|| format!("listening on {}", cfg.listen))?;
         let locks = LockManager::start_with_versions(settings, net.clone(), Arc::clone(&versions));
         let status = Registry::new();
         let info = providers::NodeInfo {

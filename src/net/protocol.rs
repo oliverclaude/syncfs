@@ -179,6 +179,46 @@ fn heard_key(peer: NodeId) -> Vec<u8> {
     format!("{HEARD_PREFIX}{peer}").into_bytes()
 }
 
+/// Why a node refuses to start (F-E): the cluster's persisted protocol
+/// target is one this node cannot speak.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StartupError {
+    #[error(
+        "the cluster's protocol target is {target}, but this build speaks only protocol \
+         {min}..={max}; running an older binary after the cluster has switched is not \
+         supported: run a build that speaks protocol {target}"
+    )]
+    TooOld { target: u16, min: u16, max: u16 },
+    #[error(
+        "the cluster's protocol target is {target}, but max_protocol caps this node at \
+         {cap}; raise max_protocol to at least {target} or remove it"
+    )]
+    Capped { target: u16, cap: u16 },
+}
+
+/// Refuses to start a node whose persisted target is past what it speaks:
+/// joining would only be turned away by every peer (F-E).
+pub fn check_startup(a: &Agreement) -> Result<(), StartupError> {
+    check(a.target(), a.own(), MAX_SUPPORTED)
+}
+
+fn check(target: u16, own: Range, build_max: u16) -> Result<(), StartupError> {
+    if own.supports(target) {
+        Ok(())
+    } else if target > build_max {
+        Err(StartupError::TooOld {
+            target,
+            min: own.min,
+            max: build_max,
+        })
+    } else {
+        Err(StartupError::Capped {
+            target,
+            cap: own.max,
+        })
+    }
+}
+
 /// Loads the agreement from the store (target [`BASELINE`] and nothing
 /// heard when the keys are absent) and registers it with `flusher`, which
 /// then persists the target and advertisements as they change.
@@ -393,5 +433,44 @@ mod tests {
     fn a_single_node_cluster_follows_its_own_range() {
         let a = Agreement::new(1, &[], r(7, 8), 7);
         assert_eq!(a.full_support(), Some(8));
+    }
+
+    #[test]
+    fn a_node_starts_when_it_speaks_the_target() {
+        let a = Agreement::new(1, &[1, 2], Range::own(None, BASELINE), BASELINE);
+        assert_eq!(check_startup(&a), Ok(()));
+    }
+
+    #[test]
+    fn a_node_refuses_to_start_past_what_its_build_speaks() {
+        let target = MAX_SUPPORTED + 1;
+        let a = Agreement::new(1, &[1, 2], Range::own(None, target), target);
+        let e = check_startup(&a).unwrap_err();
+        assert_eq!(
+            e,
+            StartupError::TooOld {
+                target,
+                min: MIN_SUPPORTED,
+                max: MAX_SUPPORTED
+            }
+        );
+        assert!(
+            e.to_string().contains(&format!("target is {target}")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_node_refuses_to_start_when_capped_below_the_target() {
+        // Pretend this build speaks 7..=8, capped at 7, and the cluster is at 8.
+        let own = Range {
+            min: 7,
+            max: 7,
+            active: 8,
+        };
+        assert_eq!(
+            check(8, own, 8),
+            Err(StartupError::Capped { target: 8, cap: 7 })
+        );
     }
 }

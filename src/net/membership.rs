@@ -37,7 +37,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::handshake::{self, HandshakeError, Identity, PeerProtocol};
-use super::protocol::{Agreement, Range, BASELINE};
+use super::protocol::{self, Agreement, Range, BASELINE};
 use super::wire::{
     self, Heartbeat, HeartbeatExt, Lane, Message, Role, Welcome, MAX_FRAME_LEN, PLAIN_PREAMBLE,
 };
@@ -110,6 +110,25 @@ pub struct ProtocolStore {
     pub agreement: Arc<Mutex<Agreement>>,
     /// Where the agreement is persisted; `None` keeps it in memory.
     pub flusher: Option<Arc<Flusher>>,
+}
+
+impl ProtocolStore {
+    /// Loads the agreement persisted in `flusher`'s store and refuses a
+    /// target this node cannot speak (F-E).
+    pub fn open(flusher: &Arc<Flusher>, cfg: &Config) -> anyhow::Result<ProtocolStore> {
+        let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
+        let agreement = protocol::persisted(flusher, cfg.node_id, &ids, cfg.max_protocol)?;
+        protocol::check_startup(&lock(&agreement)).map_err(|e| {
+            anyhow::anyhow!(
+                "refusing to start: {e} (the target is persisted in {})",
+                cfg.state_dir.join("store.redb").display()
+            )
+        })?;
+        Ok(ProtocolStore {
+            agreement,
+            flusher: Some(Arc::clone(flusher)),
+        })
+    }
 }
 
 /// Membership at one instant.
