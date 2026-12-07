@@ -25,10 +25,19 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::protocol::Range;
 use crate::config::NodeId;
 
 pub const MAGIC: [u8; 6] = *b"SYNCFS";
 pub const PROTOCOL_VERSION: u16 = 7;
+/// The preamble of the plain handshake (`Hello`/`Welcome`), which plain
+/// protocol 7 builds speak. Stays 7 when the data protocol moves on.
+pub const PLAIN_PREAMBLE: u16 = 7;
+/// The preamble of the extended handshake (issue #33): `HelloExt` /
+/// `WelcomeExt` carry each side's protocol range, and heartbeats carry the
+/// cluster's protocol target. A handshake generation, not a protocol
+/// version; the data protocol is negotiated inside it.
+pub const EXTENDED_PREAMBLE: u16 = 0x8001;
 pub const PREAMBLE_LEN: usize = 8;
 /// Largest payload: a 16 MiB block (the largest `block_size`) plus headroom.
 pub const MAX_FRAME_LEN: u32 = 32 << 20;
@@ -58,10 +67,16 @@ impl WireError {
     }
 }
 
+/// The plain-handshake preamble.
 pub fn preamble() -> [u8; PREAMBLE_LEN] {
+    preamble_of(PLAIN_PREAMBLE)
+}
+
+/// A preamble announcing `v` ([`PLAIN_PREAMBLE`] or [`EXTENDED_PREAMBLE`]).
+pub fn preamble_of(v: u16) -> [u8; PREAMBLE_LEN] {
     let mut p = [0; PREAMBLE_LEN];
     p[..6].copy_from_slice(&MAGIC);
-    p[6..].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    p[6..].copy_from_slice(&v.to_be_bytes());
     p
 }
 
@@ -361,6 +376,16 @@ pub enum Message {
         round: u64,
         fresh: bool,
     },
+
+    // Issue #33: only on connections that opened with
+    // [`EXTENDED_PREAMBLE`]; plain-7 peers cannot decode these.
+    /// First frame from the dialing node, with its protocol range.
+    HelloExt(HelloExt),
+    /// Accepting node's answer to an acceptable `HelloExt`.
+    WelcomeExt(WelcomeExt),
+    /// The heartbeat of an extended connection: also announces the
+    /// sender's protocol target.
+    HeartbeatExt(HeartbeatExt),
 }
 
 impl Message {
@@ -443,6 +468,9 @@ impl Message {
             Message::TreeReply { .. } => "tree-reply",
             Message::LockFreshQuery { .. } => "lock-fresh-query",
             Message::LockFreshReply { .. } => "lock-fresh-reply",
+            Message::HelloExt(_) => "hello-ext",
+            Message::WelcomeExt(_) => "welcome-ext",
+            Message::HeartbeatExt(_) => "heartbeat-ext",
         }
     }
 }
@@ -768,6 +796,35 @@ pub struct Heartbeat {
     pub up: Vec<NodeId>,
 }
 
+/// `Hello` of the extended handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct HelloExt {
+    pub hello: Hello,
+    /// The versions the sender speaks, and the one it speaks now.
+    pub protocol: Range,
+}
+
+/// `Welcome` of the extended handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct WelcomeExt {
+    pub welcome: Welcome,
+    pub protocol: Range,
+}
+
+/// `Heartbeat` of an extended connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct HeartbeatExt {
+    pub seq: u64,
+    /// Node ids the sender currently sees up, itself included.
+    pub up: Vec<NodeId>,
+    /// The protocol version the sender has persisted as the cluster's
+    /// target.
+    pub target: u16,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,11 +844,32 @@ mod tests {
 
     #[test]
     fn preamble_roundtrip() {
-        assert_eq!(parse_preamble(&preamble()).unwrap(), PROTOCOL_VERSION);
+        assert_eq!(parse_preamble(&preamble()).unwrap(), PLAIN_PREAMBLE);
+        assert_eq!(
+            parse_preamble(&preamble_of(EXTENDED_PREAMBLE)).unwrap(),
+            EXTENDED_PREAMBLE
+        );
         assert!(matches!(
             parse_preamble(b"HTTP/1.1"),
             Err(WireError::BadMagic)
         ));
+    }
+
+    /// The #33 messages come after every plain-7 variant, so the plain-7
+    /// encodings are unchanged; pins the extended heartbeat's layout.
+    #[test]
+    fn extended_messages_are_appended() {
+        let f = encode(&Message::HeartbeatExt(HeartbeatExt {
+            seq: 1,
+            up: vec![1, 2],
+            target: 7,
+        }));
+        assert_eq!(f, [0, 0, 0, 6, 30, 1, 2, 1, 2, 7]);
+        let plain = encode(&Message::LockFreshReply {
+            round: 1,
+            fresh: true,
+        });
+        assert_eq!(plain[4], 27, "last plain-7 variant keeps its index");
     }
 
     #[test]

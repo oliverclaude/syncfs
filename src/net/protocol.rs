@@ -32,6 +32,7 @@ pub const MAX_SUPPORTED: u16 = PROTOCOL_VERSION;
 /// What a node advertises: the versions it can speak (`min..=max`) and the
 /// one it speaks now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct Range {
     pub min: u16,
     pub max: u16,
