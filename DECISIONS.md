@@ -22,7 +22,8 @@ say so (`decided, not yet merged` or `decided, not yet implemented`).
 
 **Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33).
 Follows the entry below. Forks raised while building it, answered by
-Claude at 13:03.
+Claude at 13:03 (F-A to F-G) and 13:59 (F-C shape, F-D2, heartbeat
+message).
 
 **Options and choices** (all chosen by Claude on 2026-12-07):
 
@@ -41,12 +42,33 @@ Claude at 13:03.
   1): the target is announced as a heartbeat field, sent only on
   extended-handshake connections (plain-7 peers cannot decode it).
   Rebuilt nodes that lost their `Meta` keys adopt the target from peers'
-  heartbeats.
+  heartbeats. As built, the target travels in a separate appended
+  `HeartbeatExt {seq, up, target}` message rather than a field on the
+  plain `Heartbeat` (so plain encodings stay unchanged and F-F is not
+  needed for it); Claude explicitly confirmed this at 13:59 after being
+  told it differs from "a field on the heartbeat": keep `HeartbeatExt`.
 - **F-C, how connections switch, bulk lane included.** Options: (1) drop
   the main connection and its bulk lane and redial at the new version;
   (2) switch in-band after both lanes acknowledge. **Chosen: (2)** (the
   recommendation was 1). Shape choices inside the in-band switch go back
   to Claude before they are built.
+- **F-C shape, the in-band switch protocol** (13:59). Options: (1) a
+  one-way `Switch {v}` marker per lane per direction, no tie-break;
+  (2) prepare/ready/commit led by the dialer; (3) acknowledge on both
+  lanes, then close and redial at the target. **Chosen: (1)**, the
+  recommendation: each side sends `Switch {v}` on each lane as its last
+  frame at the old version and writes at `v` after it; readers change
+  decoding on reading it; the session counts as switched once all four
+  markers (two lanes, both directions) are sent and received;
+  messages that exist only at the new version wait until then; both
+  sides starting at once needs no tie-break; a lane dropping mid-switch
+  drops the session, which reconnects at the target.
+- **F-D2, an extended-handshake peer whose max is below the target**
+  (its range is only known from `HelloExt`, so it cannot be turned away
+  at the preamble). Options: (1) `Reject` after `HelloExt` with a new
+  appended reason `ProtocolBelowTarget {target}`; (2) close without a
+  reason; (3) accept it at its version. **Chosen: (1)**, the
+  recommendation; the peer shows `rejected` with that reason.
 - **F-D, a node that cannot speak the target.** Options: (1) turn it
   away at the preamble with today's version mismatch and a clear log;
   (2) a new reject reason; (3) accept it at its version. **Chosen: (1)**,
@@ -62,8 +84,8 @@ Claude at 13:03.
   mirror types.
 
 **Status:** decided, partly implemented on branch `bug/grokbot/#33`
-(F-A, F-B, F-D for plain-7 peers, F-E, F-G); the F-C in-band switch is
-not built yet, F-F waits for protocol 8.
+(F-A, F-B, F-D for plain-7 peers, F-E, F-G); the F-C in-band switch and
+F-D2 are not built yet, F-F waits for protocol 8.
 
 ## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
 
