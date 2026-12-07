@@ -101,6 +101,9 @@ pub struct PeerStatus {
     /// The protocol range the peer advertised in its last handshake (a
     /// plain-7 peer: 7 only). For this node: its own range.
     pub protocol: Option<Range>,
+    /// The protocol version the session with the peer runs at: the
+    /// lowest one any lane writes or reads at (F-C). `None` when down.
+    pub session_protocol: Option<u16>,
 }
 
 /// The protocol state a network starts from, persisted by mounts and
@@ -163,14 +166,74 @@ impl Snapshot {
 /// queued". Control messages (heartbeats, locks) go out before queued bulk
 /// ones (journal entries, blocks), so transfers cannot delay them much.
 enum Out {
-    Msg(Message),
+    /// A message and the protocol version it needs (7 for every message
+    /// today; see [`Network::send_at`]).
+    Msg(Message, u16),
     Bulk,
+    /// Look again: the target or the session's version changed.
+    Wake,
+}
+
+/// The versions one lane of a session writes (`sent`) and reads (`got`)
+/// at. Each changes once per switch, at a `Switch` marker (F-C).
+#[derive(Clone, Copy, Debug, Default)]
+struct LaneVersions {
+    sent: u16,
+    got: u16,
+}
+
+/// The versions of a session's lanes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Versions {
+    main: LaneVersions,
+    bulk: Option<LaneVersions>,
+}
+
+impl Versions {
+    fn new(start: u16) -> Versions {
+        Versions {
+            main: LaneVersions {
+                sent: start,
+                got: start,
+            },
+            bulk: None,
+        }
+    }
+
+    /// The session's version: a switch is complete once its marker has
+    /// been sent and received on every lane.
+    fn session(&self) -> u16 {
+        [Some(self.main), self.bulk]
+            .into_iter()
+            .flatten()
+            .map(|l| l.sent.min(l.got))
+            .min()
+            .unwrap_or(self.main.sent)
+    }
+
+    fn lane(&mut self, lane: Lane) -> Option<&mut LaneVersions> {
+        match lane {
+            Lane::Main => Some(&mut self.main),
+            Lane::Bulk => self.bulk.as_mut(),
+        }
+    }
+}
+
+/// Which connection a reader or writer thread serves.
+struct LaneCtx {
+    /// Index of the peer's slot.
+    index: usize,
+    session: u64,
+    lane: Lane,
+    /// The bulk lane's number (0 for the main connection).
+    lane_id: u64,
+    peer: PeerProtocol,
 }
 
 struct Conn {
     stream: TcpStream,
     tx: Sender<Out>,
-    bulk: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    bulk: Arc<Mutex<std::collections::VecDeque<(Message, u16)>>>,
 }
 
 struct PeerInfo {
@@ -189,8 +252,11 @@ struct PeerInfo {
     /// The bulk lane of the current session, and its number.
     lane: Option<Conn>,
     lane_id: u64,
-    /// Why the bulk lane closed the session, if it did.
-    lane_failed: Option<String>,
+    /// Why the session was closed from this side (its bulk lane failed,
+    /// or the peer cannot speak the target), if it was.
+    close_reason: Option<String>,
+    /// Protocol versions of the current session's lanes.
+    versions: Versions,
     /// How the last main-connection handshake went.
     protocol: Option<PeerProtocol>,
 }
@@ -297,7 +363,8 @@ impl Network {
                     conn: None,
                     lane: None,
                     lane_id: 0,
-                    lane_failed: None,
+                    close_reason: None,
+                    versions: Versions::default(),
                     protocol: None,
                 }),
             })
@@ -419,6 +486,15 @@ impl Network {
     /// ([`Message::is_bulk`]) go on the bulk lane, or queue behind control
     /// messages while there is none.
     pub fn send(&self, id: NodeId, msg: Message) -> bool {
+        self.send_at(id, msg, BASELINE)
+    }
+
+    /// Like [`send`](Self::send), for a message that exists only from
+    /// protocol `since` on: it waits, in order with everything sent after
+    /// it on its lane, until the session with the peer has switched to
+    /// `since` on every lane (F-C). Returns false when the peer is not
+    /// connected or cannot speak `since`.
+    pub fn send_at(&self, id: NodeId, msg: Message, since: u16) -> bool {
         self.shared
             .slots
             .iter()
@@ -426,13 +502,16 @@ impl Network {
             .and_then(|s| {
                 let i = lock(&s.info);
                 let main = i.conn.as_ref()?;
+                if since > BASELINE && !i.protocol.is_some_and(|p| p.range().supports(since)) {
+                    return Some(false);
+                }
                 Some(match (&i.lane, msg.is_bulk()) {
-                    (Some(lane), true) => lane.tx.send(Out::Msg(msg)).is_ok(),
+                    (Some(lane), true) => lane.tx.send(Out::Msg(msg, since)).is_ok(),
                     (None, true) => {
-                        lock(&main.bulk).push_back(msg);
+                        lock(&main.bulk).push_back((msg, since));
                         main.tx.send(Out::Bulk).is_ok()
                     }
-                    (_, false) => main.tx.send(Out::Msg(msg)).is_ok(),
+                    (_, false) => main.tx.send(Out::Msg(msg, since)).is_ok(),
                 })
             })
             .unwrap_or(false)
@@ -519,9 +598,12 @@ impl Network {
         }
         for s in &sh.slots {
             if let Some(c) = &lock(&s.info).conn {
-                let _ = c.tx.send(Out::Msg(Message::Goodbye {
-                    reason: "shutting down".into(),
-                }));
+                let _ = c.tx.send(Out::Msg(
+                    Message::Goodbye {
+                        reason: "shutting down".into(),
+                    },
+                    BASELINE,
+                ));
             }
         }
         // Give the writers a moment to flush the goodbyes.
@@ -569,7 +651,7 @@ impl Network {
                 "node_id": sh.me.node_id,
                 "protocol_version": wire::PROTOCOL_VERSION,
                 "protocol": {
-                    "own": sh.own_range(),
+                    "own": sh.advertised(),
                     "target": sh.target(),
                     "announced": sh.announced.load(Ordering::SeqCst),
                     "heard": lock(&sh.protocol).heard().clone(),
@@ -640,6 +722,7 @@ impl Shared {
                             }
                         }),
                         protocol: i.protocol.map(|p| p.range()),
+                        session_protocol: i.conn.as_ref().map(|_| i.versions.session()),
                     }
                 })
                 .collect();
@@ -672,7 +755,8 @@ impl Shared {
             role: Some(self.me.role),
             bulk_lane: false,
             handshake: None,
-            protocol: Some(lock(&self.protocol).own()),
+            protocol: Some(self.advertised()),
+            session_protocol: None,
         });
         peers.sort_by_key(|p| p.id);
         let reachable = up + 1;
@@ -714,6 +798,103 @@ impl Shared {
 
     fn own_range(&self) -> Range {
         lock(&self.protocol).own()
+    }
+
+    /// What this node advertises in handshakes: its range, with the target
+    /// its heartbeats announce (persisted) as `active`.
+    fn advertised(&self) -> Range {
+        let announced = self.announced_target();
+        Range {
+            active: announced,
+            ..self.own_range()
+        }
+    }
+
+    fn slot_index(&self, slot: &Slot) -> usize {
+        self.slots
+            .iter()
+            .position(|s| s.id == slot.id)
+            .expect("slot of this network")
+    }
+
+    /// Wakes the writers of `slot`'s session.
+    fn wake(&self, slot: &Slot) {
+        let i = lock(&slot.info);
+        for c in [&i.conn, &i.lane].into_iter().flatten() {
+            let _ = c.tx.send(Out::Wake);
+        }
+    }
+
+    /// Wakes every writer (the announced target changed).
+    fn wake_all(&self) {
+        for s in &self.slots {
+            self.wake(s);
+        }
+    }
+
+    /// Records that `ctx`'s lane now writes (`sent`) or reads at `v`, and
+    /// wakes the session's writers when the session's version changes.
+    fn lane_switched(&self, ctx: &LaneCtx, sent: bool, v: u16) {
+        let slot = &self.slots[ctx.index];
+        let mut i = lock(&slot.info);
+        if i.session != ctx.session || (ctx.lane == Lane::Bulk && i.lane_id != ctx.lane_id) {
+            return;
+        }
+        let before = i.versions.session();
+        if let Some(l) = i.versions.lane(ctx.lane) {
+            if sent {
+                l.sent = v;
+            } else {
+                l.got = v;
+            }
+        }
+        let after = i.versions.session();
+        drop(i);
+        if after != before {
+            log::info!("node {}: the connection now runs protocol {after}", slot.id);
+            self.wake(slot);
+            self.notify();
+        }
+    }
+
+    /// The version of `ctx`'s session (`None` once it is gone).
+    fn session_version(&self, ctx: &LaneCtx) -> Option<u16> {
+        let i = lock(&self.slots[ctx.index].info);
+        (i.session == ctx.session).then(|| i.versions.session())
+    }
+
+    /// The version `ctx`'s writer, now at `cur`, must switch to: the
+    /// announced target when it is newer. An error when the peer cannot
+    /// speak it (the session is then closed, F-D).
+    fn switch_due(&self, ctx: &LaneCtx, cur: u16) -> Result<Option<u16>, String> {
+        let t = self.announced_target();
+        if t <= cur {
+            return Ok(None);
+        }
+        match ctx.peer {
+            PeerProtocol::Plain => Err(format!(
+                "it speaks protocol 7 only; the cluster's protocol target is {t}"
+            )),
+            PeerProtocol::Extended(r) if !r.supports(t) => Err(format!(
+                "it speaks protocol up to {}; the cluster's protocol target is {t}",
+                r.max
+            )),
+            _ if wire::dialect(t).is_none() => Err(format!("no framing for protocol {t}")),
+            _ => Ok(Some(t)),
+        }
+    }
+
+    /// Closes `ctx`'s session (both lanes), recording why.
+    fn close_session(&self, ctx: &LaneCtx, reason: String) {
+        let slot = &self.slots[ctx.index];
+        let mut i = lock(&slot.info);
+        if i.session != ctx.session {
+            return;
+        }
+        i.close_reason.get_or_insert(reason);
+        for c in [&i.conn, &i.lane].into_iter().flatten() {
+            let _ = c.stream.shutdown(Shutdown::Both);
+        }
     }
 
     fn target(&self) -> u16 {
@@ -780,7 +961,9 @@ impl Shared {
                 return;
             }
         }
-        self.announced.fetch_max(v, Ordering::SeqCst);
+        if self.announced.fetch_max(v, Ordering::SeqCst) < v {
+            self.wake_all();
+        }
     }
 
     /// The target heartbeats carry.
@@ -843,8 +1026,10 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-    match handshake::accept(&mut stream, &sh.me, sh.own_range(), sh.target()) {
+    let own = sh.advertised();
+    match handshake::accept(&mut stream, &sh.me, own) {
         Ok((hello, peer)) => {
+            let start = peer.start(own);
             if sh.stopping() {
                 return;
             }
@@ -853,7 +1038,7 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
             };
             sh.hear(slot.id, peer);
             if hello.lane == Lane::Bulk {
-                accept_lane(&sh, slot, stream, hello.incarnation, peer);
+                accept_lane(&sh, slot, stream, hello.incarnation, peer, start);
                 return;
             }
             run_session(
@@ -863,7 +1048,7 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
                 hello.incarnation,
                 &hello.members,
                 hello.role,
-                peer,
+                (peer, start),
             );
         }
         Err(HandshakeError::BelowTarget { target }) => {
@@ -876,6 +1061,9 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
                 "refused connection from {peer_addr}{node}: it speaks protocol 7 only; the \
                  cluster's protocol target is {target}"
             ));
+        }
+        Err(e @ HandshakeError::TargetTooNew { .. }) => {
+            sh.warn_limited(format!("refused connection from {peer_addr}: {e}"));
         }
         Err(HandshakeError::Refused(r)) => {
             sh.warn_limited(format!(
@@ -894,7 +1082,9 @@ fn backoff_bounds(heartbeat: Duration) -> (Duration, Duration) {
     (initial, cap)
 }
 
-type Connected = (TcpStream, Welcome, PeerProtocol);
+/// An established connection: the peer's `Welcome`, how the handshake
+/// went, and the version the connection starts at.
+type Connected = (TcpStream, Welcome, PeerProtocol, u16);
 
 fn connect(sh: &Shared, slot: &Slot) -> Result<Connected, HandshakeError> {
     connect_lane(sh, slot, Lane::Main)
@@ -903,9 +1093,10 @@ fn connect(sh: &Shared, slot: &Slot) -> Result<Connected, HandshakeError> {
 /// Dials with the extended handshake; a plain-7 peer is redialed with the
 /// plain one, unless the cluster has moved past protocol 7.
 fn connect_lane(sh: &Shared, slot: &Slot, lane: Lane) -> Result<Connected, HandshakeError> {
-    match connect_as(sh, slot, lane, Some(sh.own_range())) {
+    let offer = sh.advertised();
+    match connect_as(sh, slot, lane, Some(offer)) {
         Err(HandshakeError::PlainPeer) => {
-            let target = sh.target();
+            let target = offer.active;
             if target > PLAIN_PREAMBLE {
                 return Err(HandshakeError::BelowTarget { target });
             }
@@ -930,7 +1121,8 @@ fn connect_as(
                 s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
                 s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
                 let (w, p) = handshake::dial_lane(&mut s, &sh.me, slot.id, lane, offer)?;
-                return Ok((s, w, p));
+                let start = offer.map_or(PLAIN_PREAMBLE, |o| p.start(o));
+                return Ok((s, w, p, start));
             }
             Err(e) => last = e,
         }
@@ -951,16 +1143,26 @@ fn dial_loop(sh: Arc<Shared>, index: usize) {
             sh.set_state(slot, PeerState::Connecting, None);
         }
         match connect(&sh, slot) {
-            Ok((stream, w, peer)) => {
+            Ok((stream, w, peer, start)) => {
                 backoff = initial;
                 sh.hear(slot.id, peer);
-                run_session(&sh, slot, stream, w.incarnation, &w.members, w.role, peer);
+                run_session(
+                    &sh,
+                    slot,
+                    stream,
+                    w.incarnation,
+                    &w.members,
+                    w.role,
+                    (peer, start),
+                );
             }
             Err(e) => {
                 let state = match e {
                     HandshakeError::Rejected(_)
                     | HandshakeError::Version { .. }
                     | HandshakeError::BelowTarget { .. }
+                    | HandshakeError::PeerBelowTarget { .. }
+                    | HandshakeError::TargetTooNew { .. }
                     | HandshakeError::WrongNode { .. } => {
                         sh.warn_limited(format!("node {} at {}: {e}", slot.id, slot.address));
                         PeerState::Rejected
@@ -1006,7 +1208,7 @@ fn run_session(
     incarnation: u64,
     members: &[NodeId],
     role: Role,
-    peer: PeerProtocol,
+    (peer, start): (PeerProtocol, u16),
 ) {
     let warning = sh.me.membership_warning(slot.id, members);
     if let Some(w) = &warning {
@@ -1053,7 +1255,8 @@ fn run_session(
         if let Some(old) = i.lane.take() {
             let _ = old.stream.shutdown(Shutdown::Both);
         }
-        i.lane_failed = None;
+        i.close_reason = None;
+        i.versions = Versions::new(start);
     }
     sh.notify();
     log::info!("node {} at {} is up", slot.id, slot.address);
@@ -1066,15 +1269,23 @@ fn run_session(
             .spawn(move || dial_lane(&sh2, id, session, incarnation));
     }
 
+    let ctx = LaneCtx {
+        index: sh.slot_index(slot),
+        session,
+        lane: Lane::Main,
+        lane_id: 0,
+        peer,
+    };
     let wsh = Arc::clone(sh);
+    let wctx = LaneCtx { ..ctx };
     let spawned = std::thread::Builder::new()
         .stack_size(NET_THREAD_STACK)
         .name(format!("syncfs-tx-{}", slot.id))
-        .spawn(move || write_loop(&wsh, writer, &rx, &wbulk, peer.is_extended()));
+        .spawn(move || write_loop(&wsh, &wctx, writer, &rx, &wbulk, start));
     let reason = if spawned.is_err() {
         "cannot start writer thread".to_string()
     } else {
-        read_loop(sh, slot, &stream)
+        read_loop(sh, &ctx, &stream, start)
     };
     let _ = stream.shutdown(Shutdown::Both);
     let mut i = lock(&slot.info);
@@ -1083,7 +1294,7 @@ fn run_session(
         if let Some(lane) = i.lane.take() {
             let _ = lane.stream.shutdown(Shutdown::Both);
         }
-        let reason = i.lane_failed.take().unwrap_or(reason);
+        let reason = i.close_reason.take().unwrap_or(reason);
         i.state = PeerState::Down;
         i.since = Instant::now();
         i.last_error = Some(reason.clone());
@@ -1106,8 +1317,8 @@ fn dial_lane(sh: &Arc<Shared>, id: NodeId, session: u64, incarnation: u64) {
             return;
         }
         match connect_lane(sh, slot, Lane::Bulk) {
-            Ok((stream, w, peer)) if w.incarnation == incarnation => {
-                run_lane(sh, slot, stream, session, peer);
+            Ok((stream, w, peer, start)) if w.incarnation == incarnation => {
+                run_lane(sh, slot, stream, session, peer, start);
                 return;
             }
             Ok(_) => return, // the peer restarted: a new session follows
@@ -1126,6 +1337,7 @@ fn accept_lane(
     stream: TcpStream,
     incarnation: u64,
     peer: PeerProtocol,
+    start: u16,
 ) {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
@@ -1134,7 +1346,7 @@ fn accept_lane(
             (i.conn.is_some() && i.incarnation == Some(incarnation)).then_some(i.session)
         };
         if let Some(session) = session {
-            run_lane(sh, slot, stream, session, peer);
+            run_lane(sh, slot, stream, session, peer, start);
             return;
         }
         if Instant::now() >= deadline || sh.stopping() {
@@ -1146,7 +1358,14 @@ fn accept_lane(
 }
 
 /// Runs the bulk lane of main session `session` until either fails.
-fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64, peer: PeerProtocol) {
+fn run_lane(
+    sh: &Arc<Shared>,
+    slot: &Slot,
+    stream: TcpStream,
+    session: u64,
+    peer: PeerProtocol,
+    start: u16,
+) {
     let (Ok(writer), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
@@ -1169,28 +1388,42 @@ fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64, peer
             bulk: Arc::clone(&bulk),
         });
         i.lane_id = lane_id;
+        i.versions.bulk = Some(LaneVersions {
+            sent: start,
+            got: start,
+        });
     }
     sh.notify();
     log::debug!("node {}: bulk lane up", slot.id);
+    let ctx = LaneCtx {
+        index: sh.slot_index(slot),
+        session,
+        lane: Lane::Bulk,
+        lane_id,
+        peer,
+    };
     let wsh = Arc::clone(sh);
+    let wctx = LaneCtx { ..ctx };
     let spawned = std::thread::Builder::new()
         .stack_size(NET_THREAD_STACK)
         .name(format!("syncfs-ltx-{}", slot.id))
-        .spawn(move || write_loop(&wsh, writer, &rx, &bulk, peer.is_extended()));
+        .spawn(move || write_loop(&wsh, &wctx, writer, &rx, &bulk, start));
     let reason = if spawned.is_err() {
         "cannot start bulk lane writer".to_string()
     } else {
-        read_loop(sh, slot, &stream)
+        read_loop(sh, &ctx, &stream, start)
     };
     let _ = stream.shutdown(Shutdown::Both);
     let mut i = lock(&slot.info);
     if i.lane_id == lane_id && i.lane.is_some() {
         i.lane = None;
+        i.versions.bulk = None;
         // The main connection goes too: what was in flight on the lane is
         // lost, and a new session tells everyone to resend.
         if i.session == session {
             if i.conn.is_some() {
-                i.lane_failed = Some(format!("bulk lane: {reason}"));
+                i.close_reason
+                    .get_or_insert_with(|| format!("bulk lane: {reason}"));
             }
             if let Some(c) = &i.conn {
                 let _ = c.stream.shutdown(Shutdown::Both);
@@ -1201,9 +1434,12 @@ fn run_lane(sh: &Arc<Shared>, slot: &Slot, stream: TcpStream, session: u64, peer
     }
 }
 
-fn read_loop(sh: &Shared, slot: &Slot, mut stream: &TcpStream) -> String {
+fn read_loop(sh: &Shared, ctx: &LaneCtx, mut stream: &TcpStream, start: u16) -> String {
+    let slot = &sh.slots[ctx.index];
+    // The version this lane's frames from the peer are at.
+    let mut cur = start;
     loop {
-        let msg = match wire::read_frame(&mut stream, MAX_FRAME_LEN) {
+        let msg = match wire::read_frame_at(&mut stream, MAX_FRAME_LEN, cur) {
             Ok(m) => m,
             Err(e) if e.is_eof() => return "connection closed".into(),
             Err(wire::WireError::Io(e))
@@ -1226,6 +1462,27 @@ fn read_loop(sh: &Shared, slot: &Slot, mut stream: &TcpStream) -> String {
                 sh.adopt(slot.id, h.target);
             }
             Message::Goodbye { reason } => return format!("left: {reason}"),
+            Message::Switch { version } => {
+                drop(i);
+                if !ctx.peer.is_extended() {
+                    return "protocol error: switch on a plain connection".into();
+                }
+                if version <= cur {
+                    return format!("protocol error: switch to protocol {version} at {cur}");
+                }
+                if !sh.own_range().supports(version) || wire::dialect(version).is_none() {
+                    return format!(
+                        "the peer switched to protocol {version}, which this node does not speak"
+                    );
+                }
+                log::debug!(
+                    "node {}: {:?} lane: reading protocol {version}",
+                    slot.id,
+                    ctx.lane
+                );
+                cur = version;
+                sh.lane_switched(ctx, false, version);
+            }
             m @ (Message::Hello(_)
             | Message::Welcome(_)
             | Message::Reject(_)
@@ -1253,22 +1510,61 @@ fn read_loop(sh: &Shared, slot: &Slot, mut stream: &TcpStream) -> String {
 
 fn write_loop(
     sh: &Shared,
+    ctx: &LaneCtx,
     mut stream: TcpStream,
     rx: &mpsc::Receiver<Out>,
-    bulk: &Mutex<std::collections::VecDeque<Message>>,
-    extended: bool,
+    bulk: &Mutex<std::collections::VecDeque<(Message, u16)>>,
+    start: u16,
 ) {
+    let extended = ctx.peer.is_extended();
+    // The version this lane's frames to the peer are at.
+    let mut cur = start;
     let mut seq = 0u64;
     let mut next_beat = Instant::now();
     // Bulk messages announced but not sent yet.
     let mut queued = 0usize;
-    loop {
+    // Messages waiting for the session to reach their version, and
+    // everything sent after them (order is kept).
+    let mut held: std::collections::VecDeque<(Message, u16)> = Default::default();
+    'run: loop {
+        // F-C: the last frame at the old version is the marker.
+        match sh.switch_due(ctx, cur) {
+            Ok(None) => {}
+            Ok(Some(v)) => {
+                if wire::write_frame_at(&mut stream, &Message::Switch { version: v }, cur).is_err()
+                {
+                    break;
+                }
+                log::debug!(
+                    "node {}: {:?} lane: writing protocol {v}",
+                    sh.slots[ctx.index].id,
+                    ctx.lane
+                );
+                cur = v;
+                sh.lane_switched(ctx, true, v);
+            }
+            Err(reason) => {
+                let id = sh.slots[ctx.index].id;
+                sh.warn_limited(format!("closing the connection to node {id}: {reason}"));
+                sh.close_session(ctx, reason);
+                break;
+            }
+        }
+        let Some(session) = sh.session_version(ctx) else {
+            break;
+        };
+        while held.front().is_some_and(|(_, since)| *since <= session) {
+            let (m, _) = held.pop_front().expect("checked");
+            if wire::write_frame_at(&mut stream, &m, cur).is_err() {
+                break 'run;
+            }
+        }
         let now = Instant::now();
         let out = if now >= next_beat {
             next_beat = now + sh.heartbeat.get();
             seq += 1;
             // Only an extended connection's peer can decode the target.
-            Out::Msg(if extended {
+            let beat = if extended {
                 Message::HeartbeatExt(HeartbeatExt {
                     seq,
                     up: sh.up_ids(),
@@ -1279,7 +1575,12 @@ fn write_loop(
                     seq,
                     up: sh.up_ids(),
                 })
-            })
+            };
+            // Heartbeats never wait behind held messages.
+            if wire::write_frame_at(&mut stream, &beat, cur).is_err() {
+                break;
+            }
+            continue;
         } else if queued > 0 {
             // Control messages first, then one bulk message.
             match rx.try_recv() {
@@ -1288,7 +1589,7 @@ fn write_loop(
                 Err(mpsc::TryRecvError::Empty) => {
                     queued -= 1;
                     match lock(bulk).pop_front() {
-                        Some(m) => Out::Msg(m),
+                        Some((m, since)) => Out::Msg(m, since),
                         None => continue,
                     }
                 }
@@ -1300,15 +1601,21 @@ fn write_loop(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         };
-        let msg = match out {
+        let (msg, since) = match out {
             Out::Bulk => {
                 queued += 1;
                 continue;
             }
-            Out::Msg(m) => m,
+            Out::Wake => continue,
+            Out::Msg(m, since) => (m, since),
         };
         let bye = matches!(msg, Message::Goodbye { .. });
-        if wire::write_frame(&mut stream, &msg).is_err() || bye {
+        // A goodbye ends the session: it does not wait either.
+        if !bye && (!held.is_empty() || since > session) {
+            held.push_back((msg, since));
+            continue;
+        }
+        if wire::write_frame_at(&mut stream, &msg, cur).is_err() || bye {
             break;
         }
     }

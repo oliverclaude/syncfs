@@ -5,14 +5,16 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use syncfs::config::{resolve, Config, Environment, Mode, NodeId, PartialConfig, Peer};
 use syncfs::net::protocol::{self, Agreement, Range};
 use syncfs::net::wire::{
-    self, Hello, Message, Role, Welcome, EXTENDED_PREAMBLE, HANDSHAKE_MAX_FRAME_LEN, MAGIC,
-    PLAIN_PREAMBLE, PREAMBLE_LEN,
+    self, Dialect, HeartbeatExt, Hello, HelloExt, Lane, Message, RejectReason, Role, Welcome,
+    WelcomeExt, WireError, EXTENDED_PREAMBLE, HANDSHAKE_MAX_FRAME_LEN, MAGIC, PLAIN_PREAMBLE,
+    PREAMBLE_LEN,
 };
 use syncfs::net::{Network, PeerState, ProtocolStore};
 use syncfs::repl::store::{decode, Flusher, Store, Table};
@@ -47,6 +49,44 @@ fn config(id: NodeId, ports: &[(NodeId, u16)], listen: u16) -> Config {
     resolve(p, &env).unwrap().config
 }
 
+/// A fake protocol 8 for this test process: frames carry a 0xF8 byte
+/// before the postcard payload, so a frame read at the wrong version fails
+/// to decode (0xF8 starts a varint far past the last variant).
+struct Fake8;
+
+impl Dialect for Fake8 {
+    fn encode_payload(&self, msg: &Message, mut out: Vec<u8>) -> Vec<u8> {
+        out.push(0xF8);
+        out.extend_from_slice(&wire::encode(msg)[4..]);
+        out
+    }
+    fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError> {
+        match payload.split_first() {
+            Some((0xF8, rest)) => wire::decode_payload(rest),
+            _ => Err(WireError::Empty),
+        }
+    }
+}
+
+fn fake_8() {
+    wire::define_test_dialect(8, &Fake8);
+}
+
+#[test]
+fn the_fake_8_framing_differs_from_7() {
+    fake_8();
+    let m = Message::JournalAck { origin: 1, seq: 2 };
+    let mut at8 = Vec::new();
+    wire::write_frame_at(&mut at8, &m, 8).unwrap();
+    assert!(wire::read_frame_at(&mut &at8[..], wire::MAX_FRAME_LEN, 7).is_err());
+    assert_eq!(
+        wire::read_frame_at(&mut &at8[..], wire::MAX_FRAME_LEN, 8).unwrap(),
+        m
+    );
+    let at7 = wire::encode(&m);
+    assert!(wire::read_frame_at(&mut &at7[..], wire::MAX_FRAME_LEN, 8).is_err());
+}
+
 fn members(n: usize) -> Vec<(NodeId, u16)> {
     let ports = common::listen_ports(n);
     (1..=n as NodeId).zip(ports).collect()
@@ -59,6 +99,7 @@ fn range(min: u16, max: u16, active: u16) -> Range {
 /// A network whose agreement starts from `own` and `target` (lets tests
 /// pretend a build speaks a newer protocol than this one).
 fn start(cfg: &Config, own: Range, target: u16, flusher: Option<Arc<Flusher>>) -> Network {
+    fake_8();
     let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
     let agreement = Arc::new(Mutex::new(Agreement::new(cfg.node_id, &ids, own, target)));
     Network::start_with(cfg, 0, Some(ProtocolStore { agreement, flusher })).unwrap()
@@ -262,6 +303,7 @@ fn flusher(dir: &std::path::Path) -> Arc<Flusher> {
 /// announces it; every node ends with target 8.
 #[test]
 fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
+    fake_8();
     let m = members(3);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut flushers = Vec::new();
@@ -343,18 +385,536 @@ fn a_node_adopts_the_target_announced_in_heartbeats() {
     }
 }
 
-/// A node that cannot speak the announced target does not take it.
+fn peer_of(net: &Network, id: NodeId) -> syncfs::net::PeerStatus {
+    net.snapshot()
+        .peers
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap()
+}
+
+/// F-D2: an extended dialer whose newest protocol is older than the
+/// acceptor's target is refused with `ProtocolBelowTarget`.
 #[test]
-fn a_target_this_node_cannot_speak_is_not_adopted() {
-    let m = members(3);
-    let three = &m[..3];
-    let n1 = start(&config(1, three, m[0].1), range(7, 8, 8), 8, None);
-    let n2 = start(&config(2, &m[..2], m[1].1), range(7, 7, 7), 7, None);
-    assert!(n2.wait_until(WAIT, |s| s.state_of(1) == Some(PeerState::Up)));
-    std::thread::sleep(Duration::from_millis(500));
+fn an_extended_node_below_the_target_is_rejected_with_a_reason() {
+    let m = members(2);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 8, 8), 8, None);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 7, 7), 7, None);
+    assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
+    let err = peer_of(&n1, 2).last_error.unwrap();
+    assert!(
+        err.contains("ProtocolBelowTarget")
+            && err.contains("node 1 speaks protocol up to 7; the cluster's protocol target is 8"),
+        "{err}"
+    );
+    assert_ne!(n2.snapshot().state_of(1), Some(PeerState::Up));
+    // The reason on the wire.
+    let mut s = TcpStream::connect(("127.0.0.1", m[1].1)).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.write_all(&preamble(EXTENDED_PREAMBLE)).unwrap();
+    assert_eq!(read_preamble(&mut s), Some(EXTENDED_PREAMBLE));
+    let hello = HelloExt {
+        hello: plain_hello(1),
+        protocol: range(7, 7, 7),
+    };
+    wire::write_frame(&mut s, &Message::HelloExt(hello)).unwrap();
+    match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
+        Message::Reject(r) => {
+            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 8 })
+        }
+        other => panic!("{other:?}"),
+    }
+    n1.shutdown();
+    n2.shutdown();
+}
+
+/// The dialing side: a node whose target is past what the acceptor
+/// speaks refuses it after `WelcomeExt`, and the acceptor (which cannot
+/// speak the dialer's target) does not take the connection either.
+#[test]
+fn a_node_does_not_connect_to_an_extended_peer_below_its_target() {
+    let m = members(2);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 8, 8), 8, None);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 7, 7), 7, None);
+    assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
+    let err = peer_of(&n1, 2).last_error.unwrap();
+    assert!(
+        err.contains("it speaks protocol up to 7; the cluster's protocol target is 8"),
+        "{err}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ne!(n2.snapshot().state_of(1), Some(PeerState::Up));
     assert_eq!(n2.protocol_target(), 7);
     n1.shutdown();
     n2.shutdown();
+}
+
+/// Two nodes whose targets differ start the connection at the newer one;
+/// a connected peer that cannot speak a target the node then adopts is
+/// closed and, on redial, turned away.
+#[test]
+fn a_connected_peer_that_cannot_speak_the_new_target_is_closed() {
+    let m = members(3);
+    // Node 2 is at 8 and only knows node 1; node 3 speaks 7 only.
+    let n2 = start(&config(2, &m[..2], m[1].1), range(7, 8, 8), 8, None);
+    let n3 = start(&config(3, &[m[0], m[2]], m[2].1), range(7, 7, 7), 7, None);
+    std::thread::sleep(Duration::from_millis(200));
+    let n1 = start(&config(1, &m, m[0].1), range(7, 8, 7), 7, None);
+    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 8));
+    assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Up)));
+    let p2 = peer_of(&n1, 2);
+    assert_eq!((p2.session_protocol, p2.connects), (Some(8), 1));
+    assert!(n1.wait_until(WAIT, |s| s.state_of(3) == Some(PeerState::Rejected)));
+    let err = peer_of(&n1, 3).last_error.unwrap();
+    assert!(
+        err.contains("protocol up to 7") && err.contains("target is 8"),
+        "{err}"
+    );
+    for n in [n1, n2, n3] {
+        n.shutdown();
+    }
+}
+
+/// Collects what a node delivers to its handlers: (from, message).
+fn collect(net: &Network) -> Arc<Mutex<Vec<(NodeId, Message)>>> {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    net.add_handler(
+        |m| matches!(m, Message::JournalAck { .. } | Message::BlockData { .. }),
+        Arc::new(move |from, m| g.lock().unwrap().push((from, m))),
+    );
+    got
+}
+
+fn block(i: u64) -> Message {
+    Message::BlockData {
+        req: 1,
+        block: i,
+        hash: [0; 16],
+        data: vec![7; 2000],
+    }
+}
+
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < WAIT, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// F-C with real nodes: two data nodes (main connection and bulk lane)
+/// stream to each other on both lanes; the target moves to 8 when node 3
+/// first advertises, and the session switches in place: no reconnect,
+/// nothing lost or reordered. A message that exists only at 8 waits until
+/// the session has switched on every lane.
+#[test]
+fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
+    let m = members(3);
+    let mut c1 = config(1, &m, m[0].1);
+    let mut c2 = config(2, &m, m[1].1);
+    c1.mode = Mode::Mount;
+    c2.mode = Mode::Mount;
+    let n1 = start(&c1, range(7, 8, 7), 7, None);
+    let n2 = start(&c2, range(7, 8, 7), 7, None);
+    let got1 = collect(&n1);
+    let got2 = collect(&n2);
+    for (n, peer) in [(&n1, 2), (&n2, 1)] {
+        assert!(n.wait_until(WAIT, |_| peer_of(n, peer).bulk_lane));
+        assert_eq!(peer_of(n, peer).session_protocol, Some(7));
+    }
+    // Only at 8: held while the session is at 7.
+    assert!(n1.send_at(
+        2,
+        Message::JournalAck {
+            origin: 1,
+            seq: 800
+        },
+        8
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let senders: Vec<_> = [(n1.clone(), 2), (n2.clone(), 1)]
+        .into_iter()
+        .map(|(n, peer)| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    assert!(n.send(peer, block(i)));
+                    assert!(n.send(peer, Message::JournalAck { origin: 9, seq: i }));
+                    i += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                i
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !got2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| matches!(m, Message::JournalAck { seq: 800, .. })),
+        "a protocol-8 message went out at 7"
+    );
+    // Node 3 advertises 7..=8: both data nodes raise to 8 at about the
+    // same time and both start switching.
+    let n3 = start(&config(3, &m, m[2].1), range(7, 8, 7), 7, None);
+    for (n, peer) in [(&n1, 2), (&n2, 1)] {
+        assert!(n.wait_until(WAIT, |_| peer_of(n, peer).session_protocol == Some(8)));
+    }
+    wait_for("the held message", || {
+        got2.lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| matches!(m, Message::JournalAck { seq: 800, .. }))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::SeqCst);
+    let sent: Vec<u64> = senders.into_iter().map(|s| s.join().unwrap()).collect();
+    for (got, n) in [(&got2, sent[0]), (&got1, sent[1])] {
+        wait_for("every message", || {
+            got.lock().unwrap().len() as u64 >= 2 * n
+        });
+        let g = got.lock().unwrap();
+        let blocks: Vec<u64> = g
+            .iter()
+            .filter_map(|(_, m)| match m {
+                Message::BlockData { block, .. } => Some(*block),
+                _ => None,
+            })
+            .collect();
+        let acks: Vec<u64> = g
+            .iter()
+            .filter_map(|(_, m)| match m {
+                Message::JournalAck { origin: 9, seq } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            (0..n).collect::<Vec<_>>(),
+            "bulk lane in order, none lost"
+        );
+        assert_eq!(
+            acks,
+            (0..n).collect::<Vec<_>>(),
+            "main connection in order, none lost"
+        );
+    }
+    for (n, peer) in [(&n1, 2), (&n2, 1)] {
+        let p = peer_of(n, peer);
+        assert_eq!(
+            (p.connects, p.state),
+            (1, PeerState::Up),
+            "switched without a reconnect"
+        );
+    }
+    for n in [n1, n2, n3] {
+        n.shutdown();
+    }
+}
+
+/// One connection of a raw extended peer (node 2, a data node) that a test
+/// drives by hand: it accepts node 1's dial, writes at a version it
+/// switches with explicit markers, and records what it reads with the
+/// version each frame was read at.
+struct RawLane {
+    lane: Lane,
+    hello: HelloExt,
+    w: Arc<Mutex<(TcpStream, u16)>>,
+    read: Arc<Mutex<Vec<(u16, Message)>>>,
+}
+
+impl RawLane {
+    fn accept(l: &TcpListener, own: Range, target: Arc<AtomicU16>) -> RawLane {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_preamble(&mut s), Some(EXTENDED_PREAMBLE));
+        s.write_all(&preamble(EXTENDED_PREAMBLE)).unwrap();
+        let hello = match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
+            Message::HelloExt(h) => h,
+            other => panic!("{other:?}"),
+        };
+        let welcome = WelcomeExt {
+            welcome: Welcome {
+                node_id: 2,
+                incarnation: 99,
+                software: "raw".into(),
+                members: hello.hello.members.clone(),
+                role: Role {
+                    data: true,
+                    disk: 0,
+                },
+            },
+            protocol: own,
+        };
+        wire::write_frame(&mut s, &Message::WelcomeExt(welcome)).unwrap();
+        let start = own.active.max(hello.protocol.active);
+        let w = Arc::new(Mutex::new((s.try_clone().unwrap(), start)));
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let r = Arc::clone(&read);
+        std::thread::spawn(move || {
+            let mut cur = start;
+            while let Ok(m) = wire::read_frame_at(&mut s, wire::MAX_FRAME_LEN, cur) {
+                if let Message::Switch { version } = m {
+                    cur = version;
+                }
+                r.lock().unwrap().push((cur, m));
+            }
+        });
+        // Heartbeats, so node 1 keeps the connection.
+        let beat = Arc::clone(&w);
+        std::thread::spawn(move || {
+            for seq in 0.. {
+                {
+                    let mut g = beat.lock().unwrap();
+                    let v = g.1;
+                    let m = Message::HeartbeatExt(HeartbeatExt {
+                        seq,
+                        up: vec![1, 2],
+                        target: target.load(Ordering::SeqCst),
+                    });
+                    if wire::write_frame_at(&mut g.0, &m, v).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        RawLane {
+            lane: hello.hello.lane,
+            hello,
+            w,
+            read,
+        }
+    }
+
+    fn send(&self, m: &Message) {
+        let mut g = self.w.lock().unwrap();
+        let v = g.1;
+        wire::write_frame_at(&mut g.0, m, v).unwrap();
+    }
+
+    fn switch(&self, v: u16) {
+        let mut g = self.w.lock().unwrap();
+        let cur = g.1;
+        wire::write_frame_at(&mut g.0, &Message::Switch { version: v }, cur).unwrap();
+        g.1 = v;
+    }
+
+    fn drop_now(&self) {
+        let _ = self.w.lock().unwrap().0.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn saw(&self, f: impl Fn(&(u16, Message)) -> bool) -> bool {
+        self.read.lock().unwrap().iter().any(f)
+    }
+}
+
+/// A data node (node 1) with a raw peer on main and bulk; node 1's target
+/// can only move by adopting (node 3 never starts).
+fn raw_pair() -> (Network, TcpListener, Arc<AtomicU16>, RawLane, RawLane) {
+    let m = members(3);
+    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let mut c1 = config(1, &m, m[0].1);
+    c1.mode = Mode::Mount;
+    c1.heartbeat_interval = "200ms".parse().unwrap();
+    let n1 = start(&c1, range(7, 8, 7), 7, None);
+    let target = Arc::new(AtomicU16::new(7));
+    let main = RawLane::accept(&listener, range(7, 8, 7), Arc::clone(&target));
+    let bulk = RawLane::accept(&listener, range(7, 8, 7), Arc::clone(&target));
+    assert_eq!((main.lane, bulk.lane), (Lane::Main, Lane::Bulk));
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).bulk_lane));
+    (n1, listener, target, main, bulk)
+}
+
+/// Both sides switch at once: the peer writes its markers on both lanes
+/// before it has read anything from node 1 at the new version, while
+/// node 1 (adopting 8 from the peer's heartbeat) writes its own; traffic
+/// is in flight both ways on both lanes. The session ends at 8 with every
+/// frame decoded at the version its sender wrote it at.
+#[test]
+fn both_sides_switching_at_once_needs_no_tie_break() {
+    let (n1, _l, target, main, bulk) = raw_pair();
+    let got1 = collect(&n1);
+    assert!(n1.send_at(
+        2,
+        Message::JournalAck {
+            origin: 1,
+            seq: 800
+        },
+        8
+    ));
+    for i in 0..50 {
+        assert!(n1.send(2, block(i)));
+        assert!(n1.send(2, Message::JournalAck { origin: 9, seq: i }));
+    }
+    main.send(&Message::JournalAck { origin: 2, seq: 1 });
+    bulk.send(&block(1));
+    // Announce 8 and switch both lanes without waiting for node 1.
+    target.store(8, Ordering::SeqCst);
+    main.send(&Message::HeartbeatExt(HeartbeatExt {
+        seq: 1000,
+        up: vec![1, 2],
+        target: 8,
+    }));
+    main.switch(8);
+    bulk.switch(8);
+    main.send(&Message::JournalAck { origin: 2, seq: 2 });
+    bulk.send(&block(2));
+    for i in 50..100 {
+        assert!(n1.send(2, block(i)));
+        assert!(n1.send(2, Message::JournalAck { origin: 9, seq: i }));
+    }
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(8)));
+    wait_for("node 1 got the peer's frames", || {
+        got1.lock().unwrap().len() == 4
+    });
+    // Node 1's markers: exactly one per lane, then everything at 8.
+    for l in [&main, &bulk] {
+        wait_for("node 1's marker", || {
+            l.saw(|(_, m)| matches!(m, Message::Switch { version: 8 }))
+        });
+        let r = l.read.lock().unwrap();
+        let switches = r
+            .iter()
+            .filter(|(_, m)| matches!(m, Message::Switch { .. }))
+            .count();
+        assert_eq!(switches, 1);
+    }
+    wait_for("the held message, after the switch", || {
+        main.saw(|(v, m)| *v == 8 && matches!(m, Message::JournalAck { seq: 800, .. }))
+    });
+    wait_for("all blocks", || {
+        bulk.read
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| matches!(m, Message::BlockData { .. }))
+            .count()
+            == 100
+    });
+    let blocks: Vec<u64> = bulk
+        .read
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, m)| match m {
+            Message::BlockData { block, .. } => Some(*block),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks, (0..100).collect::<Vec<_>>());
+    let p = peer_of(&n1, 2);
+    assert_eq!((p.connects, p.state), (1, PeerState::Up));
+    assert_eq!(n1.protocol_target(), 8);
+    n1.shutdown();
+}
+
+/// A message that exists only at 8 waits until the session has switched
+/// on every lane, not just the one it travels on.
+#[test]
+fn a_message_only_at_8_waits_for_every_lane() {
+    let (n1, _l, target, main, bulk) = raw_pair();
+    assert!(n1.send_at(
+        2,
+        Message::JournalAck {
+            origin: 1,
+            seq: 800
+        },
+        8
+    ));
+    assert!(n1.send(
+        2,
+        Message::JournalAck {
+            origin: 1,
+            seq: 801
+        }
+    ));
+    let held = |l: &RawLane| l.saw(|(_, m)| matches!(m, Message::JournalAck { origin: 1, .. }));
+    target.store(8, Ordering::SeqCst);
+    main.send(&Message::HeartbeatExt(HeartbeatExt {
+        seq: 1000,
+        up: vec![1, 2],
+        target: 8,
+    }));
+    main.switch(8);
+    for l in [&main, &bulk] {
+        wait_for("node 1's marker", || {
+            l.saw(|(_, m)| matches!(m, Message::Switch { version: 8 }))
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!held(&main), "released before the bulk lane switched");
+    assert_eq!(peer_of(&n1, 2).session_protocol, Some(7));
+    bulk.switch(8);
+    let order = || -> Vec<(u16, u64)> {
+        main.read
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(v, m)| match m {
+                Message::JournalAck { origin: 1, seq } => Some((*v, *seq)),
+                _ => None,
+            })
+            .collect()
+    };
+    wait_for("the held messages", || order().len() == 2);
+    let order = order();
+    assert_eq!(
+        order,
+        [(8, 800), (8, 801)],
+        "in order, the later one waited too"
+    );
+    n1.shutdown();
+}
+
+/// A lane dropping mid-switch drops the whole session; node 1 reconnects
+/// and the new connection starts at the target.
+#[test]
+fn a_lane_dropping_mid_switch_drops_the_session_which_reconnects_at_the_target() {
+    let (n1, listener, target, main, bulk) = raw_pair();
+    target.store(8, Ordering::SeqCst);
+    main.send(&Message::HeartbeatExt(HeartbeatExt {
+        seq: 1000,
+        up: vec![1, 2],
+        target: 8,
+    }));
+    main.switch(8);
+    // Mid-switch: node 1 has adopted 8 and switched its side of both lanes;
+    // the peer's bulk lane goes before its own marker.
+    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 8));
+    wait_for("node 1's bulk marker", || {
+        bulk.saw(|(_, m)| matches!(m, Message::Switch { version: 8 }))
+    });
+    assert_eq!(
+        peer_of(&n1, 2).session_protocol,
+        Some(7),
+        "not switched yet"
+    );
+    bulk.drop_now();
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).state != PeerState::Up));
+    let err = peer_of(&n1, 2).last_error.unwrap_or_default();
+    assert!(err.contains("bulk lane"), "{err}");
+    main.drop_now();
+    let main2 = RawLane::accept(&listener, range(7, 8, 8), Arc::clone(&target));
+    assert_eq!(main2.lane, Lane::Main);
+    assert_eq!(main2.hello.protocol.active, 8, "node 1 kept the target");
+    // Node 1's first frames on the new connection are already at 8.
+    wait_for("a frame on the new connection", || {
+        !main2.read.lock().unwrap().is_empty()
+    });
+    assert!(main2.read.lock().unwrap().iter().all(|(v, _)| *v == 8));
+    assert!(!main2.saw(|(_, m)| matches!(m, Message::Switch { .. })));
+    let bulk2 = RawLane::accept(&listener, range(7, 8, 8), Arc::clone(&target));
+    assert_eq!(bulk2.lane, Lane::Bulk);
+    assert!(n1.wait_until(WAIT, |_| {
+        let p = peer_of(&n1, 2);
+        p.state == PeerState::Up && p.connects == 2 && p.bulk_lane && p.session_protocol == Some(8)
+    }));
+    n1.shutdown();
 }
 
 /// F-E: a node whose store says the cluster switched past what its build

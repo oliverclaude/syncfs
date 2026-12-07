@@ -168,6 +168,17 @@ impl PeerProtocol {
     pub fn is_extended(&self) -> bool {
         matches!(self, PeerProtocol::Extended(_))
     }
+
+    /// The version a new connection starts at, given the range `own` this
+    /// node advertised in its handshake: the newer of the two sides'
+    /// targets (`active`), which the handshake checks both speak. A plain
+    /// connection stays at 7.
+    pub fn start(&self, own: Range) -> u16 {
+        match self {
+            PeerProtocol::Plain => PLAIN_PREAMBLE,
+            PeerProtocol::Extended(r) => r.active.max(own.active),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -183,6 +194,13 @@ pub enum HandshakeError {
     /// The peer speaks protocol 7 only, and the cluster has moved past it.
     #[error("it speaks protocol 7 only; the cluster's protocol target is {target}")]
     BelowTarget { target: u16 },
+    /// The peer's newest protocol is older than this node's target (F-D2,
+    /// dialing side: the acceptor's range came in `WelcomeExt`).
+    #[error("it speaks protocol up to {max}; the cluster's protocol target is {target}")]
+    PeerBelowTarget { max: u16, target: u16 },
+    /// The peer's target is newer than this build (or its cap) speaks.
+    #[error("its protocol target is {target}; this node speaks protocol up to {max}")]
+    TargetTooNew { target: u16, max: u16 },
     #[error("rejected by peer ({:?}): {}", .0.reason, .0.detail)]
     Rejected(Reject),
     #[error("refused ({:?}): {}", .0.reason, .0.detail)]
@@ -260,7 +278,23 @@ pub fn dial_lane(
         Some(protocol) => {
             wire::write_frame(s, &Message::HelloExt(HelloExt { hello, protocol }))?;
             match wire::read_frame(s, HANDSHAKE_MAX_FRAME_LEN)? {
-                Message::WelcomeExt(w) => check(w.welcome, PeerProtocol::Extended(w.protocol)),
+                Message::WelcomeExt(w) => {
+                    let (w, p) = check(w.welcome, PeerProtocol::Extended(w.protocol))?;
+                    let r = p.range();
+                    if r.max < protocol.active {
+                        return Err(HandshakeError::PeerBelowTarget {
+                            max: r.max,
+                            target: protocol.active,
+                        });
+                    }
+                    if !protocol.supports(r.active) {
+                        return Err(HandshakeError::TargetTooNew {
+                            target: r.active,
+                            max: protocol.max,
+                        });
+                    }
+                    Ok((w, p))
+                }
                 Message::Reject(r) => Err(HandshakeError::Rejected(r)),
                 other => Err(HandshakeError::Unexpected(other.kind())),
             }
@@ -269,17 +303,20 @@ pub fn dial_lane(
 }
 
 /// Acceptor side. Reads the dialer's preamble before writing its own, so
-/// it can answer a plain-7 dialer in kind. `own` is this node's range and
-/// `target` the cluster's protocol target: while the target is newer than
-/// 7, a plain-7 dialer is turned away at the preamble (it sees a version
-/// mismatch and closes). Returns the accepted `Hello` and how the
-/// handshake went.
+/// it can answer a plain-7 dialer in kind. `own` is this node's range,
+/// with its persisted target as `active`: while that is newer than 7, a
+/// plain-7 dialer is turned away at the preamble (it sees a version
+/// mismatch and closes), and an extended dialer whose newest protocol is
+/// older gets `Reject {ProtocolBelowTarget}` (F-D2). A dialer whose target
+/// this node cannot speak is answered (so it can say why) and then
+/// refused ([`HandshakeError::TargetTooNew`]). Returns the accepted
+/// `Hello` and how the handshake went.
 pub fn accept(
     s: &mut TcpStream,
     me: &Identity,
     own: Range,
-    target: u16,
 ) -> Result<(Hello, PeerProtocol), HandshakeError> {
+    let target = own.active;
     let theirs = match read_preamble(s) {
         Ok(v) => v,
         Err(e) => {
@@ -315,7 +352,22 @@ pub fn accept(
             other => return Err(HandshakeError::Unexpected(other.kind())),
         }
     };
-    if let Err(r) = me.check_hello(&h) {
+    let checked = me.check_hello(&h).and_then(|()| {
+        let max = peer.range().max;
+        if max < target {
+            Err(Reject {
+                reason: RejectReason::ProtocolBelowTarget { target },
+                detail: format!(
+                    "node {} speaks protocol up to {max}; the cluster's protocol target is \
+                     {target}",
+                    h.node_id
+                ),
+            })
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(r) = checked {
         let _ = wire::write_frame(s, &Message::Reject(r.clone()));
         return Err(HandshakeError::Refused(r));
     }
@@ -329,6 +381,13 @@ pub fn accept(
         Message::Welcome(welcome)
     };
     wire::write_frame(s, &answer)?;
+    let theirs = peer.range().active;
+    if !own.supports(theirs) {
+        return Err(HandshakeError::TargetTooNew {
+            target: theirs,
+            max: own.max,
+        });
+    }
     Ok((h, peer))
 }
 
