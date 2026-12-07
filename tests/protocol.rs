@@ -428,18 +428,20 @@ fn an_extended_node_below_the_target_is_rejected_with_a_reason() {
     n2.shutdown();
 }
 
-/// The dialing side: a node whose target is past what the acceptor
-/// speaks refuses it after `WelcomeExt`, and the acceptor (which cannot
-/// speak the dialer's target) does not take the connection either.
+/// A dialled node that cannot speak the dialler's target answers
+/// `Reject {ProtocolBelowTarget}` instead of `WelcomeExt`, so the dialler
+/// shows `rejected` with the reason (and the acceptor never comes up).
 #[test]
-fn a_node_does_not_connect_to_an_extended_peer_below_its_target() {
+fn a_node_that_cannot_speak_the_dialers_target_rejects_it_with_the_reason() {
     let m = members(2);
     let n1 = start(&config(1, &m, m[0].1), range(7, 8, 8), 8, None);
     let n2 = start(&config(2, &m, m[1].1), range(7, 7, 7), 7, None);
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 2).last_error.unwrap();
     assert!(
-        err.contains("it speaks protocol up to 7; the cluster's protocol target is 8"),
+        err.contains("rejected by peer")
+            && err.contains("ProtocolBelowTarget")
+            && err.contains("node 2 speaks protocol up to 7; node 1's protocol target is 8"),
         "{err}"
     );
     std::thread::sleep(Duration::from_millis(300));
@@ -447,6 +449,50 @@ fn a_node_does_not_connect_to_an_extended_peer_below_its_target() {
     assert_eq!(n2.protocol_target(), 7);
     n1.shutdown();
     n2.shutdown();
+}
+
+/// The reject on the wire: a raw extended dialer whose target (8) is past
+/// what the node speaks (7) gets `Reject`, not `WelcomeExt`.
+#[test]
+fn the_reject_names_the_dialers_target() {
+    let m = members(2);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 7, 7), 7, None);
+    let mut s = TcpStream::connect(("127.0.0.1", m[1].1)).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    s.write_all(&preamble(EXTENDED_PREAMBLE)).unwrap();
+    assert_eq!(read_preamble(&mut s), Some(EXTENDED_PREAMBLE));
+    let hello = HelloExt {
+        hello: plain_hello(1),
+        protocol: range(7, 8, 8),
+    };
+    wire::write_frame(&mut s, &Message::HelloExt(hello)).unwrap();
+    match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
+        Message::Reject(r) => {
+            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 8 });
+            assert!(r.detail.contains("speaks protocol up to 7"), "{}", r.detail);
+        }
+        other => panic!("expected a reject, got {other:?}"),
+    }
+    assert!(closed(&mut s));
+    n2.shutdown();
+}
+
+/// The dialer's own check, for an acceptor that does not reject first (a
+/// raw one that answers `WelcomeExt` with a range below the dialer's
+/// target): the dialer refuses it and says why.
+#[test]
+fn a_dialer_refuses_an_acceptor_that_answers_below_its_target() {
+    let m = members(2);
+    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let n1 = start(&config(1, &m, m[0].1), range(7, 8, 8), 8, None);
+    let _raw = RawLane::accept(&listener, range(7, 7, 7), Arc::new(AtomicU16::new(7)));
+    assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
+    let err = peer_of(&n1, 2).last_error.unwrap();
+    assert!(
+        err.contains("it speaks protocol up to 7; the cluster's protocol target is 8"),
+        "{err}"
+    );
+    n1.shutdown();
 }
 
 /// Two nodes whose targets differ start the connection at the newer one;

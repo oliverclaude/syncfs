@@ -1062,9 +1062,6 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
                  cluster's protocol target is {target}"
             ));
         }
-        Err(e @ HandshakeError::TargetTooNew { .. }) => {
-            sh.warn_limited(format!("refused connection from {peer_addr}: {e}"));
-        }
         Err(HandshakeError::Refused(r)) => {
             sh.warn_limited(format!(
                 "refused connection from {peer_addr} ({:?}): {}",
