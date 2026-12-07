@@ -10,9 +10,11 @@
 //! which holds the upgrade for the whole cluster. The target never moves
 //! down.
 //!
-//! This module is the rule only: it does no I/O.
+//! [`Agreement`] is the rule and does no I/O; [`persisted`] keeps the
+//! target and what peers advertised in the store's `Meta` table.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +163,63 @@ impl Agreement {
     }
 }
 
+/// `Meta` key of the agreed target version.
+pub const TARGET_KEY: &[u8] = b"protocol.target";
+/// `Meta` key prefix of what each peer advertised last (`protocol.heard.<id>`).
+const HEARD_PREFIX: &str = "protocol.heard.";
+
+fn heard_key(peer: NodeId) -> Vec<u8> {
+    format!("{HEARD_PREFIX}{peer}").into_bytes()
+}
+
+/// Loads the agreement from the store (target [`BASELINE`] and nothing
+/// heard when the keys are absent) and registers it with `flusher`, which
+/// then persists the target and advertisements as they change.
+pub fn persisted(
+    flusher: &crate::repl::store::Flusher,
+    me: NodeId,
+    members: &[NodeId],
+    cap: Option<u16>,
+) -> std::io::Result<Arc<Mutex<Agreement>>> {
+    use crate::repl::store::{decode, encode, Table};
+    let mut target = BASELINE;
+    let mut heard = Vec::new();
+    for (k, v) in flusher.store().load(Table::Meta)? {
+        if k == TARGET_KEY {
+            target = decode(&v)?;
+        } else if let Some(id) = std::str::from_utf8(&k)
+            .ok()
+            .and_then(|k| k.strip_prefix(HEARD_PREFIX))
+            .and_then(|id| id.parse::<NodeId>().ok())
+        {
+            heard.push((id, decode::<Range>(&v)?));
+        }
+    }
+    let mut a = Agreement::new(me, members, Range::own(cap, target), target);
+    for (id, r) in heard {
+        a.restore(id, r);
+    }
+    let a = Arc::new(Mutex::new(a));
+    let weak = Arc::downgrade(&a);
+    flusher.add_source(Box::new(move || {
+        let Some(a) = weak.upgrade() else {
+            return Default::default();
+        };
+        let (target, heard) = a.lock().unwrap_or_else(|e| e.into_inner()).take_changed();
+        target
+            .map(|t| (Table::Meta, TARGET_KEY.to_vec(), Some(encode(&t))))
+            .into_iter()
+            .chain(
+                heard
+                    .into_iter()
+                    .map(|(p, r)| (Table::Meta, heard_key(p), Some(encode(&r)))),
+            )
+            .collect::<Vec<_>>()
+            .into()
+    }));
+    Ok(a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +321,65 @@ mod tests {
         a.restore(3, r(7, 8));
         assert_eq!(a.take_changed(), (None, vec![]), "restore is not a change");
         assert_eq!(a.full_support(), None);
+    }
+
+    fn open(dir: &std::path::Path) -> Arc<crate::repl::store::Flusher> {
+        let store = crate::repl::store::Store::open(dir).unwrap();
+        crate::repl::store::Flusher::new(Arc::new(store))
+    }
+
+    #[test]
+    fn a_fresh_store_starts_at_the_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = open(dir.path());
+        let a = persisted(&f, 1, &[1, 2, 3], None).unwrap();
+        let a = a.lock().unwrap();
+        assert_eq!(a.target(), BASELINE);
+        assert_eq!(a.own().active, BASELINE);
+        assert!(a.heard().is_empty());
+    }
+
+    #[test]
+    fn target_and_advertisements_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let f = open(dir.path());
+            let a = persisted(&f, 1, &[1, 2, 3], None).unwrap();
+            {
+                let mut a = a.lock().unwrap();
+                a.hear(2, r(7, 9));
+                a.hear(3, r(7, 8));
+                a.own = Range {
+                    min: 7,
+                    max: 9,
+                    active: 7,
+                };
+                assert!(a.raise(8));
+            }
+            f.flush_now().unwrap();
+        }
+        let f = open(dir.path());
+        let a = persisted(&f, 1, &[1, 2, 3], None).unwrap();
+        let mut a = a.lock().unwrap();
+        assert_eq!(a.target(), 8);
+        assert_eq!(a.own().active, 8);
+        assert_eq!(a.heard().get(&2), Some(&r(7, 9)));
+        assert_eq!(a.heard().get(&3), Some(&r(7, 8)));
+        assert_eq!(a.take_changed(), (None, vec![]), "loading is not a change");
+    }
+
+    #[test]
+    fn a_member_dropped_from_the_config_is_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let f = open(dir.path());
+            let a = persisted(&f, 1, &[1, 2, 3], None).unwrap();
+            a.lock().unwrap().hear(3, r(7, 7));
+            f.flush_now().unwrap();
+        }
+        let f = open(dir.path());
+        let a = persisted(&f, 1, &[1, 2], None).unwrap();
+        assert!(a.lock().unwrap().heard().is_empty());
     }
 
     #[test]
