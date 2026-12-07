@@ -18,6 +18,50 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
+
+**Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33). Today
+the preamble carries one protocol number and both sides must match it
+exactly; a mismatch closes the connection. The issue asks that new code
+can keep speaking the older protocol until the cluster moves on, so that
+binaries can be rolled out first.
+
+**Options recorded** (investigation of 2026-12-07, `/workspace/issue33`):
+baseline 6 (gate the three #2 shapes), baseline 7 (build the mechanism,
+gate the next bump), or a hybrid; advertisement by preamble only, by a
+min/max(/active) range in an extended handshake, by a list, by a
+capability bitset, or in the `software` string; per-node switch with a
+per-connection minimum, a cluster-wide target requested on one node, the
+operator switching every node, or agreement through the lock quorum;
+rollback one-way, a downgrade command with a drain check, or automatic
+fallback; persistence in a `Meta` key, a file in `state_dir`, or a
+config option; trigger by a CLI subcommand to the daemon, a `.syncfs`
+control file, a config option with reload, or a signal.
+
+**Choice.** All chosen by Claude on 2026-12-07:
+
+1. The upgrade happens automatically once all nodes support a newer
+   version. There is no manual trigger command (no CLI subcommand, no
+   control channel).
+2. Baseline 7: build the mechanism now; protocol 8 will be the first
+   gated bump. The #2 shapes (`BlockDone.gone`, `Remove.last_link`,
+   `Entry::Sideline`) are not gated.
+3. Nodes advertise a min/max/active version range in an extended
+   handshake (follows from the automatic upgrade).
+4. "All nodes" is every node in the configured cluster, voters included,
+   even ones that are down: each must have advertised support before the
+   switch.
+5. Agreement: the first node to see full support persists the new target
+   and announces it to its peers.
+6. A config setting caps the version, holding the automatic upgrade so a
+   rollout can be tested and rolled back first.
+7. Rollback: one-way after the switch for now. A binary downgrade after
+   the switch is unsupported (to be documented). A downgrade command is a
+   later follow-up.
+8. The active/target version is stored as a `Meta` key in `store.redb`.
+
+**Status:** decided, not yet implemented (branch `bug/grokbot/#33`).
+
 ## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). Follows
