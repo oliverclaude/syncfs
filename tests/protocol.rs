@@ -470,6 +470,9 @@ fn a_connected_peer_that_cannot_speak_the_new_target_is_closed() {
         err.contains("protocol up to 7") && err.contains("target is 8"),
         "{err}"
     );
+    // Node 1 closed it without ever writing a marker node 3 cannot read.
+    let err3 = peer_of(&n3, 1).last_error.unwrap_or_default();
+    assert!(!err3.contains("switched to protocol"), "{err3}");
     for n in [n1, n2, n3] {
         n.shutdown();
     }
@@ -716,15 +719,20 @@ impl RawLane {
 /// A data node (node 1) with a raw peer on main and bulk; node 1's target
 /// can only move by adopting (node 3 never starts).
 fn raw_pair() -> (Network, TcpListener, Arc<AtomicU16>, RawLane, RawLane) {
+    raw_pair_at(7)
+}
+
+/// Like [`raw_pair`], with the raw peer advertising `active` as its target.
+fn raw_pair_at(active: u16) -> (Network, TcpListener, Arc<AtomicU16>, RawLane, RawLane) {
     let m = members(3);
     let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
     let mut c1 = config(1, &m, m[0].1);
     c1.mode = Mode::Mount;
     c1.heartbeat_interval = "200ms".parse().unwrap();
     let n1 = start(&c1, range(7, 8, 7), 7, None);
-    let target = Arc::new(AtomicU16::new(7));
-    let main = RawLane::accept(&listener, range(7, 8, 7), Arc::clone(&target));
-    let bulk = RawLane::accept(&listener, range(7, 8, 7), Arc::clone(&target));
+    let target = Arc::new(AtomicU16::new(active));
+    let main = RawLane::accept(&listener, range(7, 8, active), Arc::clone(&target));
+    let bulk = RawLane::accept(&listener, range(7, 8, active), Arc::clone(&target));
     assert_eq!((main.lane, bulk.lane), (Lane::Main, Lane::Bulk));
     assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).bulk_lane));
     (n1, listener, target, main, bulk)
@@ -867,6 +875,24 @@ fn a_message_only_at_8_waits_for_every_lane() {
         order,
         [(8, 800), (8, 801)],
         "in order, the later one waited too"
+    );
+    n1.shutdown();
+}
+
+/// A new connection starts at the newer of the two sides' targets: node 1
+/// (target 7) writes at the peer's 8 from its first frame, with no marker.
+#[test]
+fn a_new_connection_starts_at_the_newer_target() {
+    let (n1, _l, _target, main, bulk) = raw_pair_at(8);
+    for l in [&main, &bulk] {
+        wait_for("a frame", || !l.read.lock().unwrap().is_empty());
+        assert!(l.read.lock().unwrap().iter().all(|(v, _)| *v == 8));
+        assert!(!l.saw(|(_, m)| matches!(m, Message::Switch { .. })));
+    }
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(8)));
+    assert!(
+        n1.wait_until(WAIT, |_| n1.protocol_target() == 8),
+        "adopted from heartbeats"
     );
     n1.shutdown();
 }
