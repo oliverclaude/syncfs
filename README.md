@@ -926,7 +926,15 @@ created, giving two files at one path). So:
   log; `handoff_refused` in the lock counters). The application can retry.
 - If nobody connected has them (the previous holder is down or cut off),
   it goes on without them at once, as the freshness check's fallback does
-  (`handoff_gaps`).
+  (`handoff_gaps`), with one exception: a create (file, directory,
+  symlink or special file), hard link or rename under that lock fails with
+  `EBUSY` and the lock is given back (a warning in the log;
+  `handoff_gap_refused` in the lock counters). A previous holder's missing
+  create or rename at that path would otherwise later replace or move the
+  new name's file with no conflict copy (#42). Every acquisition checks
+  again, so these keep failing until the missing entries are applied here
+  (the previous holder or a peer that has them is reachable again);
+  writes to existing files, unlinks and rmdirs go ahead as before.
 - A create that finds the name taken in the meantime (a peer's create
   applied during the wait) opens the existing file instead, unless the
   application asked for `O_EXCL`.
