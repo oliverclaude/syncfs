@@ -96,12 +96,23 @@ impl ClusterHooks {
 
     /// Locks `keys` until the returned guard drops.
     fn op_lock(&self, keys: Vec<Option<Key>>) -> Result<OpGuard, Errno> {
-        self.op_lock_with(keys, false)
+        self.op_lock_with(keys, false, false)
     }
 
     /// `fail_on_held`: EBUSY at once if another node holds a conflicting
     /// lock, instead of waiting up to `lock_wait`.
-    fn op_lock_with(&self, keys: Vec<Option<Key>>, fail_on_held: bool) -> Result<OpGuard, Errno> {
+    ///
+    /// `refuse_gap`: EBUSY if a key's handoff went ahead without the
+    /// previous holders' entries. Creates, links and renames pass it: a
+    /// peer's missing create or rename at the path would later replace or
+    /// move the new name's file with no conflict copy (issue #42). Every
+    /// acquisition checks again, so this lasts until the entries arrive.
+    fn op_lock_with(
+        &self,
+        keys: Vec<Option<Key>>,
+        fail_on_held: bool,
+        refuse_gap: bool,
+    ) -> Result<OpGuard, Errno> {
         // A fixed order, so two renames in opposite directions don't wait
         // for each other.
         let mut keys: Vec<Key> = keys.into_iter().flatten().collect();
@@ -109,18 +120,30 @@ impl ClusterHooks {
         keys.dedup();
         let mut taken: Vec<Key> = Vec::new();
         for key in keys {
-            let res = self
-                .locks
-                .acquire_file(&key, None, fail_on_held)
-                .map(|_| ());
-            if let Err(e) = res {
+            let res = self.locks.acquire_file(&key, None, fail_on_held);
+            let gap = match res {
+                Ok(a) => refuse_gap && a.handoff_gap,
+                Err(e) => {
+                    for k in &taken {
+                        release(&self.locks, &self.repl, k);
+                    }
+                    log::debug!("locks: {key}: {e}");
+                    return Err(e.errno());
+                }
+            };
+            taken.push(key);
+            if gap {
+                log::warn!(
+                    "lock handoff: refusing a create or rename under {} (EBUSY): it went ahead \
+                     without the previous holders' entries",
+                    taken.last().unwrap()
+                );
+                self.locks.count_gap_refused();
                 for k in &taken {
                     release(&self.locks, &self.repl, k);
                 }
-                log::debug!("locks: {key}: {e}");
-                return Err(e.errno());
+                return Err(Errno::EBUSY);
             }
-            taken.push(key);
         }
         Ok(self.guard(taken))
     }
@@ -388,14 +411,15 @@ impl WriteHooks for ClusterHooks {
                 Some(guard) => Ok(guard),
                 None => self.op_lock(vec![child(parent, name)?]),
             },
-            Mutation::Create { parent, name, .. } | Mutation::Remove { parent, name, .. } => {
-                self.op_lock(vec![child(parent, name)?])
+            Mutation::Remove { parent, name, .. } => self.op_lock(vec![child(parent, name)?]),
+            Mutation::Create { parent, name, .. } => {
+                self.op_lock_with(vec![child(parent, name)?], false, true)
             }
             Mutation::Link {
                 new_parent,
                 new_name,
                 ..
-            } => self.op_lock(vec![child(new_parent, new_name)?]),
+            } => self.op_lock_with(vec![child(new_parent, new_name)?], false, true),
             Mutation::Rename {
                 parent,
                 name,
@@ -412,6 +436,7 @@ impl WriteHooks for ClusterHooks {
                 let target = exchange.then(|| file_identity(new_parent, new_name));
                 let guard = self.op_lock_with(
                     vec![child(parent, name)?, child(new_parent, new_name)?],
+                    true,
                     true,
                 )?;
                 let changed = file_identity(parent, name) != source
