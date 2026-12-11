@@ -18,6 +18,22 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-11 — Tests: diagnostics for the flaky reconnect wait test (#46)
+
+**Issue:** [#46](https://github.com/oliverclaude/syncfs/issues/46). The
+test `reconnect_waits_are_short` failed once in CI with a write over its
+500 ms limit; it was not reproduced locally (0 of 350 runs under CPU and
+IO load) and the failed log was lost to the rerun. Options recorded: add
+diagnostics first; change the rejoin gate so a scheduling stall is not
+taken for a pause, or cap its wait; raise the 500 ms bound; leave it and
+rerun.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): add diagnostics first. On
+a failure the test prints which check was over its limit, every time
+measured and the last 60 lines of each node log. The bounds and the
+product are unchanged. Not yet merged (PR for #46); what to do about the
+wait itself is decided after the next failure shows the cause.
+
 ## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
 
 **Issue:** [#39](https://github.com/oliverclaude/syncfs/issues/39), the
