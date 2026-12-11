@@ -28,8 +28,19 @@ Options recorded: trace it fully and build a deterministic repro first,
 then fix; fix it on the unlink side; fix it on the apply side.
 
 **Chosen by Claude** (2026-12-11 18:01 SAST): deterministic repro first,
-then fix. The repro is a unit test on the branch; the fix is chosen
-after it. Decided, not yet implemented.
+then fix. The repro is a unit test that applies a Rename of a file this
+node never indexed: it failed every time (3 of 3).
+
+The repro showed the cause: the Rename arm moves the file by path but
+does not record its FileId when this node has none, so the index does not
+follow it to the new path. Fix options recorded: (A) bind the id in the
+Rename arm; (B) bind in `local_path` for all arms; (C) make the peer
+accept the mismatched Remove; (D) test only.
+
+**Chosen by Claude** (2026-12-11 18:23 SAST): **option A**, bind the id
+in the Rename arm. Before the backing rename, if the FileId has no
+record and the source path is unindexed and exists, it is bound to that
+path, as the Attr and Remove arms bind. Not yet merged (PR for #48).
 
 ## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
 
