@@ -18,6 +18,30 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-11 — Tests: flaky unlink-of-a-replaced-file test (#48)
+
+**Issue:** [#48](https://github.com/oliverclaude/syncfs/issues/48). The
+cluster test `locks_unlink_of_a_file_replaced_while_waiting_removes_the_new_file`
+failed now and then, and not because of test timing: a debug-log trace
+of real failures showed node 1 keeping `f` while node 2 had nothing.
+Options recorded: trace it fully and build a deterministic repro first,
+then fix; fix it on the unlink side; fix it on the apply side.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): deterministic repro first,
+then fix. The repro is a unit test that applies a Rename of a file this
+node never indexed: it failed every time (3 of 3).
+
+The repro showed the cause: the Rename arm moves the file by path but
+does not record its FileId when this node has none, so the index does not
+follow it to the new path. Fix options recorded: (A) bind the id in the
+Rename arm; (B) bind in `local_path` for all arms; (C) make the peer
+accept the mismatched Remove; (D) test only.
+
+**Chosen by Claude** (2026-12-11 18:23 SAST): **option A**, bind the id
+in the Rename arm. Before the backing rename, if the FileId has no
+record and the source path is unindexed and exists, it is bound to that
+path, as the Attr and Remove arms bind. Not yet merged (PR for #48).
+
 ## 2026-12-11 — Tests: diagnostics for the flaky reconnect wait test (#46)
 
 **Issue:** [#46](https://github.com/oliverclaude/syncfs/issues/46). The

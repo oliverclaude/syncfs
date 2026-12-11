@@ -332,6 +332,20 @@ impl Repl {
                             .map_err(ApplyError::Retry)?;
                     }
                 }
+                // A file no node touched is not indexed, though it has a
+                // FileId (adopted from its path). If this node never saw
+                // it, record it at `src` before moving it, or the index
+                // would not follow it to `to` and a later remove of `to`
+                // here would name another FileId (issue #48). As for Attr
+                // and Remove: bind only when the id has no record.
+                if let Some(id) = known {
+                    let st = self.state();
+                    let unindexed = st.index.get(&src).is_none() && !st.index.has_record(&id);
+                    drop(st);
+                    if unindexed && self.backing.exists(&src) {
+                        self.bind(id, &src);
+                    }
+                }
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
                 if let Err(e) = self.backing.rename(&src, to, *flags) {
                     // The FileId is indexed here but its file is missing
@@ -1228,6 +1242,41 @@ mod tests {
         assert_eq!(st.index.get(b"loser"), None);
         assert_eq!(st.index.get(b"f"), Some(y));
         assert_eq!(st.index.get(&name), Some(x));
+    }
+
+    /// Issue #48. A peer renamed `g` over `f`; here neither file was ever
+    /// touched, so neither is indexed, and their FileIds are the ones every
+    /// node adopts from the path. The apply moves the bytes but must also
+    /// leave the renamed file indexed at `f` under the FileId of `g`, or a
+    /// later Remove of `f` from here names a FileId the peer does not have
+    /// there and is skipped (the flaky cluster test of #48).
+    #[test]
+    fn apply_of_a_rename_of_an_unindexed_file_records_its_fileid_at_the_new_path() {
+        let h = start();
+        let g = FileId::adopted(b"g");
+        std::fs::write(h.backing.path().join("f"), b"initial\n").unwrap();
+        std::fs::write(h.backing.path().join("g"), b"renamed\n").unwrap();
+        assert!(matches!(
+            h.repl.apply(
+                2,
+                2,
+                &Entry::Rename {
+                    id: Some(g),
+                    from: b"g".to_vec(),
+                    to: b"f".to_vec(),
+                    flags: 0,
+                },
+            ),
+            Ok(true)
+        ));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"renamed\n"
+        );
+        assert!(!h.backing.path().join("g").exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(g), "f is the file that was g");
+        assert_eq!(st.index.get(b"g"), None);
     }
 
     /// 0x5 r1 shape: the incoming FileId lost on one node and a Sideline
