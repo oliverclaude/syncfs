@@ -1217,6 +1217,41 @@ mod tests {
         assert_eq!(st.index.get(&name), Some(x));
     }
 
+    /// Issue #48. A peer renamed `g` over `f`; here neither file was ever
+    /// touched, so neither is indexed, and their FileIds are the ones every
+    /// node adopts from the path. The apply moves the bytes but must also
+    /// leave the renamed file indexed at `f` under the FileId of `g`, or a
+    /// later Remove of `f` from here names a FileId the peer does not have
+    /// there and is skipped (the flaky cluster test of #48).
+    #[test]
+    fn apply_of_a_rename_of_an_unindexed_file_records_its_fileid_at_the_new_path() {
+        let h = start();
+        let g = FileId::adopted(b"g");
+        std::fs::write(h.backing.path().join("f"), b"initial\n").unwrap();
+        std::fs::write(h.backing.path().join("g"), b"renamed\n").unwrap();
+        assert!(matches!(
+            h.repl.apply(
+                2,
+                2,
+                &Entry::Rename {
+                    id: Some(g),
+                    from: b"g".to_vec(),
+                    to: b"f".to_vec(),
+                    flags: 0,
+                },
+            ),
+            Ok(true)
+        ));
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"renamed\n"
+        );
+        assert!(!h.backing.path().join("g").exists());
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"f"), Some(g), "f is the file that was g");
+        assert_eq!(st.index.get(b"g"), None);
+    }
+
     /// 0x5 r1 shape: the incoming FileId lost on one node and a Sideline
     /// was journaled, but on this peer it occupies the live path (it won
     /// here). Apply must leave it at `from` (issue #2).
