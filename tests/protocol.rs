@@ -1111,3 +1111,191 @@ fn a_node_that_was_not_downgraded_is_turned_away_by_a_pinned_node() {
     n1.shutdown();
     n2.shutdown();
 }
+
+/// A voter daemon config for node 1 of `m`, with `state` and extra `-o`
+/// options, for start-up tests run through `ProtocolStore::open` (#39).
+fn daemon_config(m: &[(NodeId, u16)], state: &std::path::Path, options: &str) -> Config {
+    let mut p = PartialConfig {
+        cluster_name: Some("proto".into()),
+        node_id: Some(1),
+        mode: Some(Mode::Daemon),
+        listen: Some(format!("127.0.0.1:{}", m[0].1).parse().unwrap()),
+        peers: Some(
+            m.iter()
+                .map(|&(id, port)| Peer {
+                    id,
+                    address: format!("127.0.0.1:{port}"),
+                })
+                .collect(),
+        ),
+        state_dir: Some(state.to_path_buf()),
+        ..Default::default()
+    };
+    if !options.is_empty() {
+        let o = syncfs::config::parse_mount_options([options], std::path::Path::new("/"), false)
+            .unwrap();
+        p = p.overlay(o.layer);
+    }
+    let env = Environment {
+        is_root: false,
+        home: Some("/tmp".into()),
+        xdg_state_home: None,
+        cwd: "/".into(),
+    };
+    resolve(p, &env).unwrap().config
+}
+
+/// One start of the node: what `ProtocolStore::open` makes of the store.
+struct Started {
+    target: u16,
+    pin: Option<u16>,
+    own_max: u16,
+}
+
+fn start_node(cfg: &Config) -> anyhow::Result<Started> {
+    let f = flusher(&cfg.state_dir);
+    let ps = ProtocolStore::open(&f, cfg)?;
+    let a = ps.agreement.lock().unwrap();
+    Ok(Started {
+        target: a.target(),
+        pin: a.pin(),
+        own_max: a.own().max,
+    })
+}
+
+fn stored(state: &std::path::Path, key: &[u8]) -> Option<u16> {
+    Store::open(state)
+        .unwrap()
+        .get(Table::Meta, key)
+        .unwrap()
+        .map(|b| decode::<u16>(&b).unwrap())
+}
+
+/// Puts `target` and what nodes 2 and 3 advertised into a fresh store.
+fn store_at(state: &std::path::Path, target: u16, heard: &[(NodeId, Range)]) {
+    let mut ops = vec![(
+        Table::Meta,
+        protocol::TARGET_KEY.to_vec(),
+        Some(syncfs::repl::store::encode(&target)),
+    )];
+    for (id, r) in heard {
+        ops.push((
+            Table::Meta,
+            format!("protocol.heard.{id}").into_bytes(),
+            Some(syncfs::repl::store::encode(r)),
+        ));
+    }
+    Store::open(state).unwrap().commit(&ops).unwrap();
+}
+
+const PIN_KEY: &[u8] = b"protocol.pin";
+
+/// #39: `protocol_downgrade_to` lowers the target and pins it at start;
+/// it is applied again at every start, so after `protocol_unpin` a
+/// restart with the downgrade setting still set pins again.
+#[test]
+fn the_downgrade_setting_lowers_and_pins_at_every_start() {
+    fake_8();
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    store_at(&state, 8, &[(2, range(7, 8, 8)), (3, range(7, 8, 8))]);
+    let m = members(3);
+
+    let s = start_node(&daemon_config(&m, &state, "protocol_downgrade_to=7")).unwrap();
+    assert_eq!((s.target, s.pin, s.own_max), (7, Some(7), 7));
+    assert_eq!(stored(&state, protocol::TARGET_KEY), Some(7));
+    assert_eq!(stored(&state, PIN_KEY), Some(7));
+
+    // Restart with the setting removed: the pin stays.
+    let s = start_node(&daemon_config(&m, &state, "")).unwrap();
+    assert_eq!((s.target, s.pin), (7, Some(7)));
+
+    // protocol_unpin clears it, and the key is deleted.
+    let s = start_node(&daemon_config(&m, &state, "protocol_unpin")).unwrap();
+    assert_eq!((s.target, s.pin, s.own_max), (7, None, 7));
+    assert_eq!(stored(&state, PIN_KEY), None);
+
+    // The downgrade setting still set: pinned again.
+    let s = start_node(&daemon_config(&m, &state, "protocol_downgrade_to=7")).unwrap();
+    assert_eq!((s.target, s.pin), (7, Some(7)));
+    assert_eq!(stored(&state, PIN_KEY), Some(7));
+}
+
+/// #39 (D2): a downgrade is refused at start, with the reason, if a
+/// configured node never advertised or does not speak the version.
+#[test]
+fn the_downgrade_setting_is_refused_when_a_member_cannot_follow() {
+    fake_8();
+    let m = members(3);
+    for (heard, why) in [
+        (vec![(2, range(7, 8, 8))], "never advertised"),
+        (
+            vec![(2, range(7, 8, 8)), (3, range(8, 8, 8))],
+            "do not speak",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        store_at(&state, 8, &heard);
+        let err = start_node(&daemon_config(&m, &state, "protocol_downgrade_to=7"))
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            err.contains("refusing to start: protocol_downgrade_to=7") && err.contains(why),
+            "{err}"
+        );
+        assert_eq!(stored(&state, protocol::TARGET_KEY), Some(8), "unchanged");
+        assert_eq!(stored(&state, PIN_KEY), None);
+    }
+}
+
+/// #39: validated against `max_protocol` (a version above the cap is not
+/// one this node speaks) and F-E.
+#[test]
+fn the_downgrade_setting_respects_max_protocol() {
+    fake_8();
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    store_at(&state, 8, &[(2, range(7, 8, 8))]);
+    let m = members(2);
+    // Target 8 is already 8, so only the pin would be set; with
+    // max_protocol 7 this node does not speak 8.
+    let err = start_node(&daemon_config(
+        &m,
+        &state,
+        "protocol_downgrade_to=8,max_protocol=7",
+    ))
+    .err()
+    .expect("refused")
+    .to_string();
+    assert!(
+        err.contains("protocol_downgrade_to=8") && err.contains("this node speaks only"),
+        "{err}"
+    );
+    assert_eq!(stored(&state, PIN_KEY), None);
+}
+
+/// Both settings together are a configuration error naming both.
+#[test]
+fn downgrade_and_unpin_together_are_refused() {
+    let p = PartialConfig {
+        protocol_downgrade_to: Some(7),
+        protocol_unpin: Some(true),
+        ..Default::default()
+    };
+    let env = Environment {
+        is_root: false,
+        home: Some("/tmp".into()),
+        xdg_state_home: None,
+        cwd: "/".into(),
+    };
+    let err = resolve(p, &env).unwrap_err().to_string();
+    assert!(
+        err.contains("protocol_downgrade_to") && err.contains("protocol_unpin"),
+        "{err}"
+    );
+}
