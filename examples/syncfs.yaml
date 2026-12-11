@@ -98,3 +98,15 @@ foreground: false
 # cluster, e.g. while a new binary is tried out. null: the newest this build
 # speaks.                                                 Default: null
 max_protocol: null
+
+# Offline protocol downgrade (issue #39), applied at every start while it is
+# set: lower this node's protocol target to this version and pin it there, so
+# the cluster does not upgrade past it. Every configured node must get the
+# same value. Refused if any configured node has not advertised or does not
+# speak it. null: no downgrade.                          Default: null
+protocol_downgrade_to: null
+
+# Clear the pin a downgrade set (issue #39). If protocol_downgrade_to is
+# still set, the next start pins again. Cannot be set together with it.
+#                                                         Default: false
+protocol_unpin: false

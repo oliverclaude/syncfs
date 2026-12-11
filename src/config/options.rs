@@ -159,6 +159,14 @@ pub fn parse_mount_options<'a>(
                         .map_err(|_| invalid("expected a protocol version (1..=65535)".into()))?,
                 )
             }
+            "protocol_downgrade_to" => {
+                l.protocol_downgrade_to = Some(
+                    need()?
+                        .parse()
+                        .map_err(|_| invalid("expected a protocol version (1..=65535)".into()))?,
+                )
+            }
+            "protocol_unpin" => l.protocol_unpin = Some(parse_bool(value).map_err(invalid)?),
             "log_level" => l.log_level = Some(need()?.parse().map_err(invalid)?),
             "debug" => l.debug = Some(parse_bool(value).map_err(invalid)?),
             "allow_other" => l.allow_other = Some(parse_bool(value).map_err(invalid)?),

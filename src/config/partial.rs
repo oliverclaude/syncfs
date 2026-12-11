@@ -32,6 +32,8 @@ pub struct PartialConfig {
     pub log_level: Option<LogLevel>,
     pub foreground: Option<bool>,
     pub max_protocol: Option<u16>,
+    pub protocol_downgrade_to: Option<u16>,
+    pub protocol_unpin: Option<bool>,
 }
 
 impl PartialConfig {
@@ -57,6 +59,11 @@ impl PartialConfig {
             ("log_level", self.log_level.is_some()),
             ("foreground", self.foreground.is_some()),
             ("max_protocol", self.max_protocol.is_some()),
+            (
+                "protocol_downgrade_to",
+                self.protocol_downgrade_to.is_some(),
+            ),
+            ("protocol_unpin", self.protocol_unpin.is_some()),
         ];
         set.into_iter()
             .filter(|(_, s)| *s)
@@ -88,6 +95,8 @@ impl PartialConfig {
             log_level: upper.log_level.or(self.log_level),
             foreground: upper.foreground.or(self.foreground),
             max_protocol: upper.max_protocol.or(self.max_protocol),
+            protocol_downgrade_to: upper.protocol_downgrade_to.or(self.protocol_downgrade_to),
+            protocol_unpin: upper.protocol_unpin.or(self.protocol_unpin),
         }
     }
 
