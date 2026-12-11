@@ -492,17 +492,27 @@ speak it. There is no manual trigger.
   the peer shows as `rejected`. A node whose store holds a target its
   build (or `max_protocol`) cannot speak refuses to start with an error
   naming the target.
-- **One way.** The target never goes down. Running an older binary after
-  the cluster has switched is not supported; a downgrade command may come
-  later.
+- **One way, except for a pin.** The automatic upgrade never lowers the
+  target. Running an older binary after the cluster has switched is not
+  supported. An offline downgrade (issue #39, in progress: the setting
+  that starts it is not built yet) lowers the target on a stopped node to
+  a version every configured node, voters included, has advertised, and
+  pins it there (Meta key `protocol.pin`). A pinned node advertises
+  nothing newer than its pin, so the cluster does not upgrade past it and
+  a higher announced target is not adopted. Every configured node must be
+  downgraded: a node still at the higher target is turned away with
+  `ProtocolBelowTarget`. There is no drain check, so an older binary on a
+  store written at the higher version is still unsupported. A node whose
+  pin its build cannot speak, or whose target is past its pin, refuses to
+  start.
 - **Framing per version.** `wire::Dialect` frames messages at one
   version; protocol 7 is plain postcard. Until a build speaks 8 there is
   nothing to switch to in practice; `tests/protocol.rs` defines a fake 8
   (`wire::define_test_dialect`) to exercise live switches.
 
 The status file's `protocol` object shows this node's range (`own`), the
-`target`, the target its heartbeats `announced` (persisted), and the
-ranges `heard` per node.
+`target`, the `pin` (or null), the target its heartbeats `announced`
+(persisted), and the ranges `heard` per node.
 
 ### Liveness and peer states
 
