@@ -7,8 +7,10 @@
 //! (voters included, and nodes that are down, from what they advertised
 //! last) supports it. The first node to see that persists the new target
 //! and announces it. A `max_protocol` setting caps what a node advertises,
-//! which holds the upgrade for the whole cluster. The target never moves
-//! down.
+//! which holds the upgrade for the whole cluster. The target moves down
+//! only through an offline downgrade (issue #39), which also pins it: a
+//! pinned node advertises nothing newer than its pin, so the cluster stays
+//! there until the operator clears it.
 //!
 //! [`Agreement`] is the rule and does no I/O; [`persisted`] keeps the
 //! target and what peers advertised in the store's `Meta` table.
@@ -66,8 +68,35 @@ pub struct Agreement {
     target: u16,
     /// What each other member advertised last.
     heard: BTreeMap<NodeId, Range>,
+    /// The version an offline downgrade pinned the target at (#39).
+    pin: Option<u16>,
     changed_target: bool,
+    changed_pin: bool,
     changed_heard: Vec<NodeId>,
+}
+
+/// What changed since the last [`Agreement::take_changed`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub target: Option<u16>,
+    pub pin: Option<u16>,
+    pub heard: Vec<(NodeId, Range)>,
+}
+
+/// Why an offline downgrade is refused (#39).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DowngradeError {
+    #[error("cannot downgrade to protocol {to}: the cluster's target is {target}, not newer")]
+    NotLower { to: u16, target: u16 },
+    #[error("cannot downgrade to protocol {to}: this node speaks only protocol {min}..={max}")]
+    NotSpokenHere { to: u16, min: u16, max: u16 },
+    #[error(
+        "cannot downgrade to protocol {to}: node(s) {missing:?} have never advertised which \
+         protocols they speak to this node"
+    )]
+    NotHeard { to: u16, missing: Vec<NodeId> },
+    #[error("cannot downgrade to protocol {to}: node(s) {nodes:?} do not speak it")]
+    Unsupported { to: u16, nodes: Vec<NodeId> },
 }
 
 impl Agreement {
@@ -82,7 +111,9 @@ impl Agreement {
             own,
             target,
             heard: BTreeMap::new(),
+            pin: None,
             changed_target: false,
+            changed_pin: false,
             changed_heard: Vec::new(),
         }
     }
@@ -95,8 +126,25 @@ impl Agreement {
         }
     }
 
+    /// This node's range, with `max` lowered to the pin if there is one.
     pub fn own(&self) -> Range {
-        self.own
+        match self.pin {
+            Some(p) => Range {
+                max: self.own.max.min(p),
+                ..self.own
+            },
+            None => self.own,
+        }
+    }
+
+    /// The version an offline downgrade pinned the target at, if any.
+    pub fn pin(&self) -> Option<u16> {
+        self.pin
+    }
+
+    /// Restores the pin persisted before a restart (no change to persist).
+    pub fn restore_pin(&mut self, pin: u16) {
+        self.pin = Some(pin);
     }
 
     pub fn target(&self) -> u16 {
@@ -127,7 +175,7 @@ impl Agreement {
         let mut hi = u16::MAX;
         for m in &self.members {
             let r = if *m == self.me {
-                self.own
+                self.own()
             } else {
                 *self.heard.get(m)?
             };
@@ -138,9 +186,9 @@ impl Agreement {
     }
 
     /// Moves the target up to `v`. Never moves it down, and never past what
-    /// this node supports. Returns whether it moved.
+    /// this node supports or its pin. Returns whether it moved.
     pub fn raise(&mut self, v: u16) -> bool {
-        if v <= self.target || !self.own.supports(v) {
+        if v <= self.target || !self.own().supports(v) {
             return false;
         }
         self.target = v;
@@ -149,16 +197,69 @@ impl Agreement {
         true
     }
 
+    /// The offline downgrade (#39): lowers the target to `to` and pins it
+    /// there. Refused unless every configured node, voters included, has
+    /// advertised a range that contains `to`, and this node speaks it.
+    /// Returns whether the target moved (it may already be at `to`; the
+    /// pin is set either way).
+    pub fn downgrade(&mut self, to: u16) -> Result<bool, DowngradeError> {
+        if to > self.target {
+            return Err(DowngradeError::NotLower {
+                to,
+                target: self.target,
+            });
+        }
+        if !self.own.supports(to) {
+            return Err(DowngradeError::NotSpokenHere {
+                to,
+                min: self.own.min,
+                max: self.own.max,
+            });
+        }
+        let others = self.members.iter().filter(|m| **m != self.me);
+        let missing: Vec<NodeId> = others
+            .clone()
+            .filter(|m| !self.heard.contains_key(m))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(DowngradeError::NotHeard { to, missing });
+        }
+        let nodes: Vec<NodeId> = others
+            .filter(|m| !self.heard[m].supports(to))
+            .copied()
+            .collect();
+        if !nodes.is_empty() {
+            return Err(DowngradeError::Unsupported { to, nodes });
+        }
+        let lowered = to < self.target;
+        if lowered {
+            self.target = to;
+            self.own.active = to;
+            self.changed_target = true;
+        }
+        if self.pin != Some(to) {
+            self.pin = Some(to);
+            self.changed_pin = true;
+        }
+        Ok(lowered)
+    }
+
     /// Marks the target for persisting again (a flush that should have
     /// written it failed).
     pub fn repersist_target(&mut self) {
         self.changed_target = true;
     }
 
-    /// The target if it changed, and the peers whose advertisement changed,
-    /// since the last call.
-    pub fn take_changed(&mut self) -> (Option<u16>, Vec<(NodeId, Range)>) {
+    /// The target and pin if they changed, and the peers whose
+    /// advertisement changed, since the last call.
+    pub fn take_changed(&mut self) -> Changes {
         let target = std::mem::take(&mut self.changed_target).then_some(self.target);
+        let pin = if std::mem::take(&mut self.changed_pin) {
+            self.pin
+        } else {
+            None
+        };
         let mut peers = std::mem::take(&mut self.changed_heard);
         peers.sort_unstable();
         peers.dedup();
@@ -166,12 +267,14 @@ impl Agreement {
             .into_iter()
             .filter_map(|p| self.heard.get(&p).map(|r| (p, *r)))
             .collect();
-        (target, heard)
+        Changes { target, pin, heard }
     }
 }
 
 /// `Meta` key of the agreed target version.
 pub const TARGET_KEY: &[u8] = b"protocol.target";
+/// `Meta` key of the pin an offline downgrade set (#39).
+pub const PIN_KEY: &[u8] = b"protocol.pin";
 /// `Meta` key prefix of what each peer advertised last (`protocol.heard.<id>`).
 const HEARD_PREFIX: &str = "protocol.heard.";
 
@@ -194,11 +297,36 @@ pub enum StartupError {
          {cap}; raise max_protocol to at least {target} or remove it"
     )]
     Capped { target: u16, cap: u16 },
+    #[error(
+        "the cluster's protocol target is {target}, but this node is pinned at protocol {pin} \
+         (Meta key protocol.pin)"
+    )]
+    Pinned { target: u16, pin: u16 },
+    #[error(
+        "this node is pinned at protocol {pin} (Meta key protocol.pin), but this build speaks \
+         only protocol {min}..={max}"
+    )]
+    PinNotSpoken { pin: u16, min: u16, max: u16 },
 }
 
 /// Refuses to start a node whose persisted target is past what it speaks:
 /// joining would only be turned away by every peer (F-E).
 pub fn check_startup(a: &Agreement) -> Result<(), StartupError> {
+    if let Some(pin) = a.pin() {
+        if pin < MIN_SUPPORTED {
+            return Err(StartupError::PinNotSpoken {
+                pin,
+                min: MIN_SUPPORTED,
+                max: MAX_SUPPORTED,
+            });
+        }
+        if a.target() > pin {
+            return Err(StartupError::Pinned {
+                target: a.target(),
+                pin,
+            });
+        }
+    }
     check(a.target(), a.own(), MAX_SUPPORTED)
 }
 
@@ -230,10 +358,13 @@ pub fn persisted(
 ) -> std::io::Result<Arc<Mutex<Agreement>>> {
     use crate::repl::store::{decode, encode, Table};
     let mut target = BASELINE;
+    let mut pin = None;
     let mut heard = Vec::new();
     for (k, v) in flusher.store().load(Table::Meta)? {
         if k == TARGET_KEY {
             target = decode(&v)?;
+        } else if k == PIN_KEY {
+            pin = Some(decode::<u16>(&v)?);
         } else if let Some(id) = std::str::from_utf8(&k)
             .ok()
             .and_then(|k| k.strip_prefix(HEARD_PREFIX))
@@ -246,16 +377,21 @@ pub fn persisted(
     for (id, r) in heard {
         a.restore(id, r);
     }
+    if let Some(p) = pin {
+        a.restore_pin(p);
+    }
     let a = Arc::new(Mutex::new(a));
     let weak = Arc::downgrade(&a);
     flusher.add_source(Box::new(move || {
         let Some(a) = weak.upgrade() else {
             return Default::default();
         };
-        let (target, heard) = a.lock().unwrap_or_else(|e| e.into_inner()).take_changed();
+        let Changes { target, pin, heard } =
+            a.lock().unwrap_or_else(|e| e.into_inner()).take_changed();
         target
             .map(|t| (Table::Meta, TARGET_KEY.to_vec(), Some(encode(&t))))
             .into_iter()
+            .chain(pin.map(|p| (Table::Meta, PIN_KEY.to_vec(), Some(encode(&p)))))
             .chain(
                 heard
                     .into_iter()
@@ -363,10 +499,22 @@ mod tests {
         a.hear(2, r(7, 8));
         assert!(!a.hear(2, r(7, 8)), "same advertisement");
         a.raise(8);
-        assert_eq!(a.take_changed(), (Some(8), vec![(2, r(7, 8))]));
-        assert_eq!(a.take_changed(), (None, vec![]));
+        assert_eq!(
+            a.take_changed(),
+            Changes {
+                target: Some(8),
+                pin: None,
+                heard: vec![(2, r(7, 8))]
+            }
+        );
+        assert_eq!(a.take_changed(), Changes::default());
         a.restore(3, r(7, 8));
-        assert_eq!(a.take_changed(), (None, vec![]), "restore is not a change");
+        a.restore_pin(8);
+        assert_eq!(
+            a.take_changed(),
+            Changes::default(),
+            "restore is not a change"
+        );
         assert_eq!(a.full_support(), None);
     }
 
@@ -412,7 +560,11 @@ mod tests {
         assert_eq!(a.own().active, 8);
         assert_eq!(a.heard().get(&2), Some(&r(7, 9)));
         assert_eq!(a.heard().get(&3), Some(&r(7, 8)));
-        assert_eq!(a.take_changed(), (None, vec![]), "loading is not a change");
+        assert_eq!(
+            a.take_changed(),
+            Changes::default(),
+            "loading is not a change"
+        );
     }
 
     #[test]
@@ -472,5 +624,119 @@ mod tests {
             check(8, own, 8),
             Err(StartupError::Capped { target: 8, cap: 7 })
         );
+    }
+
+    /// A cluster at 8 where every member (node 3 a voter or not) said
+    /// it speaks 7..=8.
+    fn at_8() -> Agreement {
+        let mut a = Agreement::new(1, &[1, 2, 3], Range::own(None, 8), 8);
+        a.own = Range {
+            min: 7,
+            max: 8,
+            active: 8,
+        };
+        a
+    }
+
+    #[test]
+    fn a_downgrade_lowers_the_target_and_pins_it() {
+        let mut a = at_8();
+        a.hear(2, r(7, 8));
+        a.hear(3, r(7, 8));
+        a.take_changed();
+        assert_eq!(a.downgrade(7), Ok(true));
+        assert_eq!((a.target(), a.own().active, a.pin()), (7, 7, Some(7)));
+        assert_eq!(a.own().max, 7, "a pinned node advertises nothing newer");
+        assert_eq!(
+            a.take_changed(),
+            Changes {
+                target: Some(7),
+                pin: Some(7),
+                heard: vec![]
+            }
+        );
+        assert_eq!(a.downgrade(7), Ok(false), "already there");
+        assert_eq!(a.take_changed(), Changes::default());
+    }
+
+    #[test]
+    fn a_downgrade_needs_every_member_heard_and_speaking_it() {
+        let mut a = at_8();
+        a.hear(2, r(7, 8));
+        assert_eq!(
+            a.downgrade(7),
+            Err(DowngradeError::NotHeard {
+                to: 7,
+                missing: vec![3]
+            })
+        );
+        a.hear(3, r(8, 8));
+        assert_eq!(
+            a.downgrade(7),
+            Err(DowngradeError::Unsupported {
+                to: 7,
+                nodes: vec![3]
+            })
+        );
+        assert_eq!(
+            a.downgrade(9),
+            Err(DowngradeError::NotLower { to: 9, target: 8 })
+        );
+        assert_eq!(
+            a.downgrade(6),
+            Err(DowngradeError::NotSpokenHere {
+                to: 6,
+                min: 7,
+                max: 8
+            })
+        );
+        assert_eq!((a.target(), a.pin()), (8, None), "nothing changed");
+    }
+
+    #[test]
+    fn a_pin_holds_the_upgrade_and_adoption() {
+        let mut a = three(r(7, 8));
+        a.restore_pin(7);
+        a.hear(2, r(7, 8));
+        a.hear(3, r(7, 8));
+        assert_eq!(a.full_support(), None, "pinned at 7");
+        assert!(!a.raise(8), "not adopted while pinned");
+        assert_eq!(a.target(), 7);
+    }
+
+    #[test]
+    fn the_pin_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let f = open(dir.path());
+            let a = persisted(&f, 1, &[1, 2], None).unwrap();
+            {
+                let mut a = a.lock().unwrap();
+                a.hear(2, r(7, 7));
+                a.downgrade(7).unwrap();
+            }
+            f.flush_now().unwrap();
+        }
+        let f = open(dir.path());
+        let a = persisted(&f, 1, &[1, 2], None).unwrap();
+        assert_eq!(a.lock().unwrap().pin(), Some(7));
+    }
+
+    #[test]
+    fn a_node_refuses_to_start_with_a_pin_it_cannot_honour() {
+        let mut a = Agreement::new(1, &[1, 2], Range::own(None, 7), 7);
+        a.restore_pin(MIN_SUPPORTED - 1);
+        assert!(matches!(
+            check_startup(&a),
+            Err(StartupError::PinNotSpoken { .. })
+        ));
+        let mut a = at_8();
+        a.restore_pin(7);
+        assert_eq!(
+            check_startup(&a),
+            Err(StartupError::Pinned { target: 8, pin: 7 })
+        );
+        a.restore_pin(8);
+        assert_eq!(check_startup(&a), Ok(()));
     }
 }

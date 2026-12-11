@@ -653,6 +653,7 @@ impl Network {
                 "protocol": {
                     "own": sh.advertised(),
                     "target": sh.target(),
+                    "pin": lock(&sh.protocol).pin(),
                     "announced": sh.announced.load(Ordering::SeqCst),
                     "heard": lock(&sh.protocol).heard().clone(),
                 },
@@ -932,16 +933,21 @@ impl Shared {
     /// this node speaks it (a rebuilt node that lost its target, or one
     /// that was down when the target moved).
     fn adopt(&self, from: NodeId, target: u16) {
-        let (raised, max) = {
+        let (raised, max, pin) = {
             let mut a = lock(&self.protocol);
             if target <= a.target() {
                 return;
             }
-            (a.raise(target), a.own().max)
+            (a.raise(target), a.own().max, a.pin())
         };
         if raised {
             log::info!("protocol: adopting the cluster's target {target} announced by node {from}");
             self.announce(target);
+        } else if let Some(pin) = pin.filter(|p| target > *p) {
+            self.warn_limited(format!(
+                "protocol: node {from} announces the cluster's target {target}, but this node \
+                 is pinned at {pin} by a downgrade"
+            ));
         } else {
             self.warn_limited(format!(
                 "protocol: node {from} announces the cluster's target {target}, but this node \
