@@ -2353,6 +2353,23 @@ fn reconnected_node_catches_up_before_changes() {
     wait_same_tree(&c, 1, 2);
 }
 
+/// Panics for a write that took too long, naming the check, every time
+/// measured so far and the tail of each node's log, so a flake on a slow
+/// runner says what the node was doing (issue #46).
+fn too_slow(c: &mut Cluster, times: &[(&str, Duration)], check: &str, limit: Duration) -> ! {
+    let mut report = format!("{check}: over {limit:?}\ntimes: {times:?}\n");
+    for n in 1..=c.nodes.len() as u16 {
+        let log = std::fs::read_to_string(c.node(n).dir.join("log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(60)..];
+        report.push_str(&format!(
+            "--- node {n} log (last 60 lines)\n{}\n",
+            tail.join("\n")
+        ));
+    }
+    panic!("{report}");
+}
+
 /// The reconnect wait stays short: a peer leaving costs nothing, a peer
 /// coming back delays the next change by at most a moment.
 #[test]
@@ -2361,23 +2378,25 @@ fn reconnect_waits_are_short() {
     use Kind::{Daemon, Mount};
     let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
     let m2 = c.node(2).mnt();
-    let timed = |what: &str| {
+    let mut times: Vec<(&str, Duration)> = Vec::new();
+    let mut timed = |c: &mut Cluster, name: &'static str, limit: Duration| {
         let t = Instant::now();
-        std::fs::write(m2.join("f"), what).unwrap();
-        t.elapsed()
+        std::fs::write(m2.join("f"), name).unwrap();
+        let took = t.elapsed();
+        times.push((name, took));
+        if took >= limit {
+            too_slow(c, &times, name, limit);
+        }
     };
-    timed("warm");
-    let steady = timed("steady");
-    assert!(steady < Duration::from_millis(500), "steady {steady:?}");
+    let short = Duration::from_millis(500);
+    timed(&mut c, "warm", Duration::MAX);
+    timed(&mut c, "steady", short);
     c.node(1).stop();
-    let left = timed("node 1 left");
-    assert!(left < Duration::from_millis(500), "left {left:?}");
+    timed(&mut c, "left", short);
     c.node(1).start();
     c.converge("node 1 back");
-    let back = timed("node 1 back");
-    assert!(back < Duration::from_millis(2500), "back {back:?}");
-    let again = timed("again");
-    assert!(again < Duration::from_millis(500), "again {again:?}");
+    timed(&mut c, "back", Duration::from_millis(2500));
+    timed(&mut c, "again", short);
     wait_same_tree(&c, 1, 2);
 }
 
