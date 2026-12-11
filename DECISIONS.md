@@ -80,6 +80,13 @@ rule. The settings are available in YAML and as `-o` options, without
 CLI flags. `protocol_unpin` clears the pin on every start while it is
 set, and deletes the `protocol.pin` key.
 
+**Unpin before the start-up check, chosen by Claude** (2026-12-11 12:57
+SAST): `protocol_unpin` clears the pin before the start-up check runs, so
+an inconsistent store (a pin its build cannot speak, or a target past its
+pin) starts normally when unpinned instead of being refused. Option not
+taken: run the pin check before unpinning. The downgrade never produces
+such a store on its own.
+
 **Status:** decided, implemented on branch `bug/grokbot/#39` (not yet
 merged).
 
