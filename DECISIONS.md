@@ -18,6 +18,51 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
+
+**Issue:** [#39](https://github.com/oliverclaude/syncfs/issues/39), the
+downgrade follow-up of #33 (decision 7). Options came from the read-only
+survey of 2026-12-11: trigger (D1) by a CLI tool on a stopped node, a
+config setting read at start, or a live control channel; range (D2) only
+back to the baseline 7 or to any lower version every node supports; how
+the automatic upgrade is held afterwards (D5) by a persisted pin, by
+lowering `max_protocol` on every node, or both.
+
+**Chosen by Claude** (2026-12-11 10:59 SAST):
+
+- **D1 (b):** offline, through a new config setting read at start before
+  networking (for example `protocol_downgrade_to`); nodes are restarted.
+- **D2 (b):** down to any lower version that every configured node,
+  voters included, supports, judged from the stored heard ranges
+  (`protocol.heard.<id>`) and this node's own range. Refused if any
+  member has not advertised or does not support it.
+- **D5 (a):** a persisted pin, Meta key `protocol.pin`, cleared only by
+  the operator. The automatic upgrade does not raise past it, a higher
+  announced target is not adopted while pinned, and the pin is checked at
+  start (F-E).
+- **F-F:** wait for a real protocol 8; build nothing now (#40).
+
+**Consequences of those choices** (not separate choices): each node is
+downgraded on its own, offline, with nothing spread over the wire (D3);
+no live session switches down, since nodes restart (D4); every configured
+node must be downgraded (D6); there is no drain check, and running an
+older binary on a store written at the higher version stays unsupported
+and documented (D7).
+
+**Implementation calls** (not design choices): a pinned node advertises
+`max` lowered to the pin, the same way `max_protocol` lowers it. Without
+that, a node that was not downgraded would still start new connections
+at its higher target (a connection starts at the newer of the two
+targets); with it, such a node is turned away with `ProtocolBelowTarget`.
+
+**Still open** (asked of Claude before it is built): how the operator
+clears the pin, and what a restart does while the setting is still in
+the configuration after a downgrade.
+
+**Status:** decided, partly implemented on branch `bug/grokbot/#39` (not
+yet merged): the pin and the downgrade rule. The setting is not built
+yet.
+
 ## 2026-12-07 — Network: protocol upgrade details (#33)
 
 **Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33).
@@ -89,9 +134,9 @@ message) and 15:05 (the F-D2 edge case).
   trailing-byte trick). **Deferred** to the protocol 8 change, leaning
   mirror types.
 
-**Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
-merged): F-A, F-B (`HeartbeatExt`), F-C with the marker shape, F-D,
-F-D2, F-E, F-G. F-F waits for protocol 8.
+**Status:** in `main` (PR #38, merge a4d2930, 2026-12-11): F-A, F-B
+(`HeartbeatExt`), F-C with the marker shape, F-D, F-D2, F-E, F-G. F-F
+waits for protocol 8 (tracked in #40).
 
 ## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
 
@@ -135,8 +180,8 @@ control file, a config option with reload, or a signal.
    later follow-up.
 8. The active/target version is stored as a `Meta` key in `store.redb`.
 
-**Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
-merged).
+**Status:** in `main` (PR #38, merge a4d2930, 2026-12-11). The
+downgrade command of point 7 is #39.
 
 ## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
 
