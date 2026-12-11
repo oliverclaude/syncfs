@@ -332,6 +332,20 @@ impl Repl {
                             .map_err(ApplyError::Retry)?;
                     }
                 }
+                // A file no node touched is not indexed, though it has a
+                // FileId (adopted from its path). If this node never saw
+                // it, record it at `src` before moving it, or the index
+                // would not follow it to `to` and a later remove of `to`
+                // here would name another FileId (issue #48). As for Attr
+                // and Remove: bind only when the id has no record.
+                if let Some(id) = known {
+                    let st = self.state();
+                    let unindexed = st.index.get(&src).is_none() && !st.index.has_record(&id);
+                    drop(st);
+                    if unindexed && self.backing.exists(&src) {
+                        self.bind(id, &src);
+                    }
+                }
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
                 if let Err(e) = self.backing.rename(&src, to, *flags) {
                     // The FileId is indexed here but its file is missing
