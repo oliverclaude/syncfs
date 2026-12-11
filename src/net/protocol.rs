@@ -72,6 +72,8 @@ pub struct Agreement {
     pin: Option<u16>,
     changed_target: bool,
     changed_pin: bool,
+    /// The pin was cleared: its `Meta` key is deleted on the next flush.
+    pin_removed: bool,
     changed_heard: Vec<NodeId>,
 }
 
@@ -80,6 +82,8 @@ pub struct Agreement {
 pub struct Changes {
     pub target: Option<u16>,
     pub pin: Option<u16>,
+    /// The pin was cleared and its key must be deleted.
+    pub pin_removed: bool,
     pub heard: Vec<(NodeId, Range)>,
 }
 
@@ -114,6 +118,7 @@ impl Agreement {
             pin: None,
             changed_target: false,
             changed_pin: false,
+            pin_removed: false,
             changed_heard: Vec::new(),
         }
     }
@@ -245,6 +250,18 @@ impl Agreement {
         Ok(lowered)
     }
 
+    /// Clears the pin (#39, `protocol_unpin`). Returns whether there was
+    /// one. The target stays where it is.
+    pub fn unpin(&mut self) -> bool {
+        if self.pin.is_none() {
+            return false;
+        }
+        self.pin = None;
+        self.changed_pin = true;
+        self.pin_removed = true;
+        true
+    }
+
     /// Marks the target for persisting again (a flush that should have
     /// written it failed).
     pub fn repersist_target(&mut self) {
@@ -260,6 +277,7 @@ impl Agreement {
         } else {
             None
         };
+        let pin_removed = std::mem::take(&mut self.pin_removed) && pin.is_none();
         let mut peers = std::mem::take(&mut self.changed_heard);
         peers.sort_unstable();
         peers.dedup();
@@ -267,7 +285,12 @@ impl Agreement {
             .into_iter()
             .filter_map(|p| self.heard.get(&p).map(|r| (p, *r)))
             .collect();
-        Changes { target, pin, heard }
+        Changes {
+            target,
+            pin,
+            pin_removed,
+            heard,
+        }
     }
 }
 
@@ -386,12 +409,17 @@ pub fn persisted(
         let Some(a) = weak.upgrade() else {
             return Default::default();
         };
-        let Changes { target, pin, heard } =
-            a.lock().unwrap_or_else(|e| e.into_inner()).take_changed();
+        let Changes {
+            target,
+            pin,
+            pin_removed,
+            heard,
+        } = a.lock().unwrap_or_else(|e| e.into_inner()).take_changed();
         target
             .map(|t| (Table::Meta, TARGET_KEY.to_vec(), Some(encode(&t))))
             .into_iter()
             .chain(pin.map(|p| (Table::Meta, PIN_KEY.to_vec(), Some(encode(&p)))))
+            .chain(pin_removed.then(|| (Table::Meta, PIN_KEY.to_vec(), None)))
             .chain(
                 heard
                     .into_iter()
@@ -504,6 +532,7 @@ mod tests {
             Changes {
                 target: Some(8),
                 pin: None,
+                pin_removed: false,
                 heard: vec![(2, r(7, 8))]
             }
         );
@@ -652,6 +681,7 @@ mod tests {
             Changes {
                 target: Some(7),
                 pin: Some(7),
+                pin_removed: false,
                 heard: vec![]
             }
         );
@@ -738,5 +768,36 @@ mod tests {
         );
         a.restore_pin(8);
         assert_eq!(check_startup(&a), Ok(()));
+    }
+
+    #[test]
+    fn unpinning_clears_the_pin_and_deletes_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let f = open(dir.path());
+            let a = persisted(&f, 1, &[1, 2], None).unwrap();
+            {
+                let mut a = a.lock().unwrap();
+                a.hear(2, r(7, 7));
+                a.downgrade(7).unwrap();
+            }
+            f.flush_now().unwrap();
+            {
+                let mut a = a.lock().unwrap();
+                assert!(a.unpin());
+                assert!(!a.unpin(), "already clear");
+                assert_eq!(a.pin(), None);
+            }
+            f.flush_now().unwrap();
+        }
+        let f = open(dir.path());
+        assert_eq!(
+            f.store()
+                .get(crate::repl::store::Table::Meta, PIN_KEY)
+                .unwrap(),
+            None
+        );
+        let a = persisted(&f, 1, &[1, 2], None).unwrap();
+        assert_eq!(a.lock().unwrap().pin(), None);
     }
 }
