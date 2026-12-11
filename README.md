@@ -154,6 +154,7 @@ syncfs --mode daemon --node-id 3 --print-config
 | `allow_root`         | `allow_root`                  | `--allow-root`           | `false`                         |
 | `log_level`          | `log_level=LEVEL`             | `--log-level LEVEL`      | `info` (`debug` if debug is on) |
 | `foreground`         | `foreground`                  | `-f`, `--foreground`     | `false` (`true` if debug is on) |
+| `max_protocol`       | `max_protocol=N`              | `--max-protocol N`       | none (the newest this build speaks) |
 
 Booleans in `-o` accept `flag`, `flag=true|false|yes|no|on|off|1|0`, and
 `noflag` to turn a flag off. A `peers` list given via `-o` or the CLI
@@ -256,7 +257,7 @@ the config file with the options in effect.
 |----------|-----------|
 | `log_level`, `lock_wait`, `freshness_timeout` | applied at once |
 | `lock_lease_timeout`, `heartbeat_interval` | applied at once, with a warning: every node relies on them, so change them to the same value on all nodes (and in the config file or fstab, or a restart brings the old value back). Until all agree, a voter refuses lock requests and renewals asking for a longer lease than its own, and nodes with different heartbeats may call each other down. Lowering the lease is safe in any order |
-| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
+| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
 
 All or nothing: if any refused setting differs, the daemon logs an error
 naming each one and changes nothing; otherwise it logs every change (`old
@@ -301,7 +302,7 @@ jq .peers /mnt/data/.syncfs/status.json
 | `node`        | node id, mode, version, hostname, pid, start time, uptime, paths, mount options   |
 | `config`      | the effective configuration (all layers merged)                                  |
 | `stats`       | per-operation call and error counts, bytes read/written, open files/dirs, inodes, conflict copies |
-| `peers`       | cluster size, quorum, reachable nodes, quorum verdict, every peer's live state  |
+| `peers`       | cluster size, quorum, reachable nodes, quorum verdict, every peer's live state (with its `handshake` generation and advertised `protocol` range), the `protocol` agreement |
 | `locks`       | locks this node holds, the votes it has given, lease settings, counters          |
 | `replication` | disk id, dirty files and blocks per peer, journal position and lag, open sessions, crash window and suspects, freshness counters, the voter version table, `in_sync` |
 | `status.json` | all of the above as one JSON object, keyed by file name, plus `format_version`   |
@@ -367,9 +368,11 @@ no gossip.
 ### Wire format
 
 Every connection starts with an 8-byte preamble in each direction:
-`SYNCFS` and the protocol version as a big-endian u16 (currently 7). The
-preamble never changes, so nodes on different protocol versions recognise
-the mismatch, log it and close. After the preamble come frames:
+`SYNCFS` and a big-endian u16. The u16 names the handshake generation: 7
+for the plain handshake every build speaks, `0x8001` for the extended one
+(see [Protocol versions and upgrades](#protocol-versions-and-upgrades)).
+The dialer writes its preamble first; the acceptor reads it and answers in
+kind. Any other value is logged and closed. After the preamble come frames:
 
 ```
 u32 big-endian payload length | payload = one postcard-encoded Message
@@ -391,6 +394,7 @@ steps are logged and ignored.
 |----------|---------|
 | `Hello`, `Welcome`, `Reject` | handshake (step 4) |
 | `Heartbeat {seq, up}`, `Goodbye {reason}` | liveness (step 4) |
+| `HelloExt`, `WelcomeExt`, `HeartbeatExt {seq, up, target}`, `Switch {version}` | extended handshake, heartbeat and in-place version switch (issue #33); appended after `LockFreshReply` |
 | `LockRequest`, `LockGrant`, `LockDeny`, `LockConfirm`, `LockConfirmed`, `LockRenew`, `LockRenewed`, `LockRelease` | write locks (step 5) |
 | `VersionHolders` | file versions (step 7): nodes that hold a version |
 | `JournalEntry`, `JournalAck`, `BlockPull`, `BlockData`, `BlockDone`, `HashRequest`, `HashReply` | replication (step 7) |
@@ -412,6 +416,10 @@ or bulk).
    - the dialer's id is not in the acceptor's peers (`UnknownNode`): the
      acceptor has no address or slot for it
    - the dialer has the higher id (`WrongDirection`)
+   - extended handshake only: the dialer's newest protocol is older than
+     the acceptor's target, or the dialer's own target is newer than the
+     acceptor speaks (`ProtocolBelowTarget {target}`, naming whichever
+     target is out of reach)
 3. Otherwise the acceptor answers `Welcome`, with its id, incarnation and
    sorted node ids.
 4. The dialer checks that the node that answered is the one it meant to
@@ -427,6 +435,74 @@ so mismatched lists should be fixed. Node ids are compared, not addresses,
 because nodes may legitimately reach the same peer by different names or
 addresses. Refused peers show as `rejected` with the reason; the refusal is
 logged at warn level at most once a minute.
+
+### Protocol versions and upgrades
+
+Each build speaks a range of protocol versions (today 7 to 7; protocol 8
+will be the first that is negotiated). The cluster runs at one target
+version and moves to a newer one by itself once every configured node can
+speak it. There is no manual trigger.
+
+- **Two handshake generations.** A new dialer writes the extended preamble
+  (`0x8001`) and sends `HelloExt`: the `Hello` plus its range `{min, max,
+  active}`. The acceptor answers `WelcomeExt` with its own range. A build
+  from before this change (plain 7) answers preamble 7 and closes; the
+  dialer then redials with the plain handshake, so old and new nodes mix
+  without a flag day. A plain dialer is answered plainly. `.syncfs/peers`
+  shows each peer's `handshake` (`plain` or `extended`) and `protocol`
+  range; a plain peer speaks 7 only.
+- **The rule.** Each node records every range it hears, per node id, in its
+  store (Meta keys `protocol.heard.<id>`). Once every configured node,
+  voters and down nodes included, has advertised, and they share a version
+  newer than the target, the first node to see it persists that version as
+  the target (Meta key `protocol.target`) and then announces it in
+  `HeartbeatExt {target}` on its extended connections. A node that has not
+  heard everyone (for example one rebuilt with an empty store) adopts a
+  newer announced target it can speak; one it cannot speak is logged and
+  ignored. A node that speaks only 7, plain or capped, holds the cluster
+  at 7. In the handshake each side's `active` is its persisted target.
+- **`max_protocol`** caps the newest version this node advertises, which
+  holds the whole cluster below it. It is fixed for the life of the process
+  (refused on reload).
+- **Switching in place.** A new connection starts at the newer of the two
+  sides' targets. When a node's persisted target moves past the version a
+  connection runs at, each lane's writer (main and bulk) sends
+  `Switch {version}` as its last frame at the old version and writes every
+  later frame at the new one; the reader changes decoding when it reads
+  the marker, so frames in flight are read at the version they were
+  written at. The two directions are independent: both sides switching at
+  once needs no tie-break. The session counts as switched once all its
+  markers (both directions of every lane) are sent and received;
+  `.syncfs/peers` shows it as each peer's `session_protocol`. A message
+  that exists only at a newer version (`Network::send_at`) waits until
+  then, and so does everything sent after it on its lane, which keeps the
+  order. Heartbeats and goodbyes never wait. A lane dropping mid-switch
+  drops the whole session, as any lane failure does; it reconnects at the
+  target.
+- **Nodes that cannot speak the target.** Once the target is past 7,
+  plain-7 nodes are turned away at the preamble (the acceptor writes the
+  extended preamble and closes; a dialer does not fall back to plain). An
+  extended node whose newest version is older than the target gets
+  `Reject {ProtocolBelowTarget}` from an acceptor; so does a dialer whose
+  target the acceptor cannot speak (in place of `WelcomeExt`, so both
+  sides see the reason). A dialer also refuses an acceptor whose
+  `WelcomeExt` range is below its target. A connected
+  peer that cannot speak a newly adopted target is disconnected without
+  a marker. Each case logs a warning naming the node and the target, and
+  the peer shows as `rejected`. A node whose store holds a target its
+  build (or `max_protocol`) cannot speak refuses to start with an error
+  naming the target.
+- **One way.** The target never goes down. Running an older binary after
+  the cluster has switched is not supported; a downgrade command may come
+  later.
+- **Framing per version.** `wire::Dialect` frames messages at one
+  version; protocol 7 is plain postcard. Until a build speaks 8 there is
+  nothing to switch to in practice; `tests/protocol.rs` defines a fake 8
+  (`wire::define_test_dialect`) to exercise live switches.
+
+The status file's `protocol` object shows this node's range (`own`), the
+`target`, the target its heartbeats `announced` (persisted), and the
+ranges `heard` per node.
 
 ### Liveness and peer states
 
@@ -448,7 +524,7 @@ logged at warn level at most once a minute.
 | `connecting` | first connection attempt in progress (dialing side) |
 | `up` | connected and heartbeating |
 | `down` | was up, or connection attempts fail; `last_error` says why |
-| `rejected` | the handshake was refused because the configurations disagree |
+| `rejected` | the handshake was refused because the configurations disagree, or the peer speaks only a protocol below the cluster's target |
 
 `reachable` is this node plus its `up` peers. `have_quorum` is
 `reachable >= quorum`, where quorum is a strict majority of all configured
@@ -1077,7 +1153,10 @@ recorded, so peers never get it: a bug, logged as a warning)), and
   Run the `mount`, `status` and `cluster` test binaries with `sudo` too for
   the root and multi-user cases; CI does both on x86_64 and arm64.
 - `tests/net.rs` runs membership in process: handshake rejections, leave
-  and rejoin, and a 25-node mesh. `tests/cluster.rs` runs 3- and 5-node
+  and rejoin, and a 25-node mesh. `tests/protocol.rs` runs the protocol
+  handshake generations, the automatic upgrade and in-place switches (to a
+  fake protocol 8, with traffic on both lanes, both sides switching at
+  once, and a lane dropping mid-switch) in process, against raw peers too. `tests/cluster.rs` runs 3- and 5-node
   clusters of real processes (mounts and daemons), kills, stops and
   restarts nodes, and requires every survivor's view to converge within
   8 s. `cargo test --release --test cluster -- --ignored` adds a 99-process

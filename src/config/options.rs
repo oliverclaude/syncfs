@@ -152,6 +152,13 @@ pub fn parse_mount_options<'a>(
             "freshness_timeout" => l.freshness_timeout = Some(need()?.parse().map_err(invalid)?),
             "heartbeat_interval" => l.heartbeat_interval = Some(need()?.parse().map_err(invalid)?),
             "block_size" => l.block_size = Some(need()?.parse().map_err(invalid)?),
+            "max_protocol" => {
+                l.max_protocol = Some(
+                    need()?
+                        .parse()
+                        .map_err(|_| invalid("expected a protocol version (1..=65535)".into()))?,
+                )
+            }
             "log_level" => l.log_level = Some(need()?.parse().map_err(invalid)?),
             "debug" => l.debug = Some(parse_bool(value).map_err(invalid)?),
             "allow_other" => l.allow_other = Some(parse_bool(value).map_err(invalid)?),
@@ -203,7 +210,7 @@ mod tests {
              peer=1@a:1,peer=2@b:2,peer=3@c:3,backing_dir=/srv/d,mountpoint=/mnt/m,\
              state_dir=/var/s,lock_lease_timeout=1m,lock_wait=2s,heartbeat_interval=250ms,freshness_timeout=5s,\
              block_size=1M,log_level=warn,debug,allow_other=yes,allow_root=off,\
-             cluster_name=prod",
+             cluster_name=prod,max_protocol=7",
         )
         .unwrap();
         assert_eq!(o.config_file, Some("/etc/x.yaml".into()));
@@ -228,6 +235,7 @@ mod tests {
         assert_eq!(l.debug, Some(true));
         assert_eq!(l.allow_other, Some(true));
         assert_eq!(l.allow_root, Some(false));
+        assert_eq!(l.max_protocol, Some(7));
     }
 
     #[test]

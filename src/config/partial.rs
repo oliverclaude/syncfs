@@ -31,6 +31,7 @@ pub struct PartialConfig {
     pub allow_root: Option<bool>,
     pub log_level: Option<LogLevel>,
     pub foreground: Option<bool>,
+    pub max_protocol: Option<u16>,
 }
 
 impl PartialConfig {
@@ -55,6 +56,7 @@ impl PartialConfig {
             ("allow_root", self.allow_root.is_some()),
             ("log_level", self.log_level.is_some()),
             ("foreground", self.foreground.is_some()),
+            ("max_protocol", self.max_protocol.is_some()),
         ];
         set.into_iter()
             .filter(|(_, s)| *s)
@@ -85,6 +87,7 @@ impl PartialConfig {
             allow_root: upper.allow_root.or(self.allow_root),
             log_level: upper.log_level.or(self.log_level),
             foreground: upper.foreground.or(self.foreground),
+            max_protocol: upper.max_protocol.or(self.max_protocol),
         }
     }
 
@@ -134,6 +137,7 @@ debug: true
 allow_other: true
 allow_root: false
 log_level: trace
+max_protocol: 7
 "#;
         let p = PartialConfig::from_yaml(y).unwrap();
         assert_eq!(p.node_id, Some(2));
@@ -152,6 +156,7 @@ log_level: trace
         assert_eq!(p.debug, Some(true));
         assert_eq!(p.allow_root, Some(false));
         assert_eq!(p.log_level, Some(LogLevel::Trace));
+        assert_eq!(p.max_protocol, Some(7));
     }
 
     #[test]

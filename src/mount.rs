@@ -12,7 +12,7 @@ use signal_hook::iterator::Signals;
 use crate::config::Config;
 use crate::fs::{LocalOnly, SyncFs, WriteHooks};
 use crate::lock::{ClusterHooks, LockManager, Settings};
-use crate::net::Network;
+use crate::net::{Network, ProtocolStore};
 use crate::process;
 use crate::reload::{self, Registration, Reloader};
 use crate::repl::core::Repl;
@@ -461,7 +461,8 @@ fn start_cluster(cfg: &Config, backing: &Path) -> anyhow::Result<Cluster> {
     let mut settings = Settings::from_config(cfg);
     settings.disk = disk;
     let versions = version::persisted(settings.quorum(), &flusher)?;
-    let net = Network::start_with_disk(cfg, disk)
+    let protocol = ProtocolStore::open(&flusher, cfg)?;
+    let net = Network::start_with(cfg, disk, Some(protocol))
         .with_context(|| format!("listening on {}", cfg.listen))?;
     let locks = LockManager::start_with_versions(settings, net.clone(), versions);
     let repl = match Repl::start(

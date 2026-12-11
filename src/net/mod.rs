@@ -3,6 +3,7 @@
 
 pub mod handshake;
 pub mod membership;
+pub mod protocol;
 pub mod wire;
 
-pub use membership::{Network, PeerState, PeerStatus, Snapshot};
+pub use membership::{Network, PeerState, PeerStatus, ProtocolStore, Snapshot};

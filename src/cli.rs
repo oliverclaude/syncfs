@@ -97,6 +97,12 @@ pub struct Cli {
     #[arg(long, value_name = "SIZE")]
     pub block_size: Option<ByteSize>,
 
+    /// Newest protocol version this node advertises; holds the automatic
+    /// protocol upgrade of the whole cluster at this version [default: the
+    /// newest this build speaks]
+    #[arg(long, value_name = "VERSION")]
+    pub max_protocol: Option<u16>,
+
     /// Debug mode: verbose logging (log level debug unless set)
     #[arg(short, long)]
     pub debug: bool,
@@ -148,6 +154,7 @@ impl Cli {
                 allow_root: flag(self.allow_root),
                 log_level: self.log_level,
                 foreground: flag(self.foreground),
+                max_protocol: self.max_protocol,
             },
             cli_config_file: abs(&self.config),
             mount_options: self.options.clone(),
@@ -222,6 +229,8 @@ mod tests {
             "--allow-root",
             "--log-level",
             "trace",
+            "--max-protocol",
+            "7",
         ]);
         assert_eq!(s.cli_config_file, Some("/home/u/c.yaml".into()));
         let c = s.cli;
@@ -239,6 +248,7 @@ mod tests {
         assert_eq!(c.allow_root, Some(true));
         assert_eq!(c.allow_other, None);
         assert_eq!(c.log_level, Some(LogLevel::Trace));
+        assert_eq!(c.max_protocol, Some(7));
     }
 
     #[test]

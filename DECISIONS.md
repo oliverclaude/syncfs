@@ -18,6 +18,126 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-07 — Network: protocol upgrade details (#33)
+
+**Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33).
+Follows the entry below. Forks raised while building it, answered by
+Claude at 13:03 (F-A to F-G), 13:59 (F-C shape, F-D2, heartbeat
+message) and 15:05 (the F-D2 edge case).
+
+**Options and choices** (all chosen by Claude on 2026-12-07):
+
+- **F-A, nodes already on plain protocol 7 and the handshake shape.**
+  Options: (1) a separate handshake generation in the preamble, with
+  extended `Hello`/`Welcome` carrying min/max/active, and a fallback to
+  the plain-7 handshake for plain-7 peers; (2) keep preamble 7 and append
+  the range to `Hello`/`Welcome` (one-time flag-day, decode errors on
+  plain-7 nodes); (3) preamble 8 for the extended handshake (flag-day,
+  and 8 would not be the first gated bump). **Chosen: (1)**, no flag-day;
+  plain-7 peers are treated as speaking 7 only and simply hold the
+  upgrade.
+- **F-B, how the target is announced.** Options: (1) a new message type
+  plus the target in `Hello`/`Welcome`; (2) only in `Hello`/`Welcome`;
+  (3) a field on the heartbeat. **Chosen: (3)** (the recommendation was
+  1): the target is announced as a heartbeat field, sent only on
+  extended-handshake connections (plain-7 peers cannot decode it).
+  Rebuilt nodes that lost their `Meta` keys adopt the target from peers'
+  heartbeats. As built, the target travels in a separate appended
+  `HeartbeatExt {seq, up, target}` message rather than a field on the
+  plain `Heartbeat` (so plain encodings stay unchanged and F-F is not
+  needed for it); Claude explicitly confirmed this at 13:59 after being
+  told it differs from "a field on the heartbeat": keep `HeartbeatExt`.
+- **F-C, how connections switch, bulk lane included.** Options: (1) drop
+  the main connection and its bulk lane and redial at the new version;
+  (2) switch in-band after both lanes acknowledge. **Chosen: (2)** (the
+  recommendation was 1). Shape choices inside the in-band switch go back
+  to Claude before they are built.
+- **F-C shape, the in-band switch protocol** (13:59). Options: (1) a
+  one-way `Switch {v}` marker per lane per direction, no tie-break;
+  (2) prepare/ready/commit led by the dialer; (3) acknowledge on both
+  lanes, then close and redial at the target. **Chosen: (1)**, the
+  recommendation: each side sends `Switch {v}` on each lane as its last
+  frame at the old version and writes at `v` after it; readers change
+  decoding on reading it; the session counts as switched once all four
+  markers (two lanes, both directions) are sent and received;
+  messages that exist only at the new version wait until then; both
+  sides starting at once needs no tie-break; a lane dropping mid-switch
+  drops the session, which reconnects at the target.
+- **F-D2, an extended-handshake peer whose max is below the target**
+  (its range is only known from `HelloExt`, so it cannot be turned away
+  at the preamble). Options: (1) `Reject` after `HelloExt` with a new
+  appended reason `ProtocolBelowTarget {target}`; (2) close without a
+  reason; (3) accept it at its version. **Chosen: (1)**, the
+  recommendation; the peer shows `rejected` with that reason.
+- **F-D2 edge case, a dialled node that cannot speak the dialler's
+  target** (15:05). As built first, it answered `WelcomeExt` and then
+  dropped the connection, so only it logged a reason and the dialler saw
+  a closed connection. **Chosen by Claude:** it answers
+  `Reject {ProtocolBelowTarget {target}}` (the dialler's target) instead
+  of `WelcomeExt`, so both sides see the reason.
+- **F-D, a node that cannot speak the target.** Options: (1) turn it
+  away at the preamble with today's version mismatch and a clear log;
+  (2) a new reject reason; (3) accept it at its version. **Chosen: (1)**,
+  with a clear log naming the node and the target.
+- **F-E, a `max_protocol` cap below an already-persisted target at
+  start.** Options: (1) refuse to start with a clear error; (2) warn and
+  ignore the cap; (3) start but stay isolated. **Chosen: (1).**
+- **F-G, voters.** Options: (1) full participants (advertise, and may be
+  the first to persist and announce the target); (2) advertise only.
+  **Chosen: (1).**
+- **F-F, how old message shapes are encoded** (mirror types or the
+  trailing-byte trick). **Deferred** to the protocol 8 change, leaning
+  mirror types.
+
+**Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
+merged): F-A, F-B (`HeartbeatExt`), F-C with the marker shape, F-D,
+F-D2, F-E, F-G. F-F waits for protocol 8.
+
+## 2026-12-07 — Network: automatic protocol upgrade once every node supports it (#33)
+
+**Issue:** [#33](https://github.com/oliverclaude/syncfs/issues/33). Today
+the preamble carries one protocol number and both sides must match it
+exactly; a mismatch closes the connection. The issue asks that new code
+can keep speaking the older protocol until the cluster moves on, so that
+binaries can be rolled out first.
+
+**Options recorded** (investigation of 2026-12-07, `/workspace/issue33`):
+baseline 6 (gate the three #2 shapes), baseline 7 (build the mechanism,
+gate the next bump), or a hybrid; advertisement by preamble only, by a
+min/max(/active) range in an extended handshake, by a list, by a
+capability bitset, or in the `software` string; per-node switch with a
+per-connection minimum, a cluster-wide target requested on one node, the
+operator switching every node, or agreement through the lock quorum;
+rollback one-way, a downgrade command with a drain check, or automatic
+fallback; persistence in a `Meta` key, a file in `state_dir`, or a
+config option; trigger by a CLI subcommand to the daemon, a `.syncfs`
+control file, a config option with reload, or a signal.
+
+**Choice.** All chosen by Claude on 2026-12-07:
+
+1. The upgrade happens automatically once all nodes support a newer
+   version. There is no manual trigger command (no CLI subcommand, no
+   control channel).
+2. Baseline 7: build the mechanism now; protocol 8 will be the first
+   gated bump. The #2 shapes (`BlockDone.gone`, `Remove.last_link`,
+   `Entry::Sideline`) are not gated.
+3. Nodes advertise a min/max/active version range in an extended
+   handshake (follows from the automatic upgrade).
+4. "All nodes" is every node in the configured cluster, voters included,
+   even ones that are down: each must have advertised support before the
+   switch.
+5. Agreement: the first node to see full support persists the new target
+   and announces it to its peers.
+6. A config setting caps the version, holding the automatic upgrade so a
+   rollout can be tested and rolled back first.
+7. Rollback: one-way after the switch for now. A binary downgrade after
+   the switch is unsupported (to be documented). A downgrade command is a
+   later follow-up.
+8. The active/target version is stored as a `Meta` key in `store.redb`.
+
+**Status:** decided, implemented on branch `bug/grokbot/#33` (not yet
+merged).
+
 ## 2026-12-05 — Replication: namespace turn is released on panic between prepare and confirm (#2)
 
 **Issue:** [#2](https://github.com/oliverclaude/syncfs/issues/2). Follows
