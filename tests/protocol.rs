@@ -1054,3 +1054,60 @@ fn a_node_refuses_to_start_past_the_protocol_it_speaks() {
         "{err}"
     );
 }
+
+/// Like `start`, with this node pinned at `pin` by an offline downgrade
+/// (#39).
+fn start_pinned(cfg: &Config, own: Range, target: u16, pin: u16) -> Network {
+    fake_8();
+    let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
+    let mut a = Agreement::new(cfg.node_id, &ids, own, target);
+    a.restore_pin(pin);
+    let agreement = Arc::new(Mutex::new(a));
+    Network::start_with(
+        cfg,
+        0,
+        Some(ProtocolStore {
+            agreement,
+            flusher: None,
+        }),
+    )
+    .unwrap()
+}
+
+/// #39: a node pinned at 7 by a downgrade advertises nothing newer, so a
+/// cluster whose builds all speak 8 stays at 7.
+#[test]
+fn a_pinned_node_holds_the_cluster_at_its_pin() {
+    let m = members(3);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 8, 7), 7, None);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 8, 7), 7, None);
+    let n3 = start_pinned(&config(3, &m, m[2].1), range(7, 8, 7), 7, 7);
+    for n in [&n1, &n2, &n3] {
+        assert!(n.wait_until(WAIT, |s| s.reachable == 3));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for n in [&n1, &n2, &n3] {
+        assert_eq!(n.protocol_target(), 7);
+    }
+    assert_eq!(peer_of(&n1, 3).protocol, Some(range(7, 7, 7)));
+    for n in [n1, n2, n3] {
+        n.shutdown();
+    }
+}
+
+/// #39 (every node must be downgraded): a node still at target 8 is
+/// turned away by a node pinned at 7, which stays at 7.
+#[test]
+fn a_node_that_was_not_downgraded_is_turned_away_by_a_pinned_node() {
+    let m = members(2);
+    let n2 = start_pinned(&config(2, &m, m[1].1), range(7, 8, 7), 7, 7);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 8, 8), 8, None);
+    assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
+    let err = peer_of(&n1, 2).last_error.unwrap();
+    assert!(err.contains("ProtocolBelowTarget"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(n2.protocol_target(), 7);
+    assert_ne!(n2.snapshot().state_of(1), Some(PeerState::Up));
+    n1.shutdown();
+    n2.shutdown();
+}
