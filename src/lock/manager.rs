@@ -160,6 +160,10 @@ pub struct Acquired {
     /// lock): the caller must check freshness, then call
     /// [`LockManager::ready`] (other references wait until then).
     pub new_session: bool,
+    /// The handoff went ahead without some previous holders' entries
+    /// (nobody connected had them): the namespace here may lack their
+    /// changes under this key.
+    pub handoff_gap: bool,
 }
 
 struct Held {
@@ -208,6 +212,9 @@ struct Counters {
     /// Acquired, but given back: the previous holders' changes did not
     /// arrive within `freshness_timeout` (`EBUSY`).
     handoff_refused: u64,
+    /// A create, link or rename refused (`EBUSY`) because its lock's
+    /// handoff went ahead without the previous holders' changes (#42).
+    handoff_gap_refused: u64,
     retries: u64,
     renewed: u64,
     lapsed: u64,
@@ -434,6 +441,11 @@ impl LockManager {
 
     /// The new session on `key` is set up (its freshness check is done):
     /// other references to it no longer wait.
+    /// Counts a create, link or rename refused after a handoff gap.
+    pub fn count_gap_refused(&self) {
+        lock(&self.inner.st).counters.handoff_gap_refused += 1;
+    }
+
     pub fn ready(&self, key: &Key) {
         let mut st = lock(&self.inner.st);
         if let Some(h) = st.held.get_mut(key) {
@@ -1005,6 +1017,7 @@ impl Inner {
                         known: h.known.clone(),
                         version: h.version,
                         new_session,
+                        handoff_gap: false,
                     });
                 }
                 if let (Some(f), v) = (h.file, h.version) {
@@ -1037,6 +1050,7 @@ impl Inner {
                     known: known.clone(),
                     version: *announced,
                     new_session: reuse.is_none(),
+                    handoff_gap: false,
                 };
                 let h = st.held.entry(key.clone()).or_insert(Held {
                     ballot,
@@ -1086,6 +1100,7 @@ impl Inner {
             };
             if let Applied::Without(origins) = &applied {
                 audit::fallback(self.s.me, key, origins);
+                acquired.handoff_gap = true;
             }
             if applied == Applied::TimedOut {
                 // Acting on a namespace without the previous holder's

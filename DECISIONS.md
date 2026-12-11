@@ -18,6 +18,32 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-11 — Lock handoff: creates and renames during a handoff gap (#42)
+
+**Issue:** [#42](https://github.com/oliverclaude/syncfs/issues/42). The
+partition+kill soak (seed 0x3) lost 4 committed changes on every node.
+Cause: in a non-transitive partition (link 2-3 cut, both reaching node 1,
+which had not caught up yet), nodes 2 and 3 took locks without each
+other's journal entries (the documented handoff gap), and a peer's
+rename applied later replaced or moved the files made meanwhile, with no
+conflict copy.
+
+**#42 option C (EBUSY during a handoff gap), chosen by Claude
+2026-12-11** (21:34 SAST): when a lock's handoff went ahead without the
+previous holders' entries, a create (file, directory, symlink, special
+file), hard link or rename under that lock fails with `EBUSY`. Every
+acquisition checks again, so this lasts until the missing entries are
+applied here. Writes to existing files, unlinks and rmdirs are unchanged.
+Decided, not yet merged.
+
+Rejected (with the tradeoffs noted when the options were offered):
+
+- A: Rename entries carry the replaced destination's FileId so the
+  receiver keeps a conflict copy: needs a wire format change.
+- B: wait for a relay that can still reach the previous holder: only
+  makes the gap rarer, a dead holder still loses data.
+- D: excuse these losses in the soak checker: the data is really lost.
+
 ## 2026-12-11 — Tests: flaky unlink-of-a-replaced-file test (#48)
 
 **Issue:** [#48](https://github.com/oliverclaude/syncfs/issues/48). The
