@@ -34,6 +34,19 @@ measured and the last 60 lines of each node log. The bounds and the
 product are unchanged. Not yet merged (PR for #46); what to do about the
 wait itself is decided after the next failure shows the cause.
 
+## 2026-12-11 — Tests: flaky sideline-rename test (#45)
+
+**Issue:** [#45](https://github.com/oliverclaude/syncfs/issues/45). The
+test `apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name` failed
+now and then because the apply wakes the placement loop, which moves the
+loser back to the live path `f` when `f` is free (by design). Options
+recorded: put a newer winner at `f` in the test setup; a `cfg(test)`
+switch that pauses the placement loop; loosen the assertions.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): put a newer winner at `f`
+in the test setup. Test only; no change to product behaviour. Not yet
+merged (PR for #45).
+
 ## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
 
 **Issue:** [#39](https://github.com/oliverclaude/syncfs/issues/39), the

@@ -476,6 +476,21 @@ mod tests {
         std::fs::read(a.backing.path().join("c/f1")).ok()
     }
 
+    /// Waits for the background repair to leave the holder's bytes at the
+    /// path. The file is created before its bytes are written, so waiting
+    /// for it to exist is not enough.
+    fn wait_for_holder_bytes(a: &Node) {
+        let t = Instant::now();
+        while a_file(a).as_deref() != Some(&b"holder bytes\n"[..]) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the background repair did not fetch the file: {:?}",
+                a_file(a)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// 0x4 r1 shape: local record seq 1 node 3 at the missing c/f1,
     /// committed seq 4 node 2 held by node 2: fetched.
     #[test]
@@ -631,15 +646,7 @@ mod tests {
         let id = FileId([0x67; 16]);
         shape(&a, &b, id, v(1, 3), v(4, 2));
         committed(&a, id, v(4, 2));
-        let t = Instant::now();
-        while a_file(&a).is_none() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the background repair did not fetch the file"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(a_file(&a).as_deref(), Some(&b"holder bytes\n"[..]));
+        wait_for_holder_bytes(&a);
     }
 
     /// The background loop repairs the 0x2 r3 shape (equal version).
@@ -649,14 +656,6 @@ mod tests {
         let id = FileId([0x6c; 16]);
         shape(&a, &b, id, v(8, 1), v(8, 1));
         committed(&a, id, v(8, 1));
-        let t = Instant::now();
-        while a_file(&a).is_none() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "the background repair did not fetch the file"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(a_file(&a).as_deref(), Some(&b"holder bytes\n"[..]));
+        wait_for_holder_bytes(&a);
     }
 }
