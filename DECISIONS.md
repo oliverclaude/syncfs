@@ -54,14 +54,34 @@ and documented (D7).
 that, a node that was not downgraded would still start new connections
 at its higher target (a connection starts at the newer of the two
 targets); with it, such a node is turned away with `ProtocolBelowTarget`.
+Claude confirmed this call at 11:31 SAST on 2026-12-11.
 
-**Still open** (asked of Claude before it is built): how the operator
-clears the pin, and what a restart does while the setting is still in
-the configuration after a downgrade.
+**Forks on the settings, chosen by Claude** (2026-12-11 11:31 SAST):
 
-**Status:** decided, partly implemented on branch `bug/grokbot/#39` (not
-yet merged): the pin and the downgrade rule. The setting is not built
-yet.
+- **Clearing the pin.** Options: a separate start setting
+  `protocol_unpin`; removing `protocol_downgrade_to` clears it; an
+  offline CLI tool. **Chosen: the separate start setting
+  `protocol_unpin`.**
+- **A restart while `protocol_downgrade_to` is still set.** Options: do
+  nothing if already at that version and pinned; apply it again at every
+  start; refuse to start until it is removed. **Chosen: applied again at
+  every start.** So an unpin followed by a restart with the downgrade
+  setting still present pins the node again; the README says so.
+
+**Further implementation calls** (not design choices): if
+`protocol_downgrade_to` and `protocol_unpin` are set together, the
+configuration is refused with an error naming both settings.
+Re-applying uses the checks of the downgrade rule, and a failure refuses
+the start with the reason. Both settings are fixed for the life of the
+process, like `max_protocol`. A `protocol_downgrade_to` below the oldest
+version this build speaks is a configuration error, as for
+`max_protocol`; one above `max_protocol` is refused by the downgrade
+rule. The settings are available in YAML and as `-o` options, without
+CLI flags. `protocol_unpin` clears the pin on every start while it is
+set, and deletes the `protocol.pin` key.
+
+**Status:** decided, implemented on branch `bug/grokbot/#39` (not yet
+merged).
 
 ## 2026-12-07 — Network: protocol upgrade details (#33)
 

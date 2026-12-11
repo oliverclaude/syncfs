@@ -155,6 +155,8 @@ syncfs --mode daemon --node-id 3 --print-config
 | `log_level`          | `log_level=LEVEL`             | `--log-level LEVEL`      | `info` (`debug` if debug is on) |
 | `foreground`         | `foreground`                  | `-f`, `--foreground`     | `false` (`true` if debug is on) |
 | `max_protocol`       | `max_protocol=N`              | `--max-protocol N`       | none (the newest this build speaks) |
+| `protocol_downgrade_to` | `protocol_downgrade_to=N`  | none                     | none (no downgrade) |
+| `protocol_unpin`     | `protocol_unpin[=BOOL]`       | none                     | `false` |
 
 Booleans in `-o` accept `flag`, `flag=true|false|yes|no|on|off|1|0`, and
 `noflag` to turn a flag off. A `peers` list given via `-o` or the CLI
@@ -257,7 +259,7 @@ the config file with the options in effect.
 |----------|-----------|
 | `log_level`, `lock_wait`, `freshness_timeout` | applied at once |
 | `lock_lease_timeout`, `heartbeat_interval` | applied at once, with a warning: every node relies on them, so change them to the same value on all nodes (and in the config file or fstab, or a restart brings the old value back). Until all agree, a voter refuses lock requests and renewals asking for a longer lease than its own, and nodes with different heartbeats may call each other down. Lowering the lease is safe in any order |
-| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
+| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`, `protocol_downgrade_to`, `protocol_unpin`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
 
 All or nothing: if any refused setting differs, the daemon logs an error
 naming each one and changes nothing; otherwise it logs every change (`old
@@ -492,19 +494,34 @@ speak it. There is no manual trigger.
   the peer shows as `rejected`. A node whose store holds a target its
   build (or `max_protocol`) cannot speak refuses to start with an error
   naming the target.
-- **One way, except for a pin.** The automatic upgrade never lowers the
-  target. Running an older binary after the cluster has switched is not
-  supported. An offline downgrade (issue #39, in progress: the setting
-  that starts it is not built yet) lowers the target on a stopped node to
-  a version every configured node, voters included, has advertised, and
-  pins it there (Meta key `protocol.pin`). A pinned node advertises
-  nothing newer than its pin, so the cluster does not upgrade past it and
-  a higher announced target is not adopted. Every configured node must be
-  downgraded: a node still at the higher target is turned away with
-  `ProtocolBelowTarget`. There is no drain check, so an older binary on a
-  store written at the higher version is still unsupported. A node whose
-  pin its build cannot speak, or whose target is past its pin, refuses to
-  start.
+- **One way, except for an offline downgrade.** The automatic upgrade
+  never lowers the target. Running an older binary after the cluster has
+  switched is not supported. To go back (issue #39), stop every
+  configured node, voters included, and start each one with
+  `protocol_downgrade_to=N` (YAML or `-o`; there is no flag). At start,
+  before networking, the node lowers its target to `N` and pins it there
+  (Meta key `protocol.pin`). `N` must be a version every configured node
+  has advertised and speaks; otherwise, or if `N` is above the target or
+  above `max_protocol`, the node refuses to start with the reason and
+  leaves its store unchanged.
+- **The pin.** A pinned node advertises nothing newer than its pin, so
+  the cluster does not upgrade past it and a higher announced target is
+  not adopted. A node that was not downgraded is turned away with
+  `ProtocolBelowTarget`. A node whose pin its build cannot speak, or
+  whose target is past its pin, refuses to start. There is no drain
+  check, so an older binary on a store written at the higher version is
+  still unsupported.
+- **Clearing the pin.** Start the node once with `protocol_unpin=true`;
+  the pin is removed and the target stays where it is. Then remove the
+  setting again.
+- **The downgrade setting is applied again at every start while it is
+  set.** If `protocol_downgrade_to` is still set after an unpin, the next
+  start pins the node again. So remove `protocol_downgrade_to` from the
+  configuration (on every node) once the downgrade is done, and in any
+  case before clearing the pin. The two settings cannot be set together:
+  the configuration is refused with an error naming both. Both settings
+  are fixed for the life of the process, like `max_protocol`: a reload
+  that changes them is refused.
 - **Framing per version.** `wire::Dialect` frames messages at one
   version; protocol 7 is plain postcard. Until a build speaks 8 there is
   nothing to switch to in practice; `tests/protocol.rs` defines a fake 8
