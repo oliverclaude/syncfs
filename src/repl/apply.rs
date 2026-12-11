@@ -1177,15 +1177,23 @@ mod tests {
     }
 
     /// A peer applying the journaled sideline Rename must move the same
-    /// FileId to the FileId conflict name (issue #2).
+    /// FileId to the FileId conflict name (issue #2). The winner `y` holds
+    /// the live path `f` here, as it does once its Create has arrived: with
+    /// `f` free, the placement loop (woken by the apply) would move the
+    /// loser straight back to it, which made this test flaky (issue #45).
+    /// The loser is still indexed at its own path, so the apply follows
+    /// its FileId to the conflict name.
     #[test]
     fn apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name() {
         let h = start();
-        let x = FileId([0xa1; 16]);
-        std::fs::write(h.backing.path().join("f"), b"loser\n").unwrap();
+        let (x, y) = (FileId([0xa1; 16]), FileId([0xa2; 16]));
+        std::fs::write(h.backing.path().join("f"), b"winner\n").unwrap();
+        std::fs::write(h.backing.path().join("loser"), b"loser\n").unwrap();
         {
             let mut st = h.repl.state();
-            st.index.insert(b"f", x);
+            st.index.insert(b"f", y);
+            st.index.take_version(y, ver_at(1, 3, 3), &[]);
+            st.index.insert(b"loser", x);
             st.index.take_version(x, ver_at(1, 1, 1), &[]);
         }
         let name = conflict(b"f", x);
@@ -1211,9 +1219,14 @@ mod tests {
             .unwrap(),
             b"loser\n"
         );
-        assert!(!h.backing.path().join("f").exists());
+        assert!(!h.backing.path().join("loser").exists());
+        assert_eq!(
+            std::fs::read(h.backing.path().join("f")).unwrap(),
+            b"winner\n"
+        );
         let st = h.repl.state();
-        assert_eq!(st.index.get(b"f"), None);
+        assert_eq!(st.index.get(b"loser"), None);
+        assert_eq!(st.index.get(b"f"), Some(y));
         assert_eq!(st.index.get(&name), Some(x));
     }
 
