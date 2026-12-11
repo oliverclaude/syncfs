@@ -2204,6 +2204,104 @@ fn removes_leave_tombstones() {
     in_sync(&c, 2);
 }
 
+/// Contents of the regular files under `root` (skipping `.syncfs`), by path.
+fn contents(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().display().to_string();
+            if rel == ".syncfs" {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(d) = std::fs::read(&p) {
+                out.insert(rel, String::from_utf8_lossy(&d).into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// A lock cluster (mounts 1 and 2, daemon 3) whose node 2 holds peer
+/// journal entries unapplied while the returned gate file exists.
+fn gap_cluster() -> (Cluster, PathBuf) {
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let gate = c.node(2).dir.join("hold-apply");
+    c.node(2).stop();
+    c.node(2)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    c.node(2).start();
+    c.converge("node 2 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    (c, gate)
+}
+
+/// Issue #42 (soak 0x3, `f3`): node 1 renames `f` onto `g` and dies before
+/// node 2 applies it; node 2's lock on `g` goes ahead without node 1's
+/// entries (handoff gap). A create of `g` then fails with EBUSY, or node
+/// 1's rename would later replace the new file with no conflict copy. The
+/// refusal lasts until the entries arrive.
+#[test]
+fn handoff_gap_create_at_a_peers_rename_target_is_not_lost() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster();
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    // Node 2 receives node 1's rename but does not apply it; node 1 dies.
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).kill();
+    let create = |name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(m2.join(name))
+    };
+    // EBUSY, possibly after a wait while node 1's session is still up.
+    let r = create("g");
+    assert_eq!(errno(r), Some(libc::EBUSY));
+    assert!(!c.node(2).backing().join("g").exists());
+    assert!(c.node(2).backing().join("f").exists(), "rename still held");
+    // A rename onto the same name is refused too.
+    std::fs::write(m2.join("h"), b"h\n").unwrap();
+    let r = std::fs::rename(m2.join("h"), m2.join("g"));
+    assert_eq!(errno(r), Some(libc::EBUSY));
+    // Every acquisition checks again: still refused.
+    assert_eq!(errno(create("g")), Some(libc::EBUSY));
+    let l = c.node(2).status("locks").unwrap();
+    assert_eq!(l["counters"]["handoff_gap_refused"], 3, "{l:#}");
+
+    // Once node 2 applies node 1's rename, `g` is node 1's file and
+    // writes to it go through.
+    std::fs::remove_file(&gate).unwrap();
+    eventually("node 2 applied the rename", || {
+        std::fs::read(c.node(2).backing().join("g"))
+    });
+    std::fs::write(m2.join("g"), b"written after\n").unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        let t = contents(&c.node(n).backing());
+        assert_eq!(
+            t.get("g").map(String::as_str),
+            Some("written after\n"),
+            "node {n}: {t:?}"
+        );
+        assert_eq!(
+            t.get("h").map(String::as_str),
+            Some("h\n"),
+            "node {n}: {t:?}"
+        );
+        assert!(!t.contains_key("f"), "node {n}: {t:?}");
+    }
+}
+
 /// A node that restarts takes changes only once it has caught up with its
 /// peers: its mkdir of a directory a peer made meanwhile fails with EEXIST
 /// instead of racing the peer's entry.
