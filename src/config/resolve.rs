@@ -133,6 +133,11 @@ pub struct Config {
     /// the newest this build speaks. A lower value holds the automatic
     /// protocol upgrade of the whole cluster.
     pub max_protocol: Option<u16>,
+    /// Offline protocol downgrade, applied at every start while set
+    /// (issue #39): lower the target to this version and pin it.
+    pub protocol_downgrade_to: Option<u16>,
+    /// Clear the pin an offline downgrade set (issue #39), at start.
+    pub protocol_unpin: bool,
 }
 
 impl Config {
@@ -201,6 +206,10 @@ pub enum ValidationError {
     BadBlockSize(ByteSize),
     #[error("allow_other and allow_root cannot both be set")]
     AllowOtherAndRoot,
+    #[error("protocol_downgrade_to and protocol_unpin cannot both be set: remove one of them")]
+    DowngradeAndUnpin,
+    #[error("protocol_downgrade_to {0} is older than the oldest protocol this build speaks ({1})")]
+    ProtocolDowngradeTooOld(u16, u16),
     #[error("max_protocol {0} is older than the oldest protocol this build speaks ({1})")]
     MaxProtocolTooOld(u16, u16),
 }
@@ -338,6 +347,15 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
         }
     }
 
+    if p.protocol_downgrade_to.is_some() && p.protocol_unpin == Some(true) {
+        errors.push(ValidationError::DowngradeAndUnpin);
+    }
+    if let Some(v) = p.protocol_downgrade_to {
+        if v < MIN_SUPPORTED {
+            errors.push(ValidationError::ProtocolDowngradeTooOld(v, MIN_SUPPORTED));
+        }
+    }
+
     if !errors.is_empty() {
         return Err(ValidationErrors(errors));
     }
@@ -362,6 +380,8 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
             log_level,
             foreground,
             max_protocol,
+            protocol_downgrade_to: p.protocol_downgrade_to,
+            protocol_unpin: p.protocol_unpin.unwrap_or(false),
         },
         warnings,
     })

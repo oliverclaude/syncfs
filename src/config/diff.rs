@@ -208,6 +208,8 @@ mod tests {
             "allow_root",
             "foreground",
             "max_protocol",
+            "protocol_downgrade_to",
+            "protocol_unpin",
         ];
         let live = ["lock_wait", "freshness_timeout", "log_level"];
         let cluster = ["lock_lease_timeout", "heartbeat_interval"];

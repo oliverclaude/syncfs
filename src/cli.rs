@@ -155,6 +155,8 @@ impl Cli {
                 log_level: self.log_level,
                 foreground: flag(self.foreground),
                 max_protocol: self.max_protocol,
+                // YAML and -o only (issue #39).
+                ..Default::default()
             },
             cli_config_file: abs(&self.config),
             mount_options: self.options.clone(),

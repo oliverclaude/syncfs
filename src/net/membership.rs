@@ -121,10 +121,47 @@ impl ProtocolStore {
     pub fn open(flusher: &Arc<Flusher>, cfg: &Config) -> anyhow::Result<ProtocolStore> {
         let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
         let agreement = protocol::persisted(flusher, cfg.node_id, &ids, cfg.max_protocol)?;
+        // The offline downgrade and the unpin (issue #39), before the
+        // start-up check and before networking.
+        let store = || cfg.state_dir.join("store.redb").display().to_string();
+        if cfg.protocol_unpin {
+            let cleared = lock(&agreement).unpin();
+            flusher.flush_now()?;
+            if cleared {
+                log::warn!(
+                    "protocol: protocol_unpin cleared the pin (Meta key protocol.pin); if \
+                     protocol_downgrade_to is set again later, or on another node, the pin returns"
+                );
+            }
+        }
+        if let Some(to) = cfg.protocol_downgrade_to {
+            let result = lock(&agreement).downgrade(to);
+            match result {
+                Ok(lowered) => {
+                    flusher.flush_now()?;
+                    log::warn!(
+                        "protocol: protocol_downgrade_to={to}: {} and pinned at {to}; this is \
+                         applied again at every start while the setting is set",
+                        if lowered {
+                            format!("target lowered to {to}")
+                        } else {
+                            format!("target already {to}")
+                        }
+                    );
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "refusing to start: protocol_downgrade_to={to}: {e} (the target is \
+                         persisted in {})",
+                        store()
+                    ))
+                }
+            }
+        }
         protocol::check_startup(&lock(&agreement)).map_err(|e| {
             anyhow::anyhow!(
                 "refusing to start: {e} (the target is persisted in {})",
-                cfg.state_dir.join("store.redb").display()
+                store()
             )
         })?;
         Ok(ProtocolStore {
@@ -653,6 +690,7 @@ impl Network {
                 "protocol": {
                     "own": sh.advertised(),
                     "target": sh.target(),
+                    "pin": lock(&sh.protocol).pin(),
                     "announced": sh.announced.load(Ordering::SeqCst),
                     "heard": lock(&sh.protocol).heard().clone(),
                 },
@@ -932,16 +970,21 @@ impl Shared {
     /// this node speaks it (a rebuilt node that lost its target, or one
     /// that was down when the target moved).
     fn adopt(&self, from: NodeId, target: u16) {
-        let (raised, max) = {
+        let (raised, max, pin) = {
             let mut a = lock(&self.protocol);
             if target <= a.target() {
                 return;
             }
-            (a.raise(target), a.own().max)
+            (a.raise(target), a.own().max, a.pin())
         };
         if raised {
             log::info!("protocol: adopting the cluster's target {target} announced by node {from}");
             self.announce(target);
+        } else if let Some(pin) = pin.filter(|p| target > *p) {
+            self.warn_limited(format!(
+                "protocol: node {from} announces the cluster's target {target}, but this node \
+                 is pinned at {pin} by a downgrade"
+            ));
         } else {
             self.warn_limited(format!(
                 "protocol: node {from} announces the cluster's target {target}, but this node \
