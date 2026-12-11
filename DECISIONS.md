@@ -42,6 +42,35 @@ in the Rename arm. Before the backing rename, if the FileId has no
 record and the source path is unindexed and exists, it is bound to that
 path, as the Attr and Remove arms bind. Not yet merged (PR for #48).
 
+## 2026-12-11 — Tests: diagnostics for the flaky reconnect wait test (#46)
+
+**Issue:** [#46](https://github.com/oliverclaude/syncfs/issues/46). The
+test `reconnect_waits_are_short` failed once in CI with a write over its
+500 ms limit; it was not reproduced locally (0 of 350 runs under CPU and
+IO load) and the failed log was lost to the rerun. Options recorded: add
+diagnostics first; change the rejoin gate so a scheduling stall is not
+taken for a pause, or cap its wait; raise the 500 ms bound; leave it and
+rerun.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): add diagnostics first. On
+a failure the test prints which check was over its limit, every time
+measured and the last 60 lines of each node log. The bounds and the
+product are unchanged. Not yet merged (PR for #46); what to do about the
+wait itself is decided after the next failure shows the cause.
+
+## 2026-12-11 — Tests: flaky sideline-rename test (#45)
+
+**Issue:** [#45](https://github.com/oliverclaude/syncfs/issues/45). The
+test `apply_of_a_sideline_rename_moves_the_loser_to_the_fileid_name` failed
+now and then because the apply wakes the placement loop, which moves the
+loser back to the live path `f` when `f` is free (by design). Options
+recorded: put a newer winner at `f` in the test setup; a `cfg(test)`
+switch that pauses the placement loop; loosen the assertions.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): put a newer winner at `f`
+in the test setup. Test only; no change to product behaviour. Not yet
+merged (PR for #45).
+
 ## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
 
 **Issue:** [#39](https://github.com/oliverclaude/syncfs/issues/39), the
