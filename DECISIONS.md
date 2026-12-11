@@ -18,6 +18,19 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-11 — Tests: flaky unlink-of-a-replaced-file test (#48)
+
+**Issue:** [#48](https://github.com/oliverclaude/syncfs/issues/48). The
+cluster test `locks_unlink_of_a_file_replaced_while_waiting_removes_the_new_file`
+failed now and then, and not because of test timing: a debug-log trace
+of real failures showed node 1 keeping `f` while node 2 had nothing.
+Options recorded: trace it fully and build a deterministic repro first,
+then fix; fix it on the unlink side; fix it on the apply side.
+
+**Chosen by Claude** (2026-12-11 18:01 SAST): deterministic repro first,
+then fix. The repro is a unit test on the branch; the fix is chosen
+after it. Decided, not yet implemented.
+
 ## 2026-12-11 — Network: offline protocol downgrade with a pin (#39)
 
 **Issue:** [#39](https://github.com/oliverclaude/syncfs/issues/39), the
