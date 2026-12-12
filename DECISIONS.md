@@ -50,6 +50,16 @@ Choices (12 Dec 05:21 SAST unless noted):
 - **Late directory create vs a file at the path (either way round),
   chosen by Claude** (08:56 SAST): sideline the loser as a conflict copy
   (not refuse and log).
+- **Xattr changes on a protocol 7 cluster: (c), chosen by Claude**
+  (09:46 SAST): refuse xattr changes until the whole cluster is on
+  protocol 8; from then on xattr entries carry a version (09:27 b). None
+  of #40's protocol 7 encoding work. Decided, not yet implemented (the
+  refusal's errno is an open question).
+- **Directory versions: (b), chosen by Claude** (09:46 SAST): a local
+  version bump on each directory attribute change (one above the current
+  version, this node, this disk), used only for late detection and W1,
+  with no voter changes. Rejected: (a) full lock and voter versions for
+  directories.
 - **Dir vs file, the losing directory's later entries: (b), chosen by
   Claude** (09:27 SAST): keep W1, and redirect the other node's later
   entries under the losing directory's old path to its conflict name,
@@ -64,8 +74,7 @@ Choices (12 Dec 05:21 SAST unless noted):
 - **Directory conflict copy after a late attribute change: (ii), chosen
   by Claude** (09:27 SAST): an empty directory at the conflict name that
   carries the losing attributes. Rejected: (i) the newer attributes win
-  with no copy; (iii) copy the whole subtree. Decided, not yet
-  implemented: directories have no versions yet (open question).
+  with no copy; (iii) copy the whole subtree.
 - **Attribute change counts as a write, chosen by Claude** (09:02 SAST):
   a change to mode, owner, times or xattrs of a file or directory gets
   the same late-entry check, W1 winner, conflict-copy handling and

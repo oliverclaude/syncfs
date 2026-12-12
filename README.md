@@ -960,6 +960,10 @@ created, giving two files at one path). So:
     remover takes the newer copy back;
   - late data and attribute changes keep both versions through the
     lineage check (see [Lineage and conflict copies](#lineage-and-conflict-copies));
+  - an attribute change counts as a write. A directory gets a local
+    version (one above its own) on each attribute change; of two late
+    changes to one directory the newer stays on it and the other's
+    attributes are kept on an empty directory at a conflict name;
   - an exchange (`RENAME_EXCHANGE`) never drops a file, so a late one is
     applied as it is.
 - A create that finds the name taken in the meantime (a peer's create
