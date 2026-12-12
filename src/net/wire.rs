@@ -29,7 +29,7 @@ use super::protocol::Range;
 use crate::config::NodeId;
 
 pub const MAGIC: [u8; 6] = *b"SYNCFS";
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// The preamble of the plain handshake (`Hello`/`Welcome`), which plain
 /// protocol 7 builds speak. Stays 7 when the data protocol moves on.
 pub const PLAIN_PREAMBLE: u16 = 7;
@@ -141,6 +141,62 @@ pub trait Dialect: Send + Sync {
     fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError>;
 }
 
+thread_local! {
+    /// Set while a message is written or read at protocol 7 (see
+    /// [`xattr_version`]).
+    static AT_7: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The protocol 7 shape of [`Entry::Xattr`] (issue #54): no version. At 7
+/// the field is written as a unit (no bytes) and read back as `None`;
+/// everywhere else (protocol 8, the journal on disk) as an
+/// `Option<Version>`.
+mod xattr_version {
+    use super::{Version, AT_7};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<Version>, s: S) -> Result<S::Ok, S::Error> {
+        if AT_7.with(|a| a.get()) {
+            s.serialize_unit()
+        } else {
+            v.serialize(s)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Version>, D::Error> {
+        if AT_7.with(|a| a.get()) {
+            <()>::deserialize(d)?;
+            Ok(None)
+        } else {
+            Option::<Version>::deserialize(d)
+        }
+    }
+}
+
+/// Runs `f` with messages written and read at protocol 7.
+fn at_7<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AT_7.with(|a| a.set(self.0));
+        }
+    }
+    let _reset = Reset(AT_7.with(|a| a.replace(true)));
+    f()
+}
+
+/// Protocol 7: plain postcard with the protocol 7 shape of `Xattr`.
+struct Plain7;
+
+impl Dialect for Plain7 {
+    fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8> {
+        at_7(|| postcard::to_extend(msg, out).expect("serializing to a Vec cannot fail"))
+    }
+    fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError> {
+        at_7(|| decode_payload(payload))
+    }
+}
+
 struct Plain;
 
 impl Dialect for Plain {
@@ -160,6 +216,9 @@ pub fn dialect(v: u16) -> Option<&'static dyn Dialect> {
     if v == PROTOCOL_VERSION {
         return Some(&Plain);
     }
+    if v == 7 {
+        return Some(&Plain7);
+    }
     TEST_DIALECTS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -174,7 +233,7 @@ pub fn dialect(v: u16) -> Option<&'static dyn Dialect> {
 #[doc(hidden)]
 pub fn define_test_dialect(v: u16, d: &'static dyn Dialect) {
     let mut l = TEST_DIALECTS.write().unwrap_or_else(|e| e.into_inner());
-    if v != PROTOCOL_VERSION && !l.iter().any(|(w, _)| *w == v) {
+    if v != PROTOCOL_VERSION && v != 7 && !l.iter().any(|(w, _)| *w == v) {
         l.push((v, d));
     }
 }
@@ -815,6 +874,12 @@ pub enum Entry {
         path: Vec<u8>,
         name: Vec<u8>,
         value: Option<Vec<u8>>,
+        /// The version of the file the change belongs to (protocol 8,
+        /// issue #54): late detection and the winner, as for a write.
+        /// Absent on protocol 7 connections and in journal records written
+        /// before it existed (`None`: applied as before).
+        #[serde(with = "xattr_version")]
+        version: Option<Version>,
     },
     /// Contents changed: pull the dirty blocks from the origin.
     Data {
@@ -910,6 +975,50 @@ pub struct HeartbeatExt {
 
 #[cfg(test)]
 mod tests {
+    /// Issue #54: on protocol 7 an `Xattr` goes without its version, as a
+    /// protocol 7 build reads it (the same bytes as the old shape: the
+    /// version is the entry's last field and the message's); it reads back
+    /// with no version. On 8 the version goes along.
+    #[test]
+    fn xattr_has_its_protocol_7_shape_on_7() {
+        let v = Version {
+            seq: 3,
+            node: 1,
+            disk: 9,
+        };
+        let msg = |version| Message::JournalEntry {
+            origin: 1,
+            seq: 2,
+            deps: vec![(2, 1)],
+            entry: Entry::Xattr {
+                id: FileId([4; 16]),
+                path: b"f".to_vec(),
+                name: b"user.k".to_vec(),
+                value: Some(b"v".to_vec()),
+                version,
+            },
+        };
+        let mut at7 = Vec::new();
+        write_frame_at(&mut at7, &msg(Some(v)), 7).unwrap();
+        // The old shape: the 8 layout of a versionless entry lacks one
+        // byte (`None`) at the end.
+        let none8 = encode(&msg(None));
+        let mut old = none8[..none8.len() - 1].to_vec();
+        let len = (old.len() - 4) as u32;
+        old[..4].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(at7, old);
+        assert_eq!(
+            read_frame_at(&mut &at7[..], MAX_FRAME_LEN, 7).unwrap(),
+            msg(None)
+        );
+        let mut at8 = Vec::new();
+        write_frame_at(&mut at8, &msg(Some(v)), 8).unwrap();
+        assert_eq!(
+            read_frame_at(&mut &at8[..], MAX_FRAME_LEN, 8).unwrap(),
+            msg(Some(v))
+        );
+    }
+
     use super::*;
     use proptest::prelude::*;
 
