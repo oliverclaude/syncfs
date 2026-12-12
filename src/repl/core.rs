@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::config::{Config, LiveDuration, NodeId};
 use crate::fs::{AttrChange, Mutation};
 use crate::lock::LockManager;
-use crate::net::wire::{Entry, FileId, Message, NodeKind, Version};
+use crate::net::wire::{Entry, FileId, Message, ModeOwner, NodeKind, Version};
 use crate::net::Network;
 
 use super::backing::{attrs_of, Backing};
@@ -1113,6 +1113,10 @@ impl Repl {
                             s.dir_changes_changed = true;
                         }
                         let lineage = s.index.lineage(&id);
+                        // A directory's entry carries its whole set of
+                        // extended attributes (issue #54).
+                        let xattrs = (super::backing::kind_of(&stat) == NodeKind::Dir)
+                            .then(|| self.backing.xattrs(&path).unwrap_or_default());
                         self.append(
                             &mut s,
                             Entry::Attr {
@@ -1121,6 +1125,7 @@ impl Repl {
                                 version,
                                 attrs: attrs_of(&stat),
                                 lineage,
+                                xattrs,
                             },
                         );
                     }
@@ -1146,9 +1151,16 @@ impl Repl {
             Mutation::Xattr { node, name, .. } => {
                 let path = path_bytes(&node.path()?);
                 let value = node.xattr(name)?;
-                let dir = node
+                let dir_stat = node
                     .stat()
-                    .is_ok_and(|st| super::backing::kind_of(&st) == NodeKind::Dir);
+                    .ok()
+                    .filter(|st| super::backing::kind_of(st) == NodeKind::Dir);
+                let dir = dir_stat.is_some();
+                let mode_owner = dir_stat.map(|st| ModeOwner {
+                    mode: st.st_mode & 0o7777,
+                    uid: st.st_uid,
+                    gid: st.st_gid,
+                });
                 let mut s = self.state();
                 let id = s.index.id_at(&path);
                 // An xattr change is a write (issue #54): it carries the
@@ -1183,6 +1195,7 @@ impl Repl {
                         name: name.as_bytes().to_vec(),
                         value,
                         version,
+                        mode_owner,
                     },
                 );
             }
@@ -1217,6 +1230,7 @@ impl Repl {
                 version: sess.version,
                 attrs,
                 lineage,
+                xattrs: None,
             }
         })
     }

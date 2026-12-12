@@ -152,6 +152,7 @@ impl Repl {
                     name: xname,
                     value: Some(value),
                     version: Some(version),
+                    mode_owner: None,
                 },
             );
         }

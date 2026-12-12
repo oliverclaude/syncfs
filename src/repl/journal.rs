@@ -23,13 +23,13 @@ pub struct Record {
 }
 
 impl Record {
-    /// Decodes a stored record. A `Remove` stored before it had
-    /// `last_link` (the entry is the record's last field, the flag the
-    /// entry's last) lacks the trailing byte: it decodes as not known to
-    /// be the last link, so peers remove only its path, as before.
-    ///
-    /// An `Xattr` stored before it had `version` (issue #54, the same
-    /// trailing position) decodes with no version, applied as before.
+    /// Decodes a stored record. Entries gained last fields over time (the
+    /// entry is the record's last field): a `Remove` stored before it had
+    /// `last_link` lacks the trailing byte and decodes as not known to be
+    /// the last link, so peers remove only its path, as before. In issue
+    /// #54 `Attr` gained `xattrs` and `Xattr` gained `version` and
+    /// `mode_owner`; a record without them decodes with `None`, applied
+    /// as before.
     pub fn decode(v: &[u8]) -> std::io::Result<Record> {
         Self::decode_old(v).map(|(r, _)| r)
     }
@@ -40,22 +40,28 @@ impl Record {
         match decode::<Record>(v) {
             Ok(r) => Ok((r, false)),
             Err(e) => {
-                let mut old = v.to_vec();
-                old.push(0);
-                match decode::<Record>(&old) {
-                    Ok(r)
-                        if matches!(
-                            r.entry,
-                            Entry::Remove {
-                                last_link: false,
-                                ..
-                            } | Entry::Xattr { version: None, .. }
-                        ) =>
-                    {
-                        Ok((r, true))
+                // Each missing trailing field is a `None`: one 0 byte.
+                for missing in 1..=2 {
+                    let mut old = v.to_vec();
+                    old.resize(v.len() + missing, 0);
+                    let Ok(r) = decode::<Record>(&old) else {
+                        continue;
+                    };
+                    let migrated = match &r.entry {
+                        Entry::Remove { last_link, .. } => missing == 1 && !last_link,
+                        Entry::Attr { xattrs, .. } => missing == 1 && xattrs.is_none(),
+                        Entry::Xattr {
+                            version,
+                            mode_owner,
+                            ..
+                        } => mode_owner.is_none() && (missing == 2) == version.is_none(),
+                        _ => false,
+                    };
+                    if migrated {
+                        return Ok((r, true));
                     }
-                    _ => Err(e),
                 }
+                Err(e)
             }
         }
     }
@@ -440,6 +446,79 @@ mod tests {
                 name: b"user.k".to_vec(),
                 value: Some(b"v".to_vec()),
                 version: None,
+                mode_owner: None,
+            },
+        };
+        let mut j =
+            Journal::load([2], vec![(5u64.to_be_bytes().to_vec(), old)], None, &[]).unwrap();
+        assert_eq!(
+            j.entries().find(|(s, _)| *s == 5).map(|(_, r)| r),
+            Some(&want)
+        );
+        let (ops, _) = j.take_changed();
+        let rewritten = ops
+            .iter()
+            .find(|(t, k, _)| *t == Table::Journal && k.as_slice() == 5u64.to_be_bytes())
+            .and_then(|(_, _, v)| v.clone())
+            .expect("the old record is written again");
+        assert_eq!(decode::<Record>(&rewritten).unwrap(), want);
+    }
+
+    /// Issue #54: an `Attr` stored before it had `xattrs` is read (none)
+    /// and written again in the current layout.
+    #[test]
+    fn an_old_attr_record_is_read_and_migrated() {
+        use crate::net::wire::{Attrs, Version};
+        #[derive(Serialize)]
+        enum OldEntry {
+            _Create,
+            _Link,
+            _Remove,
+            _Rename,
+            Attr {
+                id: FileId,
+                path: Vec<u8>,
+                version: Version,
+                attrs: Attrs,
+                lineage: Vec<Version>,
+            },
+        }
+        #[derive(Serialize)]
+        struct OldRecord {
+            deps: Vec<(NodeId, u64)>,
+            entry: OldEntry,
+        }
+        let version = Version {
+            seq: 3,
+            node: 2,
+            disk: 5,
+        };
+        let attrs = Attrs {
+            mode: 0o750,
+            uid: 1,
+            gid: 2,
+            mtime: (3, 4),
+            atime: (5, 6),
+        };
+        let old = encode(&OldRecord {
+            deps: vec![(2, 7)],
+            entry: OldEntry::Attr {
+                id: FileId([9; 16]),
+                path: b"d".to_vec(),
+                version,
+                attrs,
+                lineage: vec![version],
+            },
+        });
+        let want = Record {
+            deps: vec![(2, 7)],
+            entry: Entry::Attr {
+                id: FileId([9; 16]),
+                path: b"d".to_vec(),
+                version,
+                attrs,
+                lineage: vec![version],
+                xattrs: None,
             },
         };
         let mut j =

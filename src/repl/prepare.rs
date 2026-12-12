@@ -499,6 +499,7 @@ impl Repl {
                 version,
                 attrs: attrs_of(&stat),
                 lineage,
+                xattrs: None,
             },
         );
         drop(st);

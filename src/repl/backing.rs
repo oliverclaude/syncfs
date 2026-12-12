@@ -352,6 +352,28 @@ impl Backing {
         self.set_attrs_at(&d, n, kind_of(&st), a)
     }
 
+    /// Sets only the mode and owner of `path`, leaving its times.
+    pub fn set_mode_owner(&self, path: &[u8], m: &crate::net::wire::ModeOwner) -> io::Result<()> {
+        let mut a = attrs_of(&self.stat(path)?);
+        a.mode = m.mode;
+        a.uid = m.uid;
+        a.gid = m.gid;
+        self.set_attrs(path, &a)
+    }
+
+    /// Makes the extended attributes of `path` exactly `set`.
+    pub fn replace_xattrs(&self, path: &[u8], set: &[(Vec<u8>, Vec<u8>)]) -> io::Result<()> {
+        for (name, _) in self.xattrs(path)? {
+            if !set.iter().any(|(n, _)| *n == name) {
+                self.set_xattr(path, &name, None)?;
+            }
+        }
+        for (name, value) in set {
+            self.set_xattr(path, name, Some(value))?;
+        }
+        Ok(())
+    }
+
     /// An O_PATH descriptor of the file itself and its `/proc` path, for
     /// xattr calls; None for a symlink (user xattrs are not allowed on
     /// those).

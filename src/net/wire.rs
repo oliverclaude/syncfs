@@ -143,19 +143,21 @@ pub trait Dialect: Send + Sync {
 
 thread_local! {
     /// Set while a message is written or read at protocol 7 (see
-    /// [`xattr_version`]).
+    /// [`last_at_7`]).
     static AT_7: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The protocol 7 shape of [`Entry::Xattr`] (issue #54): no version. At 7
-/// the field is written as a unit (no bytes) and read back as `None`;
-/// everywhere else (protocol 8, the journal on disk) as an
-/// `Option<Version>`.
-mod xattr_version {
-    use super::{Version, AT_7};
+/// The protocol 7 shape of the entries extended in issue #54
+/// ([`Entry::Attr::xattrs`], [`Entry::Xattr::version`] and
+/// [`Entry::Xattr::mode_owner`]): each is the entry's last field (in
+/// order), and at 7 it is written as a unit (no bytes) and read back as
+/// `None`, so the bytes are the old shape's. Everywhere else (protocol 8,
+/// the journal on disk) it is an `Option`.
+mod last_at_7 {
+    use super::AT_7;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    pub fn serialize<S: Serializer>(v: &Option<Version>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer, T: Serialize>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
         if AT_7.with(|a| a.get()) {
             s.serialize_unit()
         } else {
@@ -163,12 +165,14 @@ mod xattr_version {
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Version>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
         if AT_7.with(|a| a.get()) {
             <()>::deserialize(d)?;
             Ok(None)
         } else {
-            Option::<Version>::deserialize(d)
+            Option::<T>::deserialize(d)
         }
     }
 }
@@ -771,6 +775,15 @@ pub struct Attrs {
     pub atime: (i64, u32),
 }
 
+/// A directory's mode, owner and group (issue #54).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct ModeOwner {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub enum NodeKind {
@@ -868,6 +881,13 @@ pub enum Entry {
         attrs: Attrs,
         /// Earlier versions of the origin's copy (oldest first).
         lineage: Vec<Version>,
+        /// A directory's complete set of extended attributes after the
+        /// change (protocol 8, issue #54); applying it replaces the
+        /// directory's set. `None` for other files, on protocol 7 and in
+        /// older journal records (the extended attributes are left as
+        /// they are).
+        #[serde(with = "last_at_7")]
+        xattrs: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     },
     Xattr {
         id: FileId,
@@ -878,8 +898,14 @@ pub enum Entry {
         /// issue #54): late detection and the winner, as for a write.
         /// Absent on protocol 7 connections and in journal records written
         /// before it existed (`None`: applied as before).
-        #[serde(with = "xattr_version")]
+        #[serde(with = "last_at_7")]
         version: Option<Version>,
+        /// A directory's mode and owner after the change (protocol 8,
+        /// issue #54), so the directory's state converges whichever of
+        /// two late changes wins. Not its times. `None` for files, on
+        /// protocol 7 and in older journal records.
+        #[serde(with = "last_at_7")]
+        mode_owner: Option<ModeOwner>,
     },
     /// Contents changed: pull the dirty blocks from the origin.
     Data {
@@ -986,7 +1012,12 @@ mod tests {
             node: 1,
             disk: 9,
         };
-        let msg = |version| Message::JournalEntry {
+        let mo = ModeOwner {
+            mode: 0o700,
+            uid: 1,
+            gid: 2,
+        };
+        let msg = |version, mode_owner| Message::JournalEntry {
             origin: 1,
             seq: 2,
             deps: vec![(2, 1)],
@@ -996,12 +1027,62 @@ mod tests {
                 name: b"user.k".to_vec(),
                 value: Some(b"v".to_vec()),
                 version,
+                mode_owner,
             },
         };
         let mut at7 = Vec::new();
-        write_frame_at(&mut at7, &msg(Some(v)), 7).unwrap();
-        // The old shape: the 8 layout of a versionless entry lacks one
-        // byte (`None`) at the end.
+        write_frame_at(&mut at7, &msg(Some(v), Some(mo)), 7).unwrap();
+        // The old shape: the 8 layout of an entry without either lacks two
+        // bytes (`None`, `None`) at the end.
+        let none8 = encode(&msg(None, None));
+        let mut old = none8[..none8.len() - 2].to_vec();
+        let len = (old.len() - 4) as u32;
+        old[..4].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(at7, old);
+        assert_eq!(
+            read_frame_at(&mut &at7[..], MAX_FRAME_LEN, 7).unwrap(),
+            msg(None, None)
+        );
+        let mut at8 = Vec::new();
+        write_frame_at(&mut at8, &msg(Some(v), Some(mo)), 8).unwrap();
+        assert_eq!(
+            read_frame_at(&mut &at8[..], MAX_FRAME_LEN, 8).unwrap(),
+            msg(Some(v), Some(mo))
+        );
+    }
+
+    /// Issue #54: on protocol 7 an `Attr` goes without its `xattrs`, the
+    /// old shape (the field is the entry's last and the message's); it
+    /// reads back with none. On 8 a directory's xattrs go along.
+    #[test]
+    fn attr_has_its_protocol_7_shape_on_7() {
+        let v = Version {
+            seq: 3,
+            node: 1,
+            disk: 9,
+        };
+        let msg = |xattrs| Message::JournalEntry {
+            origin: 1,
+            seq: 2,
+            deps: vec![(2, 1)],
+            entry: Entry::Attr {
+                id: FileId([4; 16]),
+                path: b"d".to_vec(),
+                version: v,
+                attrs: Attrs {
+                    mode: 0o700,
+                    uid: 1,
+                    gid: 2,
+                    mtime: (3, 4),
+                    atime: (5, 6),
+                },
+                lineage: vec![v],
+                xattrs,
+            },
+        };
+        let set = Some(vec![(b"user.k".to_vec(), b"v".to_vec())]);
+        let mut at7 = Vec::new();
+        write_frame_at(&mut at7, &msg(set.clone()), 7).unwrap();
         let none8 = encode(&msg(None));
         let mut old = none8[..none8.len() - 1].to_vec();
         let len = (old.len() - 4) as u32;
@@ -1012,10 +1093,10 @@ mod tests {
             msg(None)
         );
         let mut at8 = Vec::new();
-        write_frame_at(&mut at8, &msg(Some(v)), 8).unwrap();
+        write_frame_at(&mut at8, &msg(set.clone()), 8).unwrap();
         assert_eq!(
             read_frame_at(&mut &at8[..], MAX_FRAME_LEN, 8).unwrap(),
-            msg(Some(v))
+            msg(set)
         );
     }
 

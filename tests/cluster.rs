@@ -3608,36 +3608,33 @@ fn late_xattr_on_a_written_file_keeps_both() {
     }
 }
 
-/// Issue #54: node 1's late xattr on directory `d` meets node 2's xattr
-/// on it: the newer change (node 2's, same seq, higher node) stays on
-/// `d`, and an empty conflict directory carries the losing xattr
-/// (Claude, 2026-12-12 15:45).
-#[test]
-fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
-    require_fuse!();
+/// Node 1 does `one` to directory `d` and stops before node 2 applies it;
+/// node 2 does `two` to `d`. Then they meet. Returns, for each node, `d`
+/// and its conflict directories as (is `d`, mode, `user.k`, entries),
+/// sorted (issue #54).
+fn late_dir(
+    one: impl Fn(&std::path::Path),
+    two: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> [Vec<(bool, u32, Option<Vec<u8>>, usize)>; 2] {
+    use std::os::unix::fs::PermissionsExt;
     let (mut c, gate) = gap_cluster("2s");
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
     std::fs::create_dir(m1.join("d")).unwrap();
     eventually("d on node 2", || {
         std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
     });
-    let set = |p: std::path::PathBuf, v: &'static [u8]| {
-        rustix::fs::setxattr(p, "user.k", v, rustix::fs::XattrFlags::empty())
-    };
     std::fs::write(&gate, b"1").unwrap();
-    set(m1.join("d"), b"one").unwrap();
+    one(&m1.join("d"));
     std::thread::sleep(Duration::from_millis(300));
     c.node(1).stop();
-    eventually("setxattr d on node 2", || {
-        set(m2.join("d"), b"two").map_err(Into::into)
-    });
+    eventually("node 2's change to d", || two(&m2.join("d")));
     std::fs::remove_file(&gate).unwrap();
     c.node(1).start();
     c.converge("node 1 back");
     wait_same_tree(&c, 1, 2);
-    for n in [1u16, 2] {
+    [1u16, 2].map(|n| {
         let root = c.nodes[n as usize - 1].backing();
-        let mut got: Vec<(bool, Option<Vec<u8>>, usize)> = std::fs::read_dir(&root)
+        let mut got: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .flatten()
             .filter(|e| {
@@ -3650,20 +3647,74 @@ fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
                 let v = rustix::fs::lgetxattr(e.path(), "user.k", &mut b)
                     .ok()
                     .map(|l| b[..l].to_vec());
+                let mode = std::fs::metadata(e.path()).unwrap().permissions().mode() & 0o777;
                 let kids = std::fs::read_dir(e.path()).unwrap().count();
-                (e.file_name() == "d", v, kids)
+                (e.file_name() == "d", mode, v, kids)
             })
             .collect();
         got.sort();
-        assert_eq!(
-            got,
-            [
-                (false, Some(b"one".to_vec()), 0),
-                (true, Some(b"two".to_vec()), 0)
-            ],
-            "node {n}"
-        );
-    }
+        got
+    })
+}
+
+fn set_k(p: &std::path::Path, v: &[u8]) -> rustix::io::Result<()> {
+    rustix::fs::setxattr(p, "user.k", v, rustix::fs::XattrFlags::empty())
+}
+
+fn chmod(p: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+}
+
+/// Issue #54: node 1's late xattr on directory `d` meets node 2's xattr
+/// on it: the newer change (node 2's, same seq, higher node) stays on
+/// `d`, and an empty conflict directory carries the losing xattr
+/// (Claude, 2026-12-12 15:45).
+#[test]
+fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
+    require_fuse!();
+    let got = late_dir(
+        |d| set_k(d, b"one").unwrap(),
+        |d| set_k(d, b"two").map_err(Into::into),
+    );
+    let want = vec![
+        (false, 0o755, Some(b"one".to_vec()), 0),
+        (true, 0o755, Some(b"two".to_vec()), 0),
+    ];
+    assert_eq!(got, [want.clone(), want]);
+}
+
+/// Issue #54: node 1's late chmod of `d` meets node 2's xattr on it.
+/// Node 2's wins; the directory ends with node 2's xattr and mode (the
+/// xattr entry carries the mode), and node 1's chmod is kept on an empty
+/// conflict directory (Claude, 2026-12-12 16:13).
+#[test]
+fn late_dir_chmod_meets_an_xattr_change() {
+    require_fuse!();
+    let got = late_dir(
+        |d| chmod(d, 0o700).unwrap(),
+        |d| set_k(d, b"two").map_err(Into::into),
+    );
+    let want = vec![
+        (false, 0o700, None, 0),
+        (true, 0o755, Some(b"two".to_vec()), 0),
+    ];
+    assert_eq!(got, [want.clone(), want]);
+}
+
+/// Issue #54: node 1's late xattr on `d` meets node 2's chmod of it.
+/// Node 2's wins; the directory ends with node 2's mode and without the
+/// xattr (the attribute entry carries the full xattr set), and node 1's
+/// xattr is kept on an empty conflict directory (Claude, 2026-12-12 16:13).
+#[test]
+fn late_dir_xattr_meets_a_chmod() {
+    require_fuse!();
+    let got = late_dir(|d| set_k(d, b"one").unwrap(), |d| chmod(d, 0o750));
+    let want = vec![
+        (false, 0o755, Some(b"one".to_vec()), 0),
+        (true, 0o750, None, 0),
+    ];
+    assert_eq!(got, [want.clone(), want]);
 }
 
 /// Issue #54: while the cluster is not on protocol 8 (a node is capped at
