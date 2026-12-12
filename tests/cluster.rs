@@ -3608,12 +3608,12 @@ fn late_xattr_on_a_written_file_keeps_both() {
     }
 }
 
-/// (is `d`, mode, `user.k`, entries).
-type DirState = (bool, u32, Option<Vec<u8>>, usize);
+/// (is `d`, mode, `user.k`, `user.j`, entries).
+type DirState = (bool, u32, Option<Vec<u8>>, Option<Vec<u8>>, usize);
 
-/// Node 1 does `one` to directory `d` and stops before node 2 applies it;
-/// node 2 does `two` to `d`. Then they meet. Returns, for each node, `d`
-/// and its conflict directories as (is `d`, mode, `user.k`, entries),
+/// Node 1 does `one` to directory `d` (which has `user.j` set before) and
+/// stops before node 2 applies it; node 2 does `two` to `d`. Then they
+/// meet. Returns, for each node, `d` and its conflict directories,
 /// sorted (issue #54).
 fn late_dir(
     one: impl Fn(&std::path::Path),
@@ -3625,6 +3625,19 @@ fn late_dir(
     std::fs::create_dir(m1.join("d")).unwrap();
     eventually("d on node 2", || {
         std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
+    });
+    rustix::fs::setxattr(
+        m1.join("d"),
+        "user.j",
+        b"base",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    eventually("user.j on node 2", || {
+        let mut b = [0u8; 8];
+        rustix::fs::getxattr(c.node(2).backing().join("d"), "user.j", &mut b)
+            .map(|_| ())
+            .map_err(Into::into)
     });
     std::fs::write(&gate, b"1").unwrap();
     one(&m1.join("d"));
@@ -3646,13 +3659,21 @@ fn late_dir(
             })
             .map(|e| {
                 assert!(e.path().is_dir(), "node {n}: {:?}", e.path());
-                let mut b = [0u8; 16];
-                let v = rustix::fs::lgetxattr(e.path(), "user.k", &mut b)
-                    .ok()
-                    .map(|l| b[..l].to_vec());
+                let get = |name| {
+                    let mut b = [0u8; 16];
+                    rustix::fs::lgetxattr(e.path(), name, &mut b)
+                        .ok()
+                        .map(|l| b[..l].to_vec())
+                };
                 let mode = std::fs::metadata(e.path()).unwrap().permissions().mode() & 0o777;
                 let kids = std::fs::read_dir(e.path()).unwrap().count();
-                (e.file_name() == "d", mode, v, kids)
+                (
+                    e.file_name() == "d",
+                    mode,
+                    get("user.k"),
+                    get("user.j"),
+                    kids,
+                )
             })
             .collect();
         got.sort();
@@ -3681,8 +3702,14 @@ fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
         |d| set_k(d, b"two").map_err(Into::into),
     );
     let want = vec![
-        (false, 0o755, Some(b"one".to_vec()), 0),
-        (true, 0o755, Some(b"two".to_vec()), 0),
+        (false, 0o755, Some(b"one".to_vec()), None, 0),
+        (
+            true,
+            0o755,
+            Some(b"two".to_vec()),
+            Some(b"base".to_vec()),
+            0,
+        ),
     ];
     assert_eq!(got, [want.clone(), want]);
 }
@@ -3699,8 +3726,14 @@ fn late_dir_chmod_meets_an_xattr_change() {
         |d| set_k(d, b"two").map_err(Into::into),
     );
     let want = vec![
-        (false, 0o700, None, 0),
-        (true, 0o755, Some(b"two".to_vec()), 0),
+        (false, 0o700, None, Some(b"base".to_vec()), 0),
+        (
+            true,
+            0o755,
+            Some(b"two".to_vec()),
+            Some(b"base".to_vec()),
+            0,
+        ),
     ];
     assert_eq!(got, [want.clone(), want]);
 }
@@ -3714,8 +3747,8 @@ fn late_dir_xattr_meets_a_chmod() {
     require_fuse!();
     let got = late_dir(|d| set_k(d, b"one").unwrap(), |d| chmod(d, 0o750));
     let want = vec![
-        (false, 0o755, Some(b"one".to_vec()), 0),
-        (true, 0o750, None, 0),
+        (false, 0o755, Some(b"one".to_vec()), None, 0),
+        (true, 0o750, None, Some(b"base".to_vec()), 0),
     ];
     assert_eq!(got, [want.clone(), want]);
 }
