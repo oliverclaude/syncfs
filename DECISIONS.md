@@ -31,6 +31,30 @@ evicting the dead node.
 
 Choices (12 Dec 05:21 SAST unless noted):
 
+- **Shape of (1): format A, chosen by Claude** (16:16 SAST): `Attr` and
+  `Xattr` each get an optional last field, written as a unit (no bytes)
+  on protocol 7 connections and read back as `None`, with journal
+  records on disk migrated. A directory's `Attr` carries its full set of
+  extended attributes (`xattrs`; applying it replaces the directory's
+  set); a directory's `Xattr` carries its mode, uid and gid
+  (`mode_owner`), **not its times** (the times option, "yes", was
+  rejected). Rejected: B (`Xattr` only, one entry per xattr, `Attr`'s
+  shape unchanged); C (a new directory snapshot entry type). This
+  extends the 14:13 mechanism (the 7 encoding of `Xattr`) to `Attr` by
+  Claude's choice; it bears on #40. Protocol 8 is not in `main` yet, so
+  no protocol 9 is needed. Not chosen by Claude (mechanics): the
+  conflict directory keeps the loser as its entry would: an attribute
+  change keeps its attributes and its whole xattr set; an xattr change
+  keeps that xattr with the directory's mode and owner (no times). Each
+  node keeps its directory's last change kind (`dir_changes`, kept from
+  15:45) so the node whose own change lost builds the copy its peers
+  build from the entry.
+- **Directory entries carry both kinds of change: option (1), chosen by
+  Claude** (16:13 SAST), for a late directory attribute change meeting a
+  late xattr change to the same directory (either way round): the
+  entries carry both, so the directory itself converges on every node.
+  Rejected: (2) only the conflict copy agrees; (3) document it as a known
+  gap.
 - **Late xattr change on a directory: (a), chosen by Claude** (15:45
   SAST): when a late xattr change on a directory loses under W1 (version,
   file id), an empty conflict directory carries the losing xattr, as for
@@ -39,7 +63,9 @@ Choices (12 Dec 05:21 SAST unless noted):
   (applied as before).
   Not chosen by Claude (mechanics): each node keeps, per directory, its
   last attribute or xattr change (store Meta key `dir_changes`), so the
-  node whose own change lost knows what the conflict directory carries.
+  node whose own change lost knows what the conflict directory carries
+  (still needed after 16:16: the peers build the copy from the entry, so
+  the loser's node must build the same one).
 - **1A, chosen by Claude:** detect late entries with the journal `deps`
   vector plus a per-file stamp (the last entry that changed the file
   here), persisted. No wire change, no protocol bump.
@@ -65,7 +91,8 @@ Choices (12 Dec 05:21 SAST unless noted):
   version and are applied as before. This takes #40's mirror-types idea
   for this one entry only; no other #40 work. Rejected: (b) all of #40
   now; (c) strip pre-upgrade Xattr entries in the migration; (d) hold all
-  Xattr entries until the cluster is on 8.
+  Xattr entries until the cluster is on 8. (16:16: the same mechanism
+  now also covers `Attr`, see below.)
 - **Refused xattr errno: (a) ENOTSUP, chosen by Claude** (10:10 SAST),
   while the cluster is not on 8. Rejected: (b) EBUSY; (c) EROFS.
 - **Xattr entry shape, chosen by Claude** (10:10 SAST): the version goes
@@ -105,10 +132,8 @@ Choices (12 Dec 05:21 SAST unless noted):
   It replaces the 08:56 answer "late xattr change: whole-file conflict
   copy (c)". Implemented for files (data, mode, owner, times, xattrs)
   and for directory mode, owner and times; a late xattr change to a
-  directory whose other change was also an xattr change: see 15:45 (a).
-  A late directory xattr change that meets a late directory attribute
-  change (or the other way round) can still leave the nodes different
-  (open, see the #54 pull request).
+  directory: see 15:45 (a); a late directory xattr change against a late
+  directory attribute change (either way round): see 16:13 (1).
 
 Not chosen by Claude, forced by the code: the index's old-record read
 chain gets one more step (`FileRecV1`, the record before the stamp), as

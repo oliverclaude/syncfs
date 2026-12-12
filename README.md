@@ -441,11 +441,13 @@ logged at warn level at most once a minute.
 ### Protocol versions and upgrades
 
 Each build speaks a range of protocol versions (today 7 to 8; protocol 8
-is the first that is negotiated). Protocol 8 adds a version to `Xattr`
-journal entries (issue #54); on a connection running 7 an `Xattr` goes in
-its protocol 7 shape (no version, applied as before), and journal records
-written before the version existed are read without one and written
-again in the new layout. Until the cluster's target is 8, xattr changes
+is the first that is negotiated). Protocol 8 adds a version and, for a
+directory, its mode and owner to `Xattr` journal entries, and a
+directory's set of extended attributes to `Attr` entries (issue #54); on a
+connection running 7 both go in their protocol 7 shape (without these,
+applied as before). Journal records written
+before these fields existed are read without them and written again in
+the new layout. Until the cluster's target is 8, xattr changes
 fail with `ENOTSUP`. The cluster runs at one target
 version and moves to a newer one by itself once every configured node can
 speak it. There is no manual trigger.
@@ -973,8 +975,13 @@ created, giving two files at one path). So:
   - an attribute change counts as a write. A directory gets a local
     version (one above its own) on each attribute or xattr change; of two
     late changes to one directory the newer stays on it and the other is
-    kept on an empty directory at a conflict name: the losing attributes,
-    or, when the losing change was an xattr change, the losing xattr;
+    kept on an empty directory at a conflict name: an attribute change
+    keeps its attributes and extended attributes, an xattr change its
+    xattr with the directory's mode and owner. A directory's attribute
+    entry carries its whole set of extended attributes (applying it
+    replaces the directory's set) and its xattr entry the mode and owner
+    (not the times), so the directory itself ends the same on every node
+    whichever kind of change wins (protocol 8; on 7 they go without);
   - an exchange (`RENAME_EXCHANGE`) never drops a file, so a late one is
     applied as it is.
 - A create that finds the name taken in the meantime (a peer's create
