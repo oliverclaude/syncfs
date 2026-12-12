@@ -281,8 +281,21 @@ impl Repl {
                 let Some(src) = self.local_path(Some(*id), existing) else {
                     return Err(skip(io::Error::from(io::ErrorKind::NotFound)));
                 };
-                if self.state().index.get(path) == Some(*id) {
+                let here = self.state().index.get(path);
+                if here == Some(*id) {
                     return Ok(false);
+                }
+                let mut path = path.as_slice();
+                let lost_to;
+                if let Some(k) = here.filter(|k| self.unseen(origin, *k)) {
+                    // Issue #54: a late link onto another file: keep both.
+                    if self.incoming_wins(*id, k) {
+                        self.sideline_as_conflict(k, path)
+                            .map_err(ApplyError::Retry)?;
+                    } else {
+                        lost_to = super::conflict::fileid_conflict_name(path, *id);
+                        path = &lost_to;
+                    }
                 }
                 self.backing.link(&src, path).map_err(skip)?;
                 {

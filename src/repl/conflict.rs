@@ -223,14 +223,13 @@ impl Repl {
             }
             return Ok(name);
         }
-        let kind = self
-            .backing
-            .stat(path)
-            .ok()
-            .map(|st| super::backing::kind_of(&st));
-        if kind.is_some_and(|k| k != NodeKind::File) {
-            // A directory, symlink or special file (issue #54): move it,
-            // with what is under it.
+        let st = self.backing.stat(path).ok();
+        let kind = st.as_ref().map(super::backing::kind_of);
+        let linked = st.as_ref().is_some_and(|st| st.st_nlink > 1);
+        if kind.is_some_and(|k| k != NodeKind::File) || linked {
+            // A directory, symlink or special file, or a file with other
+            // hard links (issue #54): move it, with what is under it (a
+            // copy would split the links).
             self.backing.rename(path, &name, 0)?;
             self.invalidate_entry(path);
             self.invalidate_entry(&name);

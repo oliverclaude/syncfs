@@ -3440,3 +3440,17 @@ fn late_create_after_a_restart_keeps_both() {
         assert_eq!(kinds(&c, n, "g"), ["link:one", "link:two"], "node {n}");
     }
 }
+
+/// Issue #54: node 1's late hard link `g` to `f` meets node 2's new file
+/// `g`: both stay.
+#[test]
+fn late_link_at_a_taken_path_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::fs::hard_link(m.join("f"), m.join("g")).unwrap(),
+        |m| create_new(&m.join("g"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "g"), ["initial\n", "two\n"], "node {n}");
+    }
+}
