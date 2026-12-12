@@ -440,8 +440,13 @@ logged at warn level at most once a minute.
 
 ### Protocol versions and upgrades
 
-Each build speaks a range of protocol versions (today 7 to 7; protocol 8
-will be the first that is negotiated). The cluster runs at one target
+Each build speaks a range of protocol versions (today 7 to 8; protocol 8
+is the first that is negotiated). Protocol 8 adds a version to `Xattr`
+journal entries (issue #54); on a connection running 7 an `Xattr` goes in
+its protocol 7 shape (no version, applied as before), and journal records
+written before the version existed are read without one and written
+again in the new layout. Until the cluster's target is 8, xattr changes
+fail with `ENOTSUP`. The cluster runs at one target
 version and moves to a newer one by itself once every configured node can
 speak it. There is no manual trigger.
 
@@ -639,6 +644,7 @@ Consequences of path keys, by design:
 | Rename involving a path another node holds a lock on | `EBUSY` at once |
 | The previous holder's changes not applied here within `freshness_timeout` although it is reachable (see [Lock handoff](#lock-handoff)) | `EBUSY` |
 | Create, hard link or rename under a lock whose handoff went ahead without an unreachable previous holder's entries, before `handoff_gap_timeout` (default 30 s) has passed since that gap began (see [Lock handoff](#lock-handoff)) | `EBUSY` |
+| Xattr change (set or remove) while the cluster's protocol target is below 8 (a node still speaks only 7; see [Protocol versions and upgrades](#protocol-versions-and-upgrades)) | `ENOTSUP` |
 | Lease lapsed (quorum lost while holding) | writes try to re-acquire; `EROFS` if that fails |
 | Voters still in their start-up grace period (below), or not answering, until `lock_wait` | `EROFS` |
 
@@ -960,6 +966,10 @@ created, giving two files at one path). So:
     remover takes the newer copy back;
   - late data and attribute changes keep both versions through the
     lineage check (see [Lineage and conflict copies](#lineage-and-conflict-copies));
+  - an xattr change carries the version of the file it belongs to (on
+    protocol 8); a late one for a version the file here was written
+    without is not applied, and the conflict copy of that version keeps
+    it (conflict copies journal their xattrs);
   - an attribute change counts as a write. A directory gets a local
     version (one above its own) on each attribute change; of two late
     changes to one directory the newer stays on it and the other's

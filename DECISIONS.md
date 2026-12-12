@@ -50,11 +50,26 @@ Choices (12 Dec 05:21 SAST unless noted):
 - **Late directory create vs a file at the path (either way round),
   chosen by Claude** (08:56 SAST): sideline the loser as a conflict copy
   (not refuse and log).
+- **Protocol 7 encoding of Xattr: (a), chosen by Claude** (14:13 SAST):
+  on connections running protocol 7 an `Xattr` is sent without the
+  version (its old shape); on 8 with it. Entries received on 7 get no
+  version and are applied as before. This takes #40's mirror-types idea
+  for this one entry only; no other #40 work. Rejected: (b) all of #40
+  now; (c) strip pre-upgrade Xattr entries in the migration; (d) hold all
+  Xattr entries until the cluster is on 8.
+- **Refused xattr errno: (a) ENOTSUP, chosen by Claude** (10:10 SAST),
+  while the cluster is not on 8. Rejected: (b) EBUSY; (c) EROFS.
+- **Xattr entry shape, chosen by Claude** (10:10 SAST): the version goes
+  into the existing `Xattr` entry (its last field), with a migration for
+  journals on disk (old records read with no version and written again).
+  Rejected: a new versioned entry type.
+- Not chosen by Claude (mechanics he did not object to): "on 8" means
+  this node's saved protocol target is at least 8; the protocol tests'
+  fake 8 moved to 9.
 - **Xattr changes on a protocol 7 cluster: (c), chosen by Claude**
   (09:46 SAST): refuse xattr changes until the whole cluster is on
   protocol 8; from then on xattr entries carry a version (09:27 b). None
-  of #40's protocol 7 encoding work. Decided, not yet implemented (the
-  refusal's errno is an open question).
+  of #40's protocol 7 encoding work.
 - **Directory versions: (b), chosen by Claude** (09:46 SAST): a local
   version bump on each directory attribute change (one above the current
   version, this node, this disk), used only for late detection and W1,
@@ -69,8 +84,7 @@ Choices (12 Dec 05:21 SAST unless noted):
 - **Xattr version: (b), chosen by Claude** (09:27 SAST): add a version to
   the Xattr entry, a wire change with a protocol bump from 7 to 8 —
   Claude's chosen exception to 1A, for xattrs only. Rejected: (a) an
-  extra versioned Attr entry. Decided, not yet implemented: how mixed
-  7/8 clusters handle it is an open question (#54 report).
+  extra versioned Attr entry.
 - **Directory conflict copy after a late attribute change: (ii), chosen
   by Claude** (09:27 SAST): an empty directory at the conflict name that
   carries the losing attributes. Rejected: (i) the newer attributes win
@@ -80,8 +94,9 @@ Choices (12 Dec 05:21 SAST unless noted):
   the same late-entry check, W1 winner, conflict-copy handling and
   stamp/version bump as a data write, with no separate attribute path.
   It replaces the 08:56 answer "late xattr change: whole-file conflict
-  copy (c)". Decided, not yet implemented (see the open questions in the
-  #54 pull request).
+  copy (c)". Implemented for files (data, mode, owner, times, xattrs)
+  and for directory mode, owner and times; a late xattr change to a
+  directory is still applied as before (open, see the #54 pull request).
 
 Not chosen by Claude, forced by the code: the index's old-record read
 chain gets one more step (`FileRecV1`, the record before the stamp), as
