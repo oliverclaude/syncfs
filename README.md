@@ -951,7 +951,11 @@ created, giving two files at one path). So:
     then file id; an unversioned file loses to a written one) stays at the
     path and the other goes to `name.syncfs-conflict-<file id hex>`, the
     same name on every node. A directory, symlink or hard-linked file
-    moves there whole;
+    moves there whole. When another node's directory loses this way, that
+    node's later entries under the directory's old path (made before it
+    heard of the collision) apply under the conflict name instead, until
+    its own move of the directory arrives; this redirect is saved in the
+    store and survives a restart;
   - a late remove of a file changed here meanwhile is dropped, and the
     remover takes the newer copy back;
   - late data and attribute changes keep both versions through the

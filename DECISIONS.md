@@ -50,6 +50,22 @@ Choices (12 Dec 05:21 SAST unless noted):
 - **Late directory create vs a file at the path (either way round),
   chosen by Claude** (08:56 SAST): sideline the loser as a conflict copy
   (not refuse and log).
+- **Dir vs file, the losing directory's later entries: (b), chosen by
+  Claude** (09:27 SAST): keep W1, and redirect the other node's later
+  entries under the losing directory's old path to its conflict name,
+  with a new map saved in the store (Meta key `redirects`) that survives
+  restarts. Rejected: (a) a directory always wins against a file (departs
+  from W1); (c) entries carry their parent's id (a wire change).
+- **Xattr version: (b), chosen by Claude** (09:27 SAST): add a version to
+  the Xattr entry, a wire change with a protocol bump from 7 to 8 —
+  Claude's chosen exception to 1A, for xattrs only. Rejected: (a) an
+  extra versioned Attr entry. Decided, not yet implemented: how mixed
+  7/8 clusters handle it is an open question (#54 report).
+- **Directory conflict copy after a late attribute change: (ii), chosen
+  by Claude** (09:27 SAST): an empty directory at the conflict name that
+  carries the losing attributes. Rejected: (i) the newer attributes win
+  with no copy; (iii) copy the whole subtree. Decided, not yet
+  implemented: directories have no versions yet (open question).
 - **Attribute change counts as a write, chosen by Claude** (09:02 SAST):
   a change to mode, owner, times or xattrs of a file or directory gets
   the same late-entry check, W1 winner, conflict-copy handling and
