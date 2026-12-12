@@ -15,6 +15,25 @@ fn skip(e: io::Error) -> ApplyError {
 /// Ok(false): nothing to do (already there, or superseded).
 type Applied = Result<bool, ApplyError>;
 
+thread_local! {
+    /// The `deps` of the entry this thread is applying (issue #54).
+    static DEPS: std::cell::RefCell<Option<Vec<(NodeId, u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The file an entry changes, if it names one.
+pub(crate) fn entry_file(e: &Entry) -> Option<FileId> {
+    match e {
+        Entry::Create { id, .. }
+        | Entry::Link { id, .. }
+        | Entry::Attr { id, .. }
+        | Entry::Xattr { id, .. }
+        | Entry::Data { id, .. }
+        | Entry::Sideline { id, .. } => Some(*id),
+        Entry::Remove { id, .. } | Entry::Rename { id, .. } => *id,
+    }
+}
+
 impl Repl {
     /// Where `id` lives locally: its indexed path, or `hint` if that path
     /// is not taken by another file.
@@ -148,6 +167,56 @@ impl Repl {
         );
     }
 
+    /// [`Repl::apply`] of `origin`'s entry whose writer had applied
+    /// `deps` (origin, seq) when it made it: a collision with a local file
+    /// whose last change those deps lack is resolved as a conflict
+    /// (issue #54; see [`Repl::unseen`]).
+    pub(crate) fn apply_with_deps(
+        &self,
+        origin: NodeId,
+        via: NodeId,
+        deps: &[(NodeId, u64)],
+        entry: &Entry,
+    ) -> Applied {
+        // The origin's own earlier entries are always seen.
+        let mut seen: Vec<(NodeId, u64)> =
+            deps.iter().filter(|(n, _)| *n != origin).copied().collect();
+        seen.push((origin, u64::MAX));
+        DEPS.with(|d| *d.borrow_mut() = Some(seen));
+        let r = self.apply(origin, via, entry);
+        DEPS.with(|d| *d.borrow_mut() = None);
+        r
+    }
+
+    /// Whether `origin`'s entry being applied (see
+    /// [`Repl::apply_with_deps`]) was made without the change that last
+    /// touched the local file `local`: its writer had not applied that
+    /// change's entry (a handoff gap, issue #54). False without deps (or
+    /// without a stamp): treated as seen, the behaviour before #54.
+    pub(crate) fn unseen(&self, _origin: NodeId, local: FileId) -> bool {
+        self.unseen_create(local)
+    }
+
+    /// [`Repl::unseen`] without the origin (the caller does not have it
+    /// at hand; the deps already count the origin's own entries as seen).
+    pub(crate) fn unseen_create(&self, local: FileId) -> bool {
+        let Some((o, q)) = self.state().index.stamp(&local) else {
+            return false;
+        };
+        DEPS.with(|d| {
+            d.borrow()
+                .as_ref()
+                .is_some_and(|deps| deps.iter().find(|(n, _)| *n == o).map_or(0, |(_, s)| *s) < q)
+        })
+    }
+
+    /// Whether the file at `path` here had a change `origin`'s entry
+    /// being applied was made without (see [`Repl::unseen`]).
+    fn late_at(&self, origin: NodeId, path: &[u8]) -> bool {
+        let here = self.state().index.get(path);
+        here.is_some_and(|k| self.unseen(origin, k))
+    }
+
     /// Applies `origin`'s `entry`, which came from `via` (the origin, or a
     /// node forwarding it: then data comes from `via` too).
     pub(crate) fn apply(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
@@ -179,7 +248,10 @@ impl Repl {
                         self.state().index.insert(path, *id);
                         return Ok(false);
                     }
-                    if *kind == crate::net::wire::NodeKind::File {
+                    // Issue #54: a late create (its writer had not seen the
+                    // local file's last change) of any kind keeps both too.
+                    let late = known.is_some_and(|k| self.unseen(origin, k));
+                    if *kind == crate::net::wire::NodeKind::File || late {
                         // Two FileIds at one path: pick a winner, keep the
                         // loser as a conflict copy. Never Skip (that still
                         // advances applied; issue #2).
@@ -220,6 +292,16 @@ impl Repl {
                 }
                 self.cv.notify_all();
                 Ok(true)
+            }
+            Entry::Remove { path, .. } if self.late_at(origin, path) => {
+                // Issue #54: the file here was changed after what the
+                // remover saw (a handoff gap): the newer change stays.
+                log::warn!(
+                    "replication: remove of {} from node {origin} was made without the \
+                     change here; keeping the file",
+                    String::from_utf8_lossy(path)
+                );
+                Ok(false)
             }
             Entry::Remove {
                 id: Some(id),
@@ -346,6 +428,33 @@ impl Repl {
                         self.bind(id, &src);
                     }
                 }
+                // Issue #54: `to` holds another file whose last change the
+                // rename's writer had not applied (a handoff gap): it was
+                // not replacing that file. The newer of the two stays at
+                // `to`, the other goes to its conflict name.
+                let mut lost_to: Option<Vec<u8>> = None;
+                if let Some(dest_id) = dest_id {
+                    // A file no node touched has no id in the entry: it
+                    // is the one adopted from its path.
+                    let id = known.unwrap_or_else(|| self.id_for(&src));
+                    if dest_id != id && self.unseen(origin, dest_id) {
+                        if known.is_none() && self.state().index.get(&src).is_none() {
+                            self.bind(id, &src);
+                        }
+                        if self.incoming_wins(id, dest_id) {
+                            self.sideline_as_conflict(dest_id, to)
+                                .map_err(ApplyError::Retry)?;
+                        } else {
+                            lost_to = Some(super::conflict::fileid_conflict_name(to, id));
+                        }
+                        log::warn!(
+                            "replication: rename of {id} from node {origin} onto {} meets a \
+                             file it was made without; keeping both",
+                            String::from_utf8_lossy(to)
+                        );
+                    }
+                }
+                let to = lost_to.as_ref().unwrap_or(to);
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
                 if let Err(e) = self.backing.rename(&src, to, *flags) {
                     // The FileId is indexed here but its file is missing

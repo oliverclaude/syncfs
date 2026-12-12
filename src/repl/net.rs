@@ -846,7 +846,7 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             let _ = r.cv.wait_timeout(st, Duration::from_millis(200));
             continue;
         };
-        let res = r.apply(origin, q.via, &q.entry);
+        let res = r.apply_with_deps(origin, q.via, &q.deps, &q.entry);
         let done = |r: &Repl, ok: bool| {
             let mut st = r.state();
             if ok {
@@ -857,6 +857,9 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             }
             st.applied.insert(origin, seq);
             st.applied_changed = true;
+            if let Some(id) = super::apply::entry_file(&q.entry) {
+                st.index.set_stamp(id, origin, seq);
+            }
             if matches!(
                 q.entry,
                 Entry::Create { .. }

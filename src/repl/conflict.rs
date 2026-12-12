@@ -44,6 +44,9 @@ pub fn is_conflict_copy_path(path: &[u8]) -> bool {
     path.windows(MARK.len()).any(|w| w == MARK)
 }
 
+/// How long a late create waits for its file's version (issue #54).
+const LATE_VERSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A missing version is older than any real one (seq starts at 1).
 fn version_or_none(v: Option<Version>) -> Version {
     v.filter(|v| v.seq > 0).unwrap_or(Version {
@@ -54,6 +57,16 @@ fn version_or_none(v: Option<Version>) -> Version {
 }
 
 impl Repl {
+    /// Of two files meeting at one path, whether `incoming` stays there and
+    /// `local` goes to its conflict name: the newer Version wins (an
+    /// unversioned file loses to any real one), FileId breaks a tie (the
+    /// rule of [`Repl::apply_create_at_taken_path`]).
+    pub(crate) fn incoming_wins(&self, incoming: FileId, local: FileId) -> bool {
+        let incoming_ver = version_or_none(self.version_for(incoming));
+        let local_ver = version_or_none(self.state().index.version(&local));
+        (incoming_ver, incoming) > (local_ver, local)
+    }
+
     /// Keeps the local copy of `id` aside if replacing it with a copy at
     /// `incoming` (which went through `lineage`) would lose a change of
     /// this node's. The caller holds `id`. Returns whether it did.
@@ -205,7 +218,35 @@ impl Repl {
             }
             return Ok(name);
         }
-        if self.backing.exists(path) {
+        let kind = self
+            .backing
+            .stat(path)
+            .ok()
+            .map(|st| super::backing::kind_of(&st));
+        if kind.is_some_and(|k| k != NodeKind::File) {
+            // A directory, symlink or special file (issue #54): move it,
+            // with what is under it.
+            self.backing.rename(path, &name, 0)?;
+            self.invalidate_entry(path);
+            self.invalidate_entry(&name);
+            let mut st = self.state();
+            st.index.rename(path, &name);
+            if st.index.get(&name) != Some(id) {
+                st.index.insert(&name, id);
+            }
+            self.append(
+                &mut st,
+                Entry::Rename {
+                    id: Some(id),
+                    from: path.to_vec(),
+                    to: name.clone(),
+                    flags: 0,
+                },
+            );
+            drop(st);
+            self.cv.notify_all();
+            return Ok(name);
+        } else if self.backing.exists(path) {
             self.backing.copy_file(path, &name)?;
             if let Err(e) = self.backing.remove(path, false) {
                 if e.kind() != io::ErrorKind::NotFound {
@@ -265,7 +306,21 @@ impl Repl {
         if local_id == id {
             return Ok(false);
         }
-        let incoming_ver = version_or_none(self.version_for(id));
+        let incoming = self.version_for(id);
+        if incoming.is_none() && self.unseen_create(local_id) {
+            // A late create (issue #54) whose file's first Data may still
+            // be on its way: the node that saw the collision the other way
+            // round decided with that version. Wait for it a little.
+            let mut waits = super::core::lock(&self.late_waits);
+            let since = *waits.entry(id).or_insert_with(std::time::Instant::now);
+            if since.elapsed() < LATE_VERSION_WAIT {
+                return Err(ApplyError::Retry(io::Error::other(
+                    "late create: waiting for the file's version",
+                )));
+            }
+        }
+        super::core::lock(&self.late_waits).remove(&id);
+        let incoming_ver = version_or_none(incoming);
         let local_ver = version_or_none(self.state().index.version(&local_id));
         if (incoming_ver, id) > (local_ver, local_id) {
             self.sideline_as_conflict(local_id, path)

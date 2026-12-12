@@ -206,6 +206,9 @@ pub struct Repl {
     /// Per (origin, journal head) of a handoff gap: when it was first
     /// met (see [`Repl::gap_allows`]). In memory only.
     pub(crate) gaps: Mutex<BTreeMap<(NodeId, u64), Instant>>,
+    /// Late creates (issue #54) waiting for their file's version to
+    /// arrive, since when (see [`Repl::apply_create_at_taken_path`]).
+    pub(crate) late_waits: Mutex<BTreeMap<FileId, Instant>>,
     pub(crate) backing: Backing,
     pub(crate) st: Mutex<State>,
     pub(crate) cv: Condvar,
@@ -388,6 +391,7 @@ impl Repl {
             freshness_timeout: LiveDuration::new(cfg.freshness_timeout.get()),
             handoff_gap_timeout: cfg.handoff_gap_timeout.get(),
             gaps: Mutex::new(BTreeMap::new()),
+            late_waits: Mutex::new(BTreeMap::new()),
             backing: Backing::open(backing_dir)?,
             st: Mutex::new(State {
                 index,
@@ -756,7 +760,11 @@ impl Repl {
         let deps = self.deps(st);
         st.counters.entries_made += 1;
         let key = versioned(&entry);
+        let file = super::apply::entry_file(&entry);
         let seq = st.journal.append(deps, entry);
+        if let Some(id) = file {
+            st.index.set_stamp(id, self.me, seq);
+        }
         if let Some(k) = key {
             // A later entry of an ended session's version (a suspect
             // resent after a restart): it is the final one now.

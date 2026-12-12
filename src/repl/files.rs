@@ -132,6 +132,20 @@ pub struct FileRec {
     pub lineage: Vec<Version>,
     /// Removed (a tombstone) at this time (seconds since the epoch).
     pub removed_at: Option<u64>,
+    /// The journal entry (origin, seq) that last changed this file here
+    /// (local or applied). An incoming entry whose `deps` lack it was made
+    /// without that change (a handoff gap, issue #54). `None` in records
+    /// written before it existed: treated as seen.
+    pub stamp: Option<(crate::config::NodeId, u64)>,
+}
+
+/// The record format before the stamp (issue #54).
+#[derive(Deserialize)]
+struct FileRecV1 {
+    paths: Vec<Vec<u8>>,
+    version: Option<Version>,
+    lineage: Vec<Version>,
+    removed_at: Option<u64>,
 }
 
 /// The record format before lineage and tombstones.
@@ -203,14 +217,23 @@ impl Index {
             };
             let rec: FileRec = match decode(&v) {
                 Ok(r) => r,
-                Err(_) => {
-                    let old: FileRecV0 = decode(&v)?;
-                    FileRec {
+                Err(_) => match decode::<FileRecV1>(&v) {
+                    Ok(old) => FileRec {
                         paths: old.paths,
                         version: old.version,
-                        ..FileRec::default()
+                        lineage: old.lineage,
+                        removed_at: old.removed_at,
+                        stamp: None,
+                    },
+                    Err(_) => {
+                        let old: FileRecV0 = decode(&v)?;
+                        FileRec {
+                            paths: old.paths,
+                            version: old.version,
+                            ..FileRec::default()
+                        }
                     }
-                }
+                },
             };
             for p in &rec.paths {
                 ix.by_path.insert(p.clone(), FileId(id));
@@ -258,6 +281,21 @@ impl Index {
             .get(id)
             .map(|r| r.lineage.clone())
             .unwrap_or_default()
+    }
+
+    /// The journal entry that last changed `id` here (see [`FileRec::stamp`]).
+    pub fn stamp(&self, id: &FileId) -> Option<(crate::config::NodeId, u64)> {
+        self.files.get(id)?.stamp
+    }
+
+    /// `origin`'s entry `seq` changed `id` here.
+    pub fn set_stamp(&mut self, id: FileId, origin: crate::config::NodeId, seq: u64) {
+        if let Some(r) = self.files.get_mut(&id) {
+            if r.stamp != Some((origin, seq)) {
+                r.stamp = Some((origin, seq));
+                self.changed.insert(id);
+            }
+        }
     }
 
     /// The local copy is now at `v`, a change on top of what it was.
