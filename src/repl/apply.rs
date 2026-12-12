@@ -327,9 +327,17 @@ impl Repl {
                         // Two FileIds at one path: pick a winner, keep the
                         // loser as a conflict copy. Never Skip (that still
                         // advances applied; issue #2).
-                        return self.apply_create_at_taken_path(
-                            origin, *id, path, *kind, attrs, *rdev, target,
-                        );
+                        let r =
+                            self.apply_create_at_taken_path(*id, path, *kind, attrs, *rdev, target);
+                        let name = super::conflict::fileid_conflict_name(path, *id);
+                        if *kind == crate::net::wire::NodeKind::Dir
+                            && self.state().index.get(&name) == Some(*id)
+                        {
+                            // The incoming directory lost: the origin's later
+                            // entries under `path` mean it (issue #54).
+                            self.redirect(origin, *id, path, &name);
+                        }
+                        return r;
                     }
                     // Directories (and other non-files): Skip so applied
                     // advances; Retry would stall the rest of the journal

@@ -294,7 +294,6 @@ impl Repl {
     /// is unknown.
     pub(crate) fn apply_create_at_taken_path(
         &self,
-        origin: NodeId,
         id: FileId,
         path: &[u8],
         kind: NodeKind,
@@ -347,11 +346,6 @@ impl Repl {
                 self.backing
                     .create(&name, kind, attrs, rdev, target)
                     .map_err(ApplyError::Retry)?;
-            }
-            if kind == NodeKind::Dir {
-                // The origin's later entries under `path` mean this
-                // directory (issue #54).
-                self.redirect(origin, id, path, &name);
             }
             let mut st = self.state();
             st.index.insert(&name, id);
