@@ -3454,3 +3454,78 @@ fn late_link_at_a_taken_path_keeps_both() {
         assert_eq!(kept(&c, n, "g"), ["initial\n", "two\n"], "node {n}");
     }
 }
+
+/// Issue #54: node 1's late file `g` meets node 2's new directory `g`
+/// (with a file in it): both are kept.
+#[test]
+fn late_file_at_a_dir_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| create_new(&m.join("g"), b"one\n").unwrap(),
+        |m| {
+            std::fs::create_dir(m.join("g"))?;
+            create_new(&m.join("g/x"), b"x\n")
+        },
+    );
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["dir", "file"], "node {n}");
+        let t = contents(&c.nodes[n as usize - 1].backing());
+        assert_eq!(
+            t.iter()
+                .filter(|(_, v)| *v == "x\n" || *v == "one\n")
+                .count(),
+            2,
+            "node {n}: {t:?}"
+        );
+    }
+}
+
+/// Issue #54: the redirect of a losing directory outlives a restart.
+/// Node 1's late file `g` beats node 2's directory `g` on node 1, which
+/// keeps the directory at its conflict name; node 1 restarts, and node 2's
+/// later file in `g` (made before node 2 heard of node 1's file) still
+/// lands in that directory.
+#[test]
+fn late_dir_redirect_survives_a_restart() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    create_new(&m1.join("g"), b"one\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("mkdir g on node 2", || std::fs::create_dir(m2.join("g")));
+    create_new(&m2.join("g/x"), b"x\n").unwrap();
+    c.node(1).start();
+    // Node 1 applies node 2's directory (it loses to node 1's written
+    // file there) and `g/x`; node 2 still holds node 1's entries.
+    eventually("node 1 has g/x in the conflict directory", || {
+        let t = contents(&c.node(1).backing());
+        if t.iter().any(|(k, v)| k.ends_with("/x") && v == "x\n") {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("{t:?}")))
+        }
+    });
+    c.node(1).stop();
+    create_new(&m2.join("g/y"), b"y\n").unwrap();
+    c.node(1).start();
+    std::fs::remove_file(&gate).unwrap();
+    c.converge("both back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["dir", "file"], "node {n}");
+        let t = contents(&c.nodes[n as usize - 1].backing());
+        assert_eq!(
+            t.get("g").map(String::as_str),
+            Some("one\n"),
+            "node {n}: {t:?}"
+        );
+        let inside: Vec<&str> = t
+            .iter()
+            .filter(|(k, _)| k.starts_with("g.syncfs-conflict-"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(inside, ["x\n", "y\n"], "node {n}: {t:?}");
+    }
+}

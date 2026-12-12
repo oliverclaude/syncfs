@@ -217,9 +217,81 @@ impl Repl {
         here.is_some_and(|k| self.unseen(origin, k))
     }
 
+    /// `origin`'s entry with its paths under a redirected directory (see
+    /// [`State::redirects`](super::core::State::redirects)) moved to the
+    /// directory's conflict name here; `None` if nothing moves. A rename
+    /// of the directory itself away from its old path ends the redirect.
+    fn redirected(&self, origin: NodeId, entry: &Entry) -> Option<Entry> {
+        let mut st = self.state();
+        if !st.redirects.keys().any(|(o, _)| *o == origin) {
+            return None;
+        }
+        let file = entry_file(entry);
+        let mut ended = None;
+        let mut moved = false;
+        let mut e = entry.clone();
+        {
+            let mut fix = |p: &mut Vec<u8>, own: bool| {
+                for ((o, old), (dir, here)) in st.redirects.iter() {
+                    if *o != origin {
+                        continue;
+                    }
+                    let under = p.len() > old.len() && p.starts_with(old) && p[old.len()] == b'/';
+                    let itself = p == old && file == Some(*dir);
+                    if itself && own {
+                        ended = Some((*o, old.clone()));
+                    }
+                    if under || itself {
+                        let mut n = here.clone();
+                        n.extend_from_slice(&p[old.len()..]);
+                        *p = n;
+                        moved = true;
+                        return;
+                    }
+                }
+            };
+            match &mut e {
+                Entry::Rename { from, to, .. } | Entry::Sideline { from, to, .. } => {
+                    fix(from, true);
+                    fix(to, false);
+                }
+                Entry::Link { existing, path, .. } => {
+                    fix(existing, false);
+                    fix(path, false);
+                }
+                Entry::Create { path, .. }
+                | Entry::Remove { path, .. }
+                | Entry::Attr { path, .. }
+                | Entry::Xattr { path, .. }
+                | Entry::Data { path, .. } => fix(path, false),
+            }
+        }
+        if let Some(k) = ended {
+            st.redirects.remove(&k);
+            st.redirects_changed = true;
+        }
+        moved.then_some(e)
+    }
+
+    /// From now on, `origin`'s entries under `old` (directory `dir`
+    /// there) apply under `here` (issue #54).
+    pub(crate) fn redirect(&self, origin: NodeId, dir: FileId, old: &[u8], here: &[u8]) {
+        let mut st = self.state();
+        st.redirects
+            .insert((origin, old.to_vec()), (dir, here.to_vec()));
+        st.redirects_changed = true;
+    }
+
     /// Applies `origin`'s `entry`, which came from `via` (the origin, or a
     /// node forwarding it: then data comes from `via` too).
     pub(crate) fn apply(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
+        if let Some(e) = self.redirected(origin, entry) {
+            return self.apply_here(origin, via, &e);
+        }
+        self.apply_here(origin, via, entry)
+    }
+
+    fn apply_here(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
         if let Some((id, _)) = super::core::versioned(entry) {
             if self.state().locked_here.contains_key(&id) {
                 // This node's session on the file started after the entry's
@@ -255,8 +327,9 @@ impl Repl {
                         // Two FileIds at one path: pick a winner, keep the
                         // loser as a conflict copy. Never Skip (that still
                         // advances applied; issue #2).
-                        return self
-                            .apply_create_at_taken_path(*id, path, *kind, attrs, *rdev, target);
+                        return self.apply_create_at_taken_path(
+                            origin, *id, path, *kind, attrs, *rdev, target,
+                        );
                     }
                     // Directories (and other non-files): Skip so applied
                     // advances; Retry would stall the rest of the journal
@@ -458,7 +531,13 @@ impl Repl {
                             self.sideline_as_conflict(dest_id, to)
                                 .map_err(ApplyError::Retry)?;
                         } else {
-                            lost_to = Some(super::conflict::fileid_conflict_name(to, id));
+                            let name = super::conflict::fileid_conflict_name(to, id);
+                            if self.backing.stat(&src).is_ok_and(|st| {
+                                super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
+                            }) {
+                                self.redirect(origin, id, to, &name);
+                            }
+                            lost_to = Some(name);
                         }
                         log::warn!(
                             "replication: rename of {id} from node {origin} onto {} meets a \

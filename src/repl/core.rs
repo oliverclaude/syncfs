@@ -108,7 +108,16 @@ pub(crate) struct State {
     /// A namespace change journaled and not yet confirmed (or compensated).
     pub inflight: Option<super::prepare::Inflight>,
     pub inflight_changed: bool,
+    /// Directories of another node that lost a late collision here and
+    /// went to a conflict name (issue #54): (origin, its path there) ->
+    /// (the directory's id, its path here). That origin's later entries
+    /// under the old path apply under the conflict name, until its own
+    /// rename of the directory away from the old path arrives.
+    pub redirects: BTreeMap<(NodeId, Vec<u8>), (FileId, Vec<u8>)>,
+    pub redirects_changed: bool,
 }
+
+pub(crate) const REDIRECTS_KEY: &[u8] = b"redirects";
 
 const CLEAN_KEY: &[u8] = b"clean";
 pub(crate) const LINKS_SCANNED_KEY: &[u8] = b"links_scanned";
@@ -413,6 +422,11 @@ impl Repl {
                 locked_here: HashMap::new(),
                 inflight: Repl::load_inflight(store.as_ref())?,
                 inflight_changed: false,
+                redirects: match store.get(Table::Meta, REDIRECTS_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                redirects_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -1285,6 +1299,13 @@ impl Repl {
         for id in leaving {
             st.window.remove(&id);
             ops.push((Table::Window, id.0.to_vec(), None));
+        }
+        if std::mem::take(&mut st.redirects_changed) {
+            ops.push((
+                Table::Meta,
+                REDIRECTS_KEY.to_vec(),
+                Some(encode(&st.redirects)),
+            ));
         }
         if std::mem::take(&mut st.inflight_changed) {
             ops.push((
