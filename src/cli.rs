@@ -89,6 +89,12 @@ pub struct Cli {
     #[arg(long, value_name = "DURATION")]
     pub freshness_timeout: Option<HumanDuration>,
 
+    /// After a lock handoff went ahead without a previous holder's changes
+    /// (it is down or cut off), how long creates, links and renames under
+    /// that lock fail with EBUSY before they go ahead [default: 30s]
+    #[arg(long, value_name = "DURATION")]
+    pub handoff_gap_timeout: Option<HumanDuration>,
+
     /// Peer heartbeat interval [default: 1s]
     #[arg(long, value_name = "DURATION")]
     pub heartbeat_interval: Option<HumanDuration>,
@@ -147,6 +153,7 @@ impl Cli {
                 lock_lease_timeout: self.lock_lease_timeout,
                 lock_wait: self.lock_wait,
                 freshness_timeout: self.freshness_timeout,
+                handoff_gap_timeout: self.handoff_gap_timeout,
                 heartbeat_interval: self.heartbeat_interval,
                 block_size: self.block_size,
                 debug: flag(self.debug),

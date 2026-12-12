@@ -150,6 +150,9 @@ pub fn parse_mount_options<'a>(
             "lock_lease_timeout" => l.lock_lease_timeout = Some(need()?.parse().map_err(invalid)?),
             "lock_wait" => l.lock_wait = Some(need()?.parse().map_err(invalid)?),
             "freshness_timeout" => l.freshness_timeout = Some(need()?.parse().map_err(invalid)?),
+            "handoff_gap_timeout" => {
+                l.handoff_gap_timeout = Some(need()?.parse().map_err(invalid)?)
+            }
             "heartbeat_interval" => l.heartbeat_interval = Some(need()?.parse().map_err(invalid)?),
             "block_size" => l.block_size = Some(need()?.parse().map_err(invalid)?),
             "max_protocol" => {
