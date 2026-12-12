@@ -618,16 +618,6 @@ impl Repl {
             self.discard(origin, id, version);
             return Ok(false);
         };
-        if self.state().index.tombstone(&id).is_some() && self.unseen(origin, id) {
-            // Issue #54: removed here, and written at the origin by a
-            // writer that had not seen the remove: the newer write stays,
-            // so the file comes back.
-            log::warn!(
-                "replication: {id} was removed here but written at node {origin} without \
-                 seeing the remove; keeping the write"
-            );
-            self.bind(id, &path);
-        }
         let session_final = self.session_data_is_final(origin, id, version);
         // A FileId this node has no record of (not even a tombstone) has no
         // base, whatever `same_base` says for a missing local version: its
