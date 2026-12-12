@@ -31,6 +31,15 @@ evicting the dead node.
 
 Choices (12 Dec 05:21 SAST unless noted):
 
+- **Late xattr change on a directory: (a), chosen by Claude** (15:45
+  SAST): when a late xattr change on a directory loses under W1 (version,
+  file id), an empty conflict directory carries the losing xattr, as for
+  a late directory attribute change (09:27 (ii)). Rejected: (b) a full
+  attribute snapshot on directory xattr changes; (c) leave it as it was
+  (applied as before).
+  Not chosen by Claude (mechanics): each node keeps, per directory, its
+  last attribute or xattr change (store Meta key `dir_changes`), so the
+  node whose own change lost knows what the conflict directory carries.
 - **1A, chosen by Claude:** detect late entries with the journal `deps`
   vector plus a per-file stamp (the last entry that changed the file
   here), persisted. No wire change, no protocol bump.
@@ -96,7 +105,10 @@ Choices (12 Dec 05:21 SAST unless noted):
   It replaces the 08:56 answer "late xattr change: whole-file conflict
   copy (c)". Implemented for files (data, mode, owner, times, xattrs)
   and for directory mode, owner and times; a late xattr change to a
-  directory is still applied as before (open, see the #54 pull request).
+  directory whose other change was also an xattr change: see 15:45 (a).
+  A late directory xattr change that meets a late directory attribute
+  change (or the other way round) can still leave the nodes different
+  (open, see the #54 pull request).
 
 Not chosen by Claude, forced by the code: the index's old-record read
 chain gets one more step (`FileRecV1`, the record before the stamp), as
