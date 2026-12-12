@@ -214,8 +214,8 @@ impl Raw {
     }
 
     fn hello(&mut self, h: Hello) -> Message {
-        self.send_preamble(wire::PROTOCOL_VERSION);
-        assert_eq!(self.their_preamble(), wire::PROTOCOL_VERSION);
+        self.send_preamble(wire::PLAIN_PREAMBLE);
+        assert_eq!(self.their_preamble(), wire::PLAIN_PREAMBLE);
         wire::write_frame(&mut self.0, &Message::Hello(h)).unwrap();
         wire::read_frame(&mut self.0, HANDSHAKE_MAX_FRAME_LEN).unwrap()
     }
@@ -253,7 +253,7 @@ fn handshake_rejection_cases() {
     // Not a syncfs peer: closed without a reply frame.
     let mut r = Raw::connect(port);
     r.0.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-    assert_eq!(r.their_preamble(), wire::PROTOCOL_VERSION);
+    assert_eq!(r.their_preamble(), wire::PLAIN_PREAMBLE);
     assert!(r.closed());
     // Other protocol version: closed after the preambles.
     let mut r = Raw::connect(port);
@@ -262,14 +262,14 @@ fn handshake_rejection_cases() {
     assert!(r.closed());
     // Oversized first frame: closed.
     let mut r = Raw::connect(port);
-    r.send_preamble(wire::PROTOCOL_VERSION);
+    r.send_preamble(wire::PLAIN_PREAMBLE);
     r.their_preamble();
     r.0.write_all(&(HANDSHAKE_MAX_FRAME_LEN + 1).to_be_bytes())
         .unwrap();
     assert!(r.closed());
     // Garbage frame: closed.
     let mut r = Raw::connect(port);
-    r.send_preamble(wire::PROTOCOL_VERSION);
+    r.send_preamble(wire::PLAIN_PREAMBLE);
     r.their_preamble();
     r.0.write_all(&[0, 0, 0, 3, 0xff, 0xff, 0xff]).unwrap();
     assert!(r.closed());
