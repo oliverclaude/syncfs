@@ -638,6 +638,7 @@ Consequences of path keys, by design:
 | Lock held by another node | wait up to `lock_wait` (default 10 s), then `EBUSY`; `lock_wait: 0` fails at once |
 | Rename involving a path another node holds a lock on | `EBUSY` at once |
 | The previous holder's changes not applied here within `freshness_timeout` although it is reachable (see [Lock handoff](#lock-handoff)) | `EBUSY` |
+| Create, hard link or rename under a lock whose handoff went ahead without an unreachable previous holder's entries, before `handoff_gap_timeout` (default 30 s) has passed since that gap began (see [Lock handoff](#lock-handoff)) | `EBUSY` |
 | Lease lapsed (quorum lost while holding) | writes try to re-acquire; `EROFS` if that fails |
 | Voters still in their start-up grace period (below), or not answering, until `lock_wait` | `EROFS` |
 
@@ -933,8 +934,28 @@ created, giving two files at one path). So:
   create or rename at that path would otherwise later replace or move the
   new name's file with no conflict copy (#42). Every acquisition checks
   again, so these keep failing until the missing entries are applied here
-  (the previous holder or a peer that has them is reachable again);
-  writes to existing files, unlinks and rmdirs go ahead as before.
+  (the previous holder or a peer that has them is reachable again), or
+  until `handoff_gap_timeout` (default 30 s) has passed since the gap (that
+  origin and journal head) began. After that they go ahead
+  (`handoff_gap_continued` in the lock counters) and the previous holder's
+  entries, if they arrive later, are treated as late (below, #54). Writes
+  to existing files, unlinks and rmdirs go ahead as before.
+- **Late entries (#54).** Each file's index record keeps a *stamp*: the
+  journal entry (origin, sequence number) that last changed it here,
+  saved with the index so it survives a restart. An incoming entry whose
+  `deps` lack that stamp was made without the local change: it is late.
+  Then nothing is silently replaced or removed:
+  - a late rename onto, or a late create (file, directory, symlink) at, a
+    path that holds another file keeps both: the newer file (by version,
+    then file id; an unversioned file loses to a written one) stays at the
+    path and the other goes to `name.syncfs-conflict-<file id hex>`, the
+    same name on every node. A directory or symlink moves there whole;
+  - a late remove of a file changed here meanwhile is dropped, and the
+    remover takes the newer copy back;
+  - late data and attribute changes keep both versions through the
+    lineage check (see [Lineage and conflict copies](#lineage-and-conflict-copies));
+  - an exchange (`RENAME_EXCHANGE`) never drops a file, so a late one is
+    applied as it is.
 - A create that finds the name taken in the meantime (a peer's create
   applied during the wait) opens the existing file instead, unless the
   application asked for `O_EXCL`.

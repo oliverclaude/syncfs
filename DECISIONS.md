@@ -18,6 +18,52 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-12 — Lock handoff: continue after a timeout; late entries become conflict copies (#54)
+
+**Issue:** [#54](https://github.com/oliverclaude/syncfs/issues/54), the
+follow-up to #42 / PR #53: EBUSY forever is not acceptable when the
+previous holder dies and never comes back. Direction (option 1), chosen
+by Claude 2026-12-11 23:08 SAST: after a timeout, creates, links and
+renames under a lock taken across a handoff gap go ahead; the missing
+holder's late entries become conflict copies, the newer file stays.
+Rejected: renames carrying the replaced id (needs protocol 8), and
+evicting the dead node.
+
+Choices (12 Dec 05:21 SAST unless noted):
+
+- **1A, chosen by Claude:** detect late entries with the journal `deps`
+  vector plus a per-file stamp (the last entry that changed the file
+  here), persisted. No wire change, no protocol bump.
+- **2 S1, chosen by Claude:** a create, link or rename that hits a gap
+  gets `EBUSY` until the timeout has passed since the gap began, then
+  goes ahead; not blocking inside the operation.
+- **3B, chosen by Claude** (05:22 SAST): a new setting
+  `handoff_gap_timeout`, default 30 s (the same as `freshness_timeout`).
+  Rejected: reusing `freshness_timeout`, and `lock_wait`.
+- **4 L3, chosen by Claude:** every entry type goes through the generic
+  vector-clock check, not only rename-onto.
+- **5 W1, chosen by Claude:** the winner is decided by the existing
+  (version, file id) rule; the loser goes to the deterministic
+  `name.syncfs-conflict-<file id hex>` name.
+- **6A, chosen by Claude:** the stamp lives in the index record and is
+  flushed with the store.
+- **Late directory create vs a file at the path (either way round),
+  chosen by Claude** (08:56 SAST): sideline the loser as a conflict copy
+  (not refuse and log).
+- **Attribute change counts as a write, chosen by Claude** (09:02 SAST):
+  a change to mode, owner, times or xattrs of a file or directory gets
+  the same late-entry check, W1 winner, conflict-copy handling and
+  stamp/version bump as a data write, with no separate attribute path.
+  It replaces the 08:56 answer "late xattr change: whole-file conflict
+  copy (c)". Decided, not yet implemented (see the open questions in the
+  #54 pull request).
+
+Not chosen by Claude, forced by the code: the index's old-record read
+chain gets one more step (`FileRecV1`, the record before the stamp), as
+for earlier record changes; records without a stamp count as seen.
+
+Decided, not yet merged.
+
 ## 2026-12-11 — Lock handoff: creates and renames during a handoff gap (#42)
 
 **Issue:** [#42](https://github.com/oliverclaude/syncfs/issues/42). The
@@ -32,9 +78,10 @@ conflict copy.
 2026-12-11** (21:34 SAST): when a lock's handoff went ahead without the
 previous holders' entries, a create (file, directory, symlink, special
 file), hard link or rename under that lock fails with `EBUSY`. Every
-acquisition checks again, so this lasts until the missing entries are
+acquisition checks again, so this lasted until the missing entries were
 applied here. Writes to existing files, unlinks and rmdirs are unchanged.
-Decided, not yet merged.
+Merged in PR #53 (b5f9d94). Amended by #54 (2026-12-12): the `EBUSY` now
+ends once `handoff_gap_timeout` has passed since the gap began.
 
 Rejected (with the tradeoffs noted when the options were offered):
 
