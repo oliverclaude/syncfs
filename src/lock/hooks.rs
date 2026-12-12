@@ -122,7 +122,21 @@ impl ClusterHooks {
         for key in keys {
             let res = self.locks.acquire_file(&key, None, fail_on_held);
             let gap = match res {
-                Ok(a) => refuse_gap && a.handoff_gap,
+                Ok(a) if refuse_gap && !a.handoff_gap.is_empty() => {
+                    if self.repl.gap_allows(&a.handoff_gap) {
+                        self.locks.count_gap_continued();
+                        log::warn!(
+                            "lock handoff: {key}: going ahead without the entries {:?} \
+                             (origin, journal head) after handoff_gap_timeout; late \
+                             changes of those nodes become conflict copies",
+                            a.handoff_gap
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Ok(_) => false,
                 Err(e) => {
                     for k in &taken {
                         release(&self.locks, &self.repl, k);

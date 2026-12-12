@@ -200,6 +200,12 @@ pub struct Repl {
     pub(crate) peers: Vec<NodeId>,
     /// A reload can change it ([`Repl::set_timings`]).
     pub(crate) freshness_timeout: LiveDuration,
+    /// How long creates, links and renames are refused after a handoff
+    /// gap begins (see [`Repl::gap_allows`]).
+    pub(crate) handoff_gap_timeout: std::time::Duration,
+    /// Per (origin, journal head) of a handoff gap: when it was first
+    /// met (see [`Repl::gap_allows`]). In memory only.
+    pub(crate) gaps: Mutex<BTreeMap<(NodeId, u64), Instant>>,
     pub(crate) backing: Backing,
     pub(crate) st: Mutex<State>,
     pub(crate) cv: Condvar,
@@ -380,6 +386,8 @@ impl Repl {
             block_size: cfg.block_size.0,
             peers,
             freshness_timeout: LiveDuration::new(cfg.freshness_timeout.get()),
+            handoff_gap_timeout: cfg.handoff_gap_timeout.get(),
+            gaps: Mutex::new(BTreeMap::new()),
             backing: Backing::open(backing_dir)?,
             st: Mutex::new(State {
                 index,

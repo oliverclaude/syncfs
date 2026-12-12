@@ -2226,12 +2226,15 @@ fn contents(root: &std::path::Path) -> std::collections::BTreeMap<String, String
 }
 
 /// A lock cluster (mounts 1 and 2, daemon 3) whose node 2 holds peer
-/// journal entries unapplied while the returned gate file exists.
-fn gap_cluster() -> (Cluster, PathBuf) {
+/// journal entries unapplied while the returned gate file exists, and
+/// refuses creates and renames after a handoff gap for `gap_timeout`.
+fn gap_cluster(gap_timeout: &str) -> (Cluster, PathBuf) {
     use Kind::{Daemon, Mount};
     let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
     let gate = c.node(2).dir.join("hold-apply");
     c.node(2).stop();
+    c.node(2).args.push("--handoff-gap-timeout".into());
+    c.node(2).args.push(gap_timeout.into());
     c.node(2)
         .env
         .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
@@ -2249,7 +2252,7 @@ fn gap_cluster() -> (Cluster, PathBuf) {
 #[test]
 fn handoff_gap_create_at_a_peers_rename_target_is_not_lost() {
     require_fuse!();
-    let (mut c, gate) = gap_cluster();
+    let (mut c, gate) = gap_cluster("60s");
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
     // Node 2 receives node 1's rename but does not apply it; node 1 dies.
     std::fs::write(&gate, b"1").unwrap();
@@ -2300,6 +2303,60 @@ fn handoff_gap_create_at_a_peers_rename_target_is_not_lost() {
         );
         assert!(!t.contains_key("f"), "node {n}: {t:?}");
     }
+}
+
+/// Issue #54: creates and renames under a lock taken across a handoff gap
+/// fail with EBUSY until `handoff_gap_timeout` has passed since the gap
+/// began, then go ahead.
+#[test]
+fn handoff_gap_create_is_busy_until_the_timeout_then_goes_ahead() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("3s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).kill();
+    let create = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(m2.join("g"))
+    };
+    assert_eq!(errno(create()), Some(libc::EBUSY));
+    let began = Instant::now();
+    loop {
+        match create() {
+            Ok(_) => break,
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EBUSY), "{e}");
+                assert!(began.elapsed() < Duration::from_secs(10), "still EBUSY");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2500),
+        "went ahead after {waited:?}"
+    );
+    assert!(c.node(2).backing().join("g").exists());
+    // Given up on node 1's head: a rename onto `g` (the same gap) goes
+    // ahead at once.
+    std::fs::write(m2.join("h"), b"h\n").unwrap();
+    let t = Instant::now();
+    std::fs::rename(m2.join("h"), m2.join("g")).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let l = c.node(2).status("locks").unwrap();
+    assert!(
+        l["counters"]["handoff_gap_refused"].as_u64().unwrap() >= 1,
+        "{l:#}"
+    );
+    assert!(
+        l["counters"]["handoff_gap_continued"].as_u64().unwrap() >= 1,
+        "{l:#}"
+    );
+    std::fs::remove_file(&gate).unwrap();
 }
 
 /// A node that restarts takes changes only once it has caught up with its

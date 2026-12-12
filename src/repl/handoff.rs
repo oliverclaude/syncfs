@@ -8,6 +8,29 @@ use crate::config::NodeId;
 use crate::lock::manager::Applied;
 
 impl Repl {
+    /// Whether a create, link or rename may go ahead under a lock whose
+    /// handoff went ahead without `missing` (origin, journal head): only
+    /// once a gap covering each of them began at least
+    /// `handoff_gap_timeout` ago. The first time a gap is met it begins
+    /// now. Given up on (X, h), later gaps of X up to h go ahead at once
+    /// (issue #54). In memory: a restart starts the gaps again.
+    pub(crate) fn gap_allows(&self, missing: &[(NodeId, u64)]) -> bool {
+        let now = Instant::now();
+        let timeout = self.handoff_gap_timeout;
+        let mut gaps = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut allowed = true;
+        for &(o, h) in missing {
+            let given_up = gaps
+                .range((o, h)..=(o, u64::MAX))
+                .any(|(_, since)| now.duration_since(*since) >= timeout);
+            if !given_up {
+                gaps.entry((o, h)).or_insert(now);
+                allowed = false;
+            }
+        }
+        allowed
+    }
+
     /// This node's journal head, sent with its lock releases.
     pub(crate) fn journal_head(&self) -> u64 {
         self.state().journal.last()
@@ -56,7 +79,7 @@ impl Repl {
                     "lock handoff: continuing without the entries {missing:?} (origin, journal \
                      head) of the previous holders (nobody connected has them)"
                 );
-                return Applied::Without(missing.iter().map(|&(o, _)| o).collect());
+                return Applied::Without(missing);
             }
             if !waited {
                 waited = true;

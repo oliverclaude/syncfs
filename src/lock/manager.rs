@@ -160,10 +160,10 @@ pub struct Acquired {
     /// lock): the caller must check freshness, then call
     /// [`LockManager::ready`] (other references wait until then).
     pub new_session: bool,
-    /// The handoff went ahead without some previous holders' entries
-    /// (nobody connected had them): the namespace here may lack their
-    /// changes under this key.
-    pub handoff_gap: bool,
+    /// The handoff went ahead without these previous holders' entries
+    /// (origin, journal head; nobody connected had them): the namespace
+    /// here may lack their changes under this key.
+    pub handoff_gap: Vec<(NodeId, u64)>,
 }
 
 struct Held {
@@ -213,8 +213,12 @@ struct Counters {
     /// arrive within `freshness_timeout` (`EBUSY`).
     handoff_refused: u64,
     /// A create, link or rename refused (`EBUSY`) because its lock's
-    /// handoff went ahead without the previous holders' changes (#42).
+    /// handoff went ahead without the previous holders' changes, within
+    /// `handoff_gap_timeout` of that gap's start (#42, #54).
     handoff_gap_refused: u64,
+    /// Such an operation let through: the gap is older than
+    /// `handoff_gap_timeout` (#54).
+    handoff_gap_continued: u64,
     retries: u64,
     renewed: u64,
     lapsed: u64,
@@ -301,9 +305,9 @@ pub type LapseFn = dyn Fn(Option<FileId>, Option<Version>) + Send + Sync;
 pub enum Applied {
     /// Everything was applied.
     All,
-    /// Nobody connected has the entries of these origins: the lock goes
-    /// ahead without them.
-    Without(Vec<NodeId>),
+    /// Nobody connected has the entries of these origins up to these
+    /// heads: the lock goes ahead without them.
+    Without(Vec<(NodeId, u64)>),
     /// They were reachable but did not arrive within `freshness_timeout`;
     /// the lock must not be used.
     TimedOut,
@@ -444,6 +448,12 @@ impl LockManager {
     /// Counts a create, link or rename refused after a handoff gap.
     pub fn count_gap_refused(&self) {
         lock(&self.inner.st).counters.handoff_gap_refused += 1;
+    }
+
+    /// Counts a create, link or rename let through after a handoff gap
+    /// older than `handoff_gap_timeout`.
+    pub fn count_gap_continued(&self) {
+        lock(&self.inner.st).counters.handoff_gap_continued += 1;
     }
 
     pub fn ready(&self, key: &Key) {
@@ -1017,7 +1027,7 @@ impl Inner {
                         known: h.known.clone(),
                         version: h.version,
                         new_session,
-                        handoff_gap: false,
+                        handoff_gap: Vec::new(),
                     });
                 }
                 if let (Some(f), v) = (h.file, h.version) {
@@ -1050,7 +1060,7 @@ impl Inner {
                     known: known.clone(),
                     version: *announced,
                     new_session: reuse.is_none(),
-                    handoff_gap: false,
+                    handoff_gap: Vec::new(),
                 };
                 let h = st.held.entry(key.clone()).or_insert(Held {
                     ballot,
@@ -1098,9 +1108,10 @@ impl Inner {
             } else {
                 (c.wait)(&handoff)
             };
-            if let Applied::Without(origins) = &applied {
-                audit::fallback(self.s.me, key, origins);
-                acquired.handoff_gap = true;
+            if let Applied::Without(missing) = &applied {
+                let origins: Vec<NodeId> = missing.iter().map(|&(o, _)| o).collect();
+                audit::fallback(self.s.me, key, &origins);
+                acquired.handoff_gap = missing.clone();
             }
             if applied == Applied::TimedOut {
                 // Acting on a namespace without the previous holder's
