@@ -337,15 +337,45 @@ impl Repl {
         } else {
             (version, *attrs)
         };
+        let name = self.conflict_dir(&p, id, loser, &loser_attrs, &[])?;
+        log::warn!(
+            "replication: attribute change of directory {} from node {origin} meets one \
+             here it was made without; the older is kept as {}",
+            String::from_utf8_lossy(&p),
+            String::from_utf8_lossy(&name)
+        );
+        if won {
+            self.note_dir_change(id, super::core::DirChange::Attrs);
+        }
+        Ok(Some(won))
+    }
+
+    /// Makes the empty conflict directory that keeps directory `id`'s
+    /// losing attributes `attrs` at `loser` (issue #54), with the extended
+    /// attributes `xattrs`, at a name the same on every node.
+    fn conflict_dir(
+        &self,
+        p: &[u8],
+        id: FileId,
+        loser: Version,
+        attrs: &crate::net::wire::Attrs,
+        xattrs: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Result<Vec<u8>, ApplyError> {
+        use crate::net::wire::NodeKind;
         let copy = conflict_dir_id(id, loser);
-        let name = super::conflict::fileid_conflict_name(&p, copy);
+        let name = super::conflict::fileid_conflict_name(p, copy);
         if !self.backing.exists(&name) {
             self.backing
-                .create(&name, NodeKind::Dir, &loser_attrs, 0, &[])
+                .create(&name, NodeKind::Dir, attrs, 0, &[])
                 .map_err(ApplyError::Retry)?;
             self.backing
-                .set_attrs(&name, &loser_attrs)
+                .set_attrs(&name, attrs)
                 .map_err(ApplyError::Retry)?;
+            for (xname, value) in xattrs {
+                self.backing
+                    .set_xattr(&name, xname, value.as_deref())
+                    .map_err(ApplyError::Retry)?;
+            }
         }
         {
             let mut st = self.state();
@@ -353,12 +383,83 @@ impl Repl {
             st.index.set_version(copy, loser);
         }
         self.invalidate_entry(&name);
+        Ok(name)
+    }
+
+    /// Records what last changed directory `id`'s attributes or extended
+    /// attributes here (issue #54).
+    fn note_dir_change(&self, id: FileId, change: super::core::DirChange) {
+        let mut st = self.state();
+        if st.dir_changes.get(&id) != Some(&change) {
+            st.dir_changes.insert(id, change);
+            st.dir_changes_changed = true;
+        }
+    }
+
+    /// A late extended attribute change (issue #54) to the directory
+    /// `id`, carrying `version`: as [`Repl::late_dir_attrs`], the newer
+    /// version (W1) keeps the directory. If the losing change was an
+    /// extended attribute change, the empty conflict directory carries
+    /// that extended attribute (Claude, 2026-12-12 15:45); if it was an
+    /// attribute change, the loser's attributes, as for a late attribute
+    /// change.
+    #[allow(clippy::too_many_arguments)]
+    fn late_dir_xattr(
+        &self,
+        origin: NodeId,
+        id: FileId,
+        p: &[u8],
+        version: Version,
+        name: &[u8],
+        value: &Option<Vec<u8>>,
+    ) -> Result<Option<bool>, ApplyError> {
+        use super::core::DirChange;
+        use crate::net::wire::NodeKind;
+        if version.seq == 0 || !self.unseen(origin, id) {
+            return Ok(None);
+        }
+        let Ok(st) = self.backing.stat(p) else {
+            return Ok(None);
+        };
+        if super::backing::kind_of(&st) != NodeKind::Dir {
+            return Ok(None);
+        }
+        let local = self.state().index.version(&id).filter(|v| v.seq > 0);
+        let Some(local) = local else {
+            self.note_dir_change(id, DirChange::Xattr(name.to_vec(), value.clone()));
+            return Ok(None);
+        };
+        if local == version {
+            return Ok(None);
+        }
+        let won = version > local;
+        let incoming = DirChange::Xattr(name.to_vec(), value.clone());
+        let (loser, loser_change) = if won {
+            let c = self
+                .state()
+                .dir_changes
+                .get(&id)
+                .cloned()
+                .unwrap_or(DirChange::Attrs);
+            (local, c)
+        } else {
+            (version, incoming.clone())
+        };
+        let here = super::backing::attrs_of(&st);
+        let copy_name = match &loser_change {
+            DirChange::Attrs => self.conflict_dir(p, id, loser, &here, &[])?,
+            DirChange::Xattr(n, v) => {
+                self.conflict_dir(p, id, loser, &here, &[(n.clone(), v.clone())])?
+            }
+        };
         log::warn!(
-            "replication: attribute change of directory {} from node {origin} meets one \
-             here it was made without; the older is kept as {}",
-            String::from_utf8_lossy(&p),
-            String::from_utf8_lossy(&name)
+            "replication: extended attribute change of directory {} from node {origin} meets              one here it was made without; the older is kept as {}",
+            String::from_utf8_lossy(p),
+            String::from_utf8_lossy(&copy_name)
         );
+        if won {
+            self.note_dir_change(id, incoming);
+        }
         Ok(Some(won))
     }
 
@@ -750,9 +851,27 @@ impl Repl {
                 let Some(p) = self.local_path(Some(*id), path) else {
                     return Ok(false);
                 };
-                let file = self.backing.stat(&p).is_ok_and(|st| {
-                    super::backing::kind_of(&st) == crate::net::wire::NodeKind::File
-                });
+                let kind = self
+                    .backing
+                    .stat(&p)
+                    .ok()
+                    .map(|st| super::backing::kind_of(&st));
+                let file = kind == Some(crate::net::wire::NodeKind::File);
+                if let Some(v) = version.filter(|_| kind == Some(crate::net::wire::NodeKind::Dir)) {
+                    if let Some(won) = self.late_dir_xattr(origin, *id, &p, v, name, value)? {
+                        if won {
+                            self.state().index.set_version(*id, v);
+                        } else {
+                            return Ok(true);
+                        }
+                    } else if !self.superseded(id, v) {
+                        self.state().index.set_version(*id, v);
+                        self.note_dir_change(
+                            *id,
+                            super::core::DirChange::Xattr(name.clone(), value.clone()),
+                        );
+                    }
+                }
                 if let Some(v) = version.filter(|_| file) {
                     if self.unseen(origin, *id) && self.superseded(id, v) {
                         // Issue #54: a late xattr change of a version the

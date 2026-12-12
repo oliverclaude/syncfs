@@ -3608,6 +3608,64 @@ fn late_xattr_on_a_written_file_keeps_both() {
     }
 }
 
+/// Issue #54: node 1's late xattr on directory `d` meets node 2's xattr
+/// on it: the newer change (node 2's, same seq, higher node) stays on
+/// `d`, and an empty conflict directory carries the losing xattr
+/// (Claude, 2026-12-12 15:45).
+#[test]
+fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    eventually("d on node 2", || {
+        std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
+    });
+    let set = |p: std::path::PathBuf, v: &'static [u8]| {
+        rustix::fs::setxattr(p, "user.k", v, rustix::fs::XattrFlags::empty())
+    };
+    std::fs::write(&gate, b"1").unwrap();
+    set(m1.join("d"), b"one").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("setxattr d on node 2", || {
+        set(m2.join("d"), b"two").map_err(Into::into)
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1u16, 2] {
+        let root = c.nodes[n as usize - 1].backing();
+        let mut got: Vec<(bool, Option<Vec<u8>>, usize)> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let f = e.file_name().to_string_lossy().into_owned();
+                f == "d" || f.starts_with("d.syncfs-conflict-")
+            })
+            .map(|e| {
+                assert!(e.path().is_dir(), "node {n}: {:?}", e.path());
+                let mut b = [0u8; 16];
+                let v = rustix::fs::lgetxattr(e.path(), "user.k", &mut b)
+                    .ok()
+                    .map(|l| b[..l].to_vec());
+                let kids = std::fs::read_dir(e.path()).unwrap().count();
+                (e.file_name() == "d", v, kids)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                (false, Some(b"one".to_vec()), 0),
+                (true, Some(b"two".to_vec()), 0)
+            ],
+            "node {n}"
+        );
+    }
+}
+
 /// Issue #54: while the cluster is not on protocol 8 (a node is capped at
 /// 7), an xattr change fails with ENOTSUP; other writes go ahead.
 #[test]

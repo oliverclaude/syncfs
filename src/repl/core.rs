@@ -115,7 +115,21 @@ pub(crate) struct State {
     /// rename of the directory away from the old path arrives.
     pub redirects: BTreeMap<(NodeId, Vec<u8>), (FileId, Vec<u8>)>,
     pub redirects_changed: bool,
+    /// The last change to each directory's attributes or extended
+    /// attributes (issue #54): if it loses a late collision, the empty
+    /// conflict directory carries it. Persisted like `redirects`.
+    pub dir_changes: BTreeMap<FileId, DirChange>,
+    pub dir_changes_changed: bool,
 }
+
+/// A directory's last attribute or extended attribute change (issue #54).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DirChange {
+    Attrs,
+    Xattr(Vec<u8>, Option<Vec<u8>>),
+}
+
+pub(crate) const DIR_CHANGES_KEY: &[u8] = b"dir_changes";
 
 pub(crate) const REDIRECTS_KEY: &[u8] = b"redirects";
 
@@ -427,6 +441,11 @@ impl Repl {
                     None => BTreeMap::new(),
                 },
                 redirects_changed: false,
+                dir_changes: match store.get(Table::Meta, DIR_CHANGES_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                dir_changes_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -1090,6 +1109,8 @@ impl Repl {
                                 disk: self.disk,
                             };
                             s.index.set_version(id, version);
+                            s.dir_changes.insert(id, DirChange::Attrs);
+                            s.dir_changes_changed = true;
                         }
                         let lineage = s.index.lineage(&id);
                         self.append(
@@ -1145,6 +1166,11 @@ impl Repl {
                         disk: self.disk,
                     };
                     s.index.set_version(id, v);
+                    s.dir_changes.insert(
+                        id,
+                        DirChange::Xattr(name.as_bytes().to_vec(), value.clone()),
+                    );
+                    s.dir_changes_changed = true;
                     Some(v)
                 } else {
                     None
@@ -1335,6 +1361,13 @@ impl Repl {
                 Table::Meta,
                 REDIRECTS_KEY.to_vec(),
                 Some(encode(&st.redirects)),
+            ));
+        }
+        if std::mem::take(&mut st.dir_changes_changed) {
+            ops.push((
+                Table::Meta,
+                DIR_CHANGES_KEY.to_vec(),
+                Some(encode(&st.dir_changes)),
             ));
         }
         if std::mem::take(&mut st.inflight_changed) {
