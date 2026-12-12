@@ -86,6 +86,11 @@ impl Repl {
         let (Some(local), Some(path)) = (local, path) else {
             return Ok(false);
         };
+        if !self.backing.exists(&path) {
+            // Removed here: nothing to keep (issue #54, a write the remove
+            // was late for brings the file back).
+            return Ok(false);
+        }
         if !diverged(Some(local), self.me, self.disk, incoming, lineage) {
             return Ok(false);
         }
