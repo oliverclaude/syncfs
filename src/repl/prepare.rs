@@ -339,7 +339,10 @@ impl Repl {
         let id = st
             .index
             .get(&from)
-            .or_else(|| (!exchange && self.backing.exists(&from)).then(|| st.index.id_at(&from)));
+            .or_else(|| self.backing.exists(&from).then(|| st.index.id_at(&from)));
+        if exchange && self.backing.exists(&to) {
+            st.index.id_at(&to);
+        }
         let displaced = if exchange {
             None
         } else {
