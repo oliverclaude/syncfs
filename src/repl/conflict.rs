@@ -141,6 +141,20 @@ impl Repl {
                 target: Vec::new(),
             },
         );
+        // The copy's extended attributes go out as they do for any file
+        // (a dirty-block pull does not carry them; issue #54).
+        for (xname, value) in self.backing.xattrs(&name).unwrap_or_default() {
+            self.append(
+                &mut st,
+                Entry::Xattr {
+                    id: new,
+                    path: name.clone(),
+                    name: xname,
+                    value: Some(value),
+                    version: Some(version),
+                },
+            );
+        }
         let seq = self.append(
             &mut st,
             Entry::Data {

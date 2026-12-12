@@ -3573,3 +3573,60 @@ fn late_dir_attr_change_keeps_an_empty_conflict_dir() {
         assert_eq!(modes, [(false, 0o700), (true, 0o750)], "node {n}");
     }
 }
+
+/// Issue #54: node 1's late xattr on `f` meets node 2's write to it: an
+/// attribute change counts as a write, so the loser is kept as a
+/// whole-file conflict copy (Claude, 2026-12-12).
+#[test]
+fn late_xattr_on_a_written_file_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| {
+            rustix::fs::setxattr(
+                m.join("f"),
+                "user.k",
+                b"one",
+                rustix::fs::XattrFlags::empty(),
+            )
+            .unwrap()
+        },
+        |m| std::fs::write(m.join("f"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "f"), ["initial\n", "two\n"], "node {n}");
+        let root = c.nodes[n as usize - 1].backing();
+        let with: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let mut b = [0u8; 16];
+                rustix::fs::lgetxattr(e.path(), "user.k", &mut b).is_ok()
+            })
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .collect();
+        assert_eq!(with, ["initial\n"], "node {n}");
+    }
+}
+
+/// Issue #54: while the cluster is not on protocol 8 (a node is capped at
+/// 7), an xattr change fails with ENOTSUP; other writes go ahead.
+#[test]
+fn xattr_change_is_refused_while_a_node_is_on_7() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Daemon],
+        &["--lock-lease-timeout", "1s", "--lock-wait", "5s"],
+    );
+    std::fs::write(c.node(1).backing().join("f"), b"initial\n").unwrap();
+    std::fs::write(c.node(2).backing().join("f"), b"initial\n").unwrap();
+    c.node(3).args.push("--max-protocol".into());
+    c.node(3).args.push("7".into());
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let f = c.node(1).mnt().join("f");
+    let r = rustix::fs::setxattr(&f, "user.k", b"v", rustix::fs::XattrFlags::empty());
+    assert_eq!(r, Err(rustix::io::Errno::NOTSUP));
+    std::fs::write(&f, b"still writable\n").unwrap();
+}
