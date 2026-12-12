@@ -945,11 +945,13 @@ created, giving two files at one path). So:
   saved with the index so it survives a restart. An incoming entry whose
   `deps` lack that stamp was made without the local change: it is late.
   Then nothing is silently replaced or removed:
-  - a late rename onto, or a late create (file, directory, symlink) at, a
+  - a late rename onto, a late hard link at, or a late create (file,
+    directory, symlink) at, a
     path that holds another file keeps both: the newer file (by version,
     then file id; an unversioned file loses to a written one) stays at the
     path and the other goes to `name.syncfs-conflict-<file id hex>`, the
-    same name on every node. A directory or symlink moves there whole;
+    same name on every node. A directory, symlink or hard-linked file
+    moves there whole;
   - a late remove of a file changed here meanwhile is dropped, and the
     remover takes the newer copy back;
   - late data and attribute changes keep both versions through the
