@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::config::{Config, LiveDuration, NodeId};
 use crate::fs::{AttrChange, Mutation};
 use crate::lock::LockManager;
-use crate::net::wire::{Entry, FileId, Message, Version};
+use crate::net::wire::{Entry, FileId, Message, NodeKind, Version};
 use crate::net::Network;
 
 use super::backing::{attrs_of, Backing};
@@ -1074,11 +1074,23 @@ impl Repl {
                         drop(s);
                         let stat = node.stat()?;
                         let mut s = self.state();
-                        let version = s.index.version(&id).unwrap_or(Version {
+                        let mut version = s.index.version(&id).unwrap_or(Version {
                             seq: 0,
                             node: self.me,
                             disk: self.disk,
                         });
+                        if super::backing::kind_of(&stat) == NodeKind::Dir {
+                            // An attribute change is a write (issue #54): a
+                            // directory gets a local version one above its
+                            // own, used only to find late changes and pick
+                            // the winner (no voters).
+                            version = Version {
+                                seq: version.seq + 1,
+                                node: self.me,
+                                disk: self.disk,
+                            };
+                            s.index.set_version(id, version);
+                        }
                         let lineage = s.index.lineage(&id);
                         self.append(
                             &mut s,

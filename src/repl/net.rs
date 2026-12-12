@@ -858,7 +858,14 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             st.applied.insert(origin, seq);
             st.applied_changed = true;
             if let Some(id) = super::apply::entry_file(&q.entry) {
-                st.index.set_stamp(id, origin, seq);
+                // A late entry (issue #54) leaves the stamp: the local
+                // change stays unseen until an entry that saw it arrives.
+                let late = st.index.stamp(&id).is_some_and(|(o, s)| {
+                    o != origin && q.deps.iter().find(|(n, _)| *n == o).map_or(0, |(_, d)| *d) < s
+                });
+                if !late {
+                    st.index.set_stamp(id, origin, seq);
+                }
             }
             if matches!(
                 q.entry,

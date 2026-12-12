@@ -34,6 +34,21 @@ pub(crate) fn entry_file(e: &Entry) -> Option<FileId> {
     }
 }
 
+/// The id of the empty directory that keeps directory `id`'s attributes
+/// at `version` after a late attribute change lost (issue #54): the same
+/// on every node.
+fn conflict_dir_id(id: FileId, version: Version) -> FileId {
+    let mut h = blake3::Hasher::new();
+    h.update(b"syncfs directory attribute conflict\0");
+    h.update(&id.0);
+    h.update(&version.seq.to_le_bytes());
+    h.update(&version.node.to_le_bytes());
+    h.update(&version.disk.to_le_bytes());
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    FileId(out)
+}
+
 impl Repl {
     /// Where `id` lives locally: its indexed path, or `hint` if that path
     /// is not taken by another file.
@@ -280,6 +295,71 @@ impl Repl {
         st.redirects
             .insert((origin, old.to_vec()), (dir, here.to_vec()));
         st.redirects_changed = true;
+    }
+
+    /// A late attribute change (issue #54) to the directory `id`: the
+    /// writer had not seen the directory's last change here. The newer
+    /// version (W1) keeps the directory; the other's attributes go to an
+    /// empty directory at a conflict name, made the same way on every
+    /// node. `None`: not such a case; `Some(true)`: the incoming change
+    /// won and is to be applied; `Some(false)`: it lost (its copy is made).
+    fn late_dir_attrs(
+        &self,
+        origin: NodeId,
+        id: FileId,
+        hint: &[u8],
+        version: Version,
+        attrs: &crate::net::wire::Attrs,
+    ) -> Result<Option<bool>, ApplyError> {
+        use crate::net::wire::NodeKind;
+        if version.seq == 0 || !self.unseen(origin, id) {
+            return Ok(None);
+        }
+        let Some(p) = self.local_path(Some(id), hint) else {
+            return Ok(None);
+        };
+        let Ok(st) = self.backing.stat(&p) else {
+            return Ok(None);
+        };
+        if super::backing::kind_of(&st) != NodeKind::Dir {
+            return Ok(None);
+        }
+        let local = self.state().index.version(&id).filter(|v| v.seq > 0);
+        let Some(local) = local else {
+            return Ok(None);
+        };
+        if local == version {
+            return Ok(None);
+        }
+        let won = version > local;
+        let (loser, loser_attrs) = if won {
+            (local, super::backing::attrs_of(&st))
+        } else {
+            (version, *attrs)
+        };
+        let copy = conflict_dir_id(id, loser);
+        let name = super::conflict::fileid_conflict_name(&p, copy);
+        if !self.backing.exists(&name) {
+            self.backing
+                .create(&name, NodeKind::Dir, &loser_attrs, 0, &[])
+                .map_err(ApplyError::Retry)?;
+            self.backing
+                .set_attrs(&name, &loser_attrs)
+                .map_err(ApplyError::Retry)?;
+        }
+        {
+            let mut st = self.state();
+            st.index.insert(&name, copy);
+            st.index.set_version(copy, loser);
+        }
+        self.invalidate_entry(&name);
+        log::warn!(
+            "replication: attribute change of directory {} from node {origin} meets one \
+             here it was made without; the older is kept as {}",
+            String::from_utf8_lossy(&p),
+            String::from_utf8_lossy(&name)
+        );
+        Ok(Some(won))
     }
 
     /// Applies `origin`'s `entry`, which came from `via` (the origin, or a
@@ -629,6 +709,18 @@ impl Repl {
                 lineage,
             } => {
                 let _g = self.hold(*id);
+                if let Some(won) = self.late_dir_attrs(origin, *id, path, *version, attrs)? {
+                    if !won {
+                        return Ok(true);
+                    }
+                    let Some(p) = self.local_path(Some(*id), path) else {
+                        return Ok(false);
+                    };
+                    self.backing.set_attrs(&p, attrs).map_err(skip)?;
+                    self.state().index.set_version(*id, *version);
+                    self.invalidate(&p);
+                    return Ok(true);
+                }
                 if self.superseded(id, *version) {
                     return Ok(false);
                 }

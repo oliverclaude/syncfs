@@ -3529,3 +3529,47 @@ fn late_dir_redirect_survives_a_restart() {
         assert_eq!(inside, ["x\n", "y\n"], "node {n}: {t:?}");
     }
 }
+
+/// Issue #54: node 1's late chmod of directory `d` meets node 2's: an
+/// attribute change is a write, so the newer stays on `d` and the other
+/// is kept as an empty directory at a conflict name with its attributes.
+#[test]
+fn late_dir_attr_change_keeps_an_empty_conflict_dir() {
+    require_fuse!();
+    use std::os::unix::fs::PermissionsExt;
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    eventually("d on node 2", || {
+        std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::set_permissions(m1.join("d"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("chmod d on node 2", || {
+        std::fs::set_permissions(m2.join("d"), std::fs::Permissions::from_mode(0o750))
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1u16, 2] {
+        let root = c.nodes[n as usize - 1].backing();
+        let mut modes: Vec<(bool, u32)> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let f = e.file_name().to_string_lossy().into_owned();
+                f == "d" || f.starts_with("d.syncfs-conflict-")
+            })
+            .map(|e| {
+                let md = std::fs::symlink_metadata(e.path()).unwrap();
+                assert!(md.is_dir(), "node {n}: {:?}", e.path());
+                (e.file_name() == "d", md.permissions().mode() & 0o777)
+            })
+            .collect();
+        modes.sort();
+        assert_eq!(modes, [(false, 0o700), (true, 0o750)], "node {n}");
+    }
+}
