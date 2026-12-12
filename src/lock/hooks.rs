@@ -406,12 +406,21 @@ impl ClusterHooks {
     }
 }
 
+/// The protocol from which xattr changes are taken (issue #54).
+const XATTR_SINCE: u16 = 8;
+
 impl WriteHooks for ClusterHooks {
     fn before(&self, op: &Mutation<'_>) -> Result<OpGuard, Errno> {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
         self.repl.rejoin_gate();
+        if matches!(op, Mutation::Xattr { .. }) && self.repl.net.protocol_target() < XATTR_SINCE {
+            // Issue #54: an xattr change carries a version, which protocol
+            // 7 has no room for; refused until the whole cluster is on 8.
+            log::debug!("locks: xattr change refused: the cluster is not on protocol 8 yet");
+            return Err(Errno::EOPNOTSUPP);
+        }
         match *op {
             Mutation::Write { node, .. }
             | Mutation::Allocate { node, .. }
