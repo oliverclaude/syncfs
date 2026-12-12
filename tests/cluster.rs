@@ -3330,8 +3330,6 @@ fn late_mkdir_at_a_file_keeps_both() {
     }
 }
 
-/// Issue #54: node 1's late file `g` meets node 2's new directory `g`
-
 /// Issue #54: node 1's late symlink `g` meets node 2's: both stay.
 #[test]
 fn late_symlink_at_a_taken_path_keeps_both() {
@@ -3387,8 +3385,6 @@ fn late_chmod_of_a_written_file_keeps_both() {
         assert_eq!(kept(&c, n, "f"), ["initial\n", "two\n"], "node {n}");
     }
 }
-
-/// Issue #54: node 1's late xattr on `f` meets node 2's write to it: a
 
 /// Issue #54: node 1's late exchange of `f` and `g` meets node 2's write
 /// to `f`: an exchange drops no file, so nothing is lost.
