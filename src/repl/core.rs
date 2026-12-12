@@ -1125,13 +1125,30 @@ impl Repl {
             Mutation::Xattr { node, name, .. } => {
                 let path = path_bytes(&node.path()?);
                 let value = node.xattr(name)?;
+                let dir = node
+                    .stat()
+                    .is_ok_and(|st| super::backing::kind_of(&st) == NodeKind::Dir);
                 let mut s = self.state();
                 let id = s.index.id_at(&path);
-                if let Some(sess) = s.sessions.get_mut(&id) {
+                // An xattr change is a write (issue #54): it carries the
+                // version it belongs to.
+                let version = if let Some(sess) = s.sessions.get_mut(&id) {
                     // The session's version goes out (with an `Attr`
                     // entry), so peers' later versions descend from it.
                     sess.meta = true;
-                }
+                    Some(sess.version)
+                } else if dir {
+                    // A directory's local version, as for its attributes.
+                    let v = Version {
+                        seq: s.index.version(&id).map_or(0, |v| v.seq) + 1,
+                        node: self.me,
+                        disk: self.disk,
+                    };
+                    s.index.set_version(id, v);
+                    Some(v)
+                } else {
+                    None
+                };
                 self.append(
                     &mut s,
                     Entry::Xattr {
@@ -1139,6 +1156,7 @@ impl Repl {
                         path,
                         name: name.as_bytes().to_vec(),
                         value,
+                        version,
                     },
                 );
             }

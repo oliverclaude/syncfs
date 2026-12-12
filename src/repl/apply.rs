@@ -745,10 +745,29 @@ impl Repl {
                 path,
                 name,
                 value,
+                version,
             } => {
                 let Some(p) = self.local_path(Some(*id), path) else {
                     return Ok(false);
                 };
+                let file = self.backing.stat(&p).is_ok_and(|st| {
+                    super::backing::kind_of(&st) == crate::net::wire::NodeKind::File
+                });
+                if let Some(v) = version.filter(|_| file) {
+                    if self.unseen(origin, *id) && self.superseded(id, v) {
+                        // Issue #54: a late xattr change of a version the
+                        // file here has passed without it. Its version
+                        // keeps it (with the rest of that version) as a
+                        // conflict copy where it was made; it does not
+                        // land on the newer file.
+                        log::warn!(
+                            "replication: xattr change of {} from node {origin} belongs to a \
+                             version the file here was written without; not applied",
+                            String::from_utf8_lossy(&p)
+                        );
+                        return Ok(false);
+                    }
+                }
                 self.backing
                     .set_xattr(&p, name, value.as_deref())
                     .map_err(skip)?;
