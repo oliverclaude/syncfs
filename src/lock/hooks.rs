@@ -122,7 +122,21 @@ impl ClusterHooks {
         for key in keys {
             let res = self.locks.acquire_file(&key, None, fail_on_held);
             let gap = match res {
-                Ok(a) => refuse_gap && a.handoff_gap,
+                Ok(a) if refuse_gap && !a.handoff_gap.is_empty() => {
+                    if self.repl.gap_allows(&a.handoff_gap) {
+                        self.locks.count_gap_continued();
+                        log::warn!(
+                            "lock handoff: {key}: going ahead without the entries {:?} \
+                             (origin, journal head) after handoff_gap_timeout; late \
+                             changes of those nodes become conflict copies",
+                            a.handoff_gap
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Ok(_) => false,
                 Err(e) => {
                     for k in &taken {
                         release(&self.locks, &self.repl, k);
@@ -392,12 +406,21 @@ impl ClusterHooks {
     }
 }
 
+/// The protocol from which xattr changes are taken (issue #54).
+const XATTR_SINCE: u16 = 8;
+
 impl WriteHooks for ClusterHooks {
     fn before(&self, op: &Mutation<'_>) -> Result<OpGuard, Errno> {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
         self.repl.rejoin_gate();
+        if matches!(op, Mutation::Xattr { .. }) && self.repl.net.protocol_target() < XATTR_SINCE {
+            // Issue #54: an xattr change carries a version, which protocol
+            // 7 has no room for; refused until the whole cluster is on 8.
+            log::debug!("locks: xattr change refused: the cluster is not on protocol 8 yet");
+            return Err(Errno::EOPNOTSUPP);
+        }
         match *op {
             Mutation::Write { node, .. }
             | Mutation::Allocate { node, .. }

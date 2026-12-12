@@ -18,6 +18,129 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-12 — Lock handoff: continue after a timeout; late entries become conflict copies (#54)
+
+**Issue:** [#54](https://github.com/oliverclaude/syncfs/issues/54), the
+follow-up to #42 / PR #53: EBUSY forever is not acceptable when the
+previous holder dies and never comes back. Direction (option 1), chosen
+by Claude 2026-12-11 23:08 SAST: after a timeout, creates, links and
+renames under a lock taken across a handoff gap go ahead; the missing
+holder's late entries become conflict copies, the newer file stays.
+Rejected: renames carrying the replaced id (needs protocol 8), and
+evicting the dead node.
+
+Choices (12 Dec 05:21 SAST unless noted):
+
+- **Shape of (1): format A, chosen by Claude** (16:16 SAST): `Attr` and
+  `Xattr` each get an optional last field, written as a unit (no bytes)
+  on protocol 7 connections and read back as `None`, with journal
+  records on disk migrated. A directory's `Attr` carries its full set of
+  extended attributes (`xattrs`; applying it replaces the directory's
+  set); a directory's `Xattr` carries its mode, uid and gid
+  (`mode_owner`), **not its times** (the times option, "yes", was
+  rejected). Rejected: B (`Xattr` only, one entry per xattr, `Attr`'s
+  shape unchanged); C (a new directory snapshot entry type). This
+  extends the 14:13 mechanism (the 7 encoding of `Xattr`) to `Attr` by
+  Claude's choice; it bears on #40. Protocol 8 is not in `main` yet, so
+  no protocol 9 is needed. Not chosen by Claude (mechanics): the
+  conflict directory keeps the loser as its entry would: an attribute
+  change keeps its attributes and its whole xattr set; an xattr change
+  keeps that xattr with the directory's mode and owner (no times). Each
+  node keeps its directory's last change kind (`dir_changes`, kept from
+  15:45) so the node whose own change lost builds the copy its peers
+  build from the entry.
+- **Directory entries carry both kinds of change: option (1), chosen by
+  Claude** (16:13 SAST), for a late directory attribute change meeting a
+  late xattr change to the same directory (either way round): the
+  entries carry both, so the directory itself converges on every node.
+  Rejected: (2) only the conflict copy agrees; (3) document it as a known
+  gap.
+- **Late xattr change on a directory: (a), chosen by Claude** (15:45
+  SAST): when a late xattr change on a directory loses under W1 (version,
+  file id), an empty conflict directory carries the losing xattr, as for
+  a late directory attribute change (09:27 (ii)). Rejected: (b) a full
+  attribute snapshot on directory xattr changes; (c) leave it as it was
+  (applied as before).
+  Not chosen by Claude (mechanics): each node keeps, per directory, its
+  last attribute or xattr change (store Meta key `dir_changes`), so the
+  node whose own change lost knows what the conflict directory carries
+  (still needed after 16:16: the peers build the copy from the entry, so
+  the loser's node must build the same one).
+- **1A, chosen by Claude:** detect late entries with the journal `deps`
+  vector plus a per-file stamp (the last entry that changed the file
+  here), persisted. No wire change, no protocol bump.
+- **2 S1, chosen by Claude:** a create, link or rename that hits a gap
+  gets `EBUSY` until the timeout has passed since the gap began, then
+  goes ahead; not blocking inside the operation.
+- **3B, chosen by Claude** (05:22 SAST): a new setting
+  `handoff_gap_timeout`, default 30 s (the same as `freshness_timeout`).
+  Rejected: reusing `freshness_timeout`, and `lock_wait`.
+- **4 L3, chosen by Claude:** every entry type goes through the generic
+  vector-clock check, not only rename-onto.
+- **5 W1, chosen by Claude:** the winner is decided by the existing
+  (version, file id) rule; the loser goes to the deterministic
+  `name.syncfs-conflict-<file id hex>` name.
+- **6A, chosen by Claude:** the stamp lives in the index record and is
+  flushed with the store.
+- **Late directory create vs a file at the path (either way round),
+  chosen by Claude** (08:56 SAST): sideline the loser as a conflict copy
+  (not refuse and log).
+- **Protocol 7 encoding of Xattr: (a), chosen by Claude** (14:13 SAST):
+  on connections running protocol 7 an `Xattr` is sent without the
+  version (its old shape); on 8 with it. Entries received on 7 get no
+  version and are applied as before. This takes #40's mirror-types idea
+  for this one entry only; no other #40 work. Rejected: (b) all of #40
+  now; (c) strip pre-upgrade Xattr entries in the migration; (d) hold all
+  Xattr entries until the cluster is on 8. (16:16: the same mechanism
+  now also covers `Attr`, see below.)
+- **Refused xattr errno: (a) ENOTSUP, chosen by Claude** (10:10 SAST),
+  while the cluster is not on 8. Rejected: (b) EBUSY; (c) EROFS.
+- **Xattr entry shape, chosen by Claude** (10:10 SAST): the version goes
+  into the existing `Xattr` entry (its last field), with a migration for
+  journals on disk (old records read with no version and written again).
+  Rejected: a new versioned entry type.
+- Not chosen by Claude (mechanics he did not object to): "on 8" means
+  this node's saved protocol target is at least 8; the protocol tests'
+  fake 8 moved to 9.
+- **Xattr changes on a protocol 7 cluster: (c), chosen by Claude**
+  (09:46 SAST): refuse xattr changes until the whole cluster is on
+  protocol 8; from then on xattr entries carry a version (09:27 b). None
+  of #40's protocol 7 encoding work.
+- **Directory versions: (b), chosen by Claude** (09:46 SAST): a local
+  version bump on each directory attribute change (one above the current
+  version, this node, this disk), used only for late detection and W1,
+  with no voter changes. Rejected: (a) full lock and voter versions for
+  directories.
+- **Dir vs file, the losing directory's later entries: (b), chosen by
+  Claude** (09:27 SAST): keep W1, and redirect the other node's later
+  entries under the losing directory's old path to its conflict name,
+  with a new map saved in the store (Meta key `redirects`) that survives
+  restarts. Rejected: (a) a directory always wins against a file (departs
+  from W1); (c) entries carry their parent's id (a wire change).
+- **Xattr version: (b), chosen by Claude** (09:27 SAST): add a version to
+  the Xattr entry, a wire change with a protocol bump from 7 to 8 —
+  Claude's chosen exception to 1A, for xattrs only. Rejected: (a) an
+  extra versioned Attr entry.
+- **Directory conflict copy after a late attribute change: (ii), chosen
+  by Claude** (09:27 SAST): an empty directory at the conflict name that
+  carries the losing attributes. Rejected: (i) the newer attributes win
+  with no copy; (iii) copy the whole subtree.
+- **Attribute change counts as a write, chosen by Claude** (09:02 SAST):
+  a change to mode, owner, times or xattrs of a file or directory gets
+  the same late-entry check, W1 winner, conflict-copy handling and
+  stamp/version bump as a data write, with no separate attribute path.
+  It replaces the 08:56 answer "late xattr change: whole-file conflict
+  copy (c)". Implemented for files (data, mode, owner, times, xattrs)
+  and for directory mode, owner and times; a late xattr change to a
+  directory: see 15:45 (a); a late directory xattr change against a late
+  directory attribute change (either way round): see 16:13 (1).
+
+Not chosen by Claude, forced by the code: the index's old-record read
+chain gets one more step (`FileRecV1`, the record before the stamp), as
+for earlier record changes; records without a stamp count as seen.
+
+Decided, not yet merged.
+
 ## 2026-12-11 — Lock handoff: creates and renames during a handoff gap (#42)
 
 **Issue:** [#42](https://github.com/oliverclaude/syncfs/issues/42). The
@@ -32,9 +155,10 @@ conflict copy.
 2026-12-11** (21:34 SAST): when a lock's handoff went ahead without the
 previous holders' entries, a create (file, directory, symlink, special
 file), hard link or rename under that lock fails with `EBUSY`. Every
-acquisition checks again, so this lasts until the missing entries are
+acquisition checks again, so this lasted until the missing entries were
 applied here. Writes to existing files, unlinks and rmdirs are unchanged.
-Decided, not yet merged.
+Merged in PR #53 (b5f9d94). Amended by #54 (2026-12-12): the `EBUSY` now
+ends once `handoff_gap_timeout` has passed since the gap began.
 
 Rejected (with the tradeoffs noted when the options were offered):
 

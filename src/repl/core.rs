@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::config::{Config, LiveDuration, NodeId};
 use crate::fs::{AttrChange, Mutation};
 use crate::lock::LockManager;
-use crate::net::wire::{Entry, FileId, Message, Version};
+use crate::net::wire::{Entry, FileId, Message, ModeOwner, NodeKind, Version};
 use crate::net::Network;
 
 use super::backing::{attrs_of, Backing};
@@ -108,7 +108,30 @@ pub(crate) struct State {
     /// A namespace change journaled and not yet confirmed (or compensated).
     pub inflight: Option<super::prepare::Inflight>,
     pub inflight_changed: bool,
+    /// Directories of another node that lost a late collision here and
+    /// went to a conflict name (issue #54): (origin, its path there) ->
+    /// (the directory's id, its path here). That origin's later entries
+    /// under the old path apply under the conflict name, until its own
+    /// rename of the directory away from the old path arrives.
+    pub redirects: BTreeMap<(NodeId, Vec<u8>), (FileId, Vec<u8>)>,
+    pub redirects_changed: bool,
+    /// The last change to each directory's attributes or extended
+    /// attributes (issue #54): if it loses a late collision, the empty
+    /// conflict directory carries it. Persisted like `redirects`.
+    pub dir_changes: BTreeMap<FileId, DirChange>,
+    pub dir_changes_changed: bool,
 }
+
+/// A directory's last attribute or extended attribute change (issue #54).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DirChange {
+    Attrs,
+    Xattr(Vec<u8>, Option<Vec<u8>>),
+}
+
+pub(crate) const DIR_CHANGES_KEY: &[u8] = b"dir_changes";
+
+pub(crate) const REDIRECTS_KEY: &[u8] = b"redirects";
 
 const CLEAN_KEY: &[u8] = b"clean";
 pub(crate) const LINKS_SCANNED_KEY: &[u8] = b"links_scanned";
@@ -200,6 +223,15 @@ pub struct Repl {
     pub(crate) peers: Vec<NodeId>,
     /// A reload can change it ([`Repl::set_timings`]).
     pub(crate) freshness_timeout: LiveDuration,
+    /// How long creates, links and renames are refused after a handoff
+    /// gap begins (see [`Repl::gap_allows`]).
+    pub(crate) handoff_gap_timeout: std::time::Duration,
+    /// Per (origin, journal head) of a handoff gap: when it was first
+    /// met (see [`Repl::gap_allows`]). In memory only.
+    pub(crate) gaps: Mutex<BTreeMap<(NodeId, u64), Instant>>,
+    /// Late creates (issue #54) waiting for their file's version to
+    /// arrive, since when (see [`Repl::apply_create_at_taken_path`]).
+    pub(crate) late_waits: Mutex<BTreeMap<FileId, Instant>>,
     pub(crate) backing: Backing,
     pub(crate) st: Mutex<State>,
     pub(crate) cv: Condvar,
@@ -380,6 +412,9 @@ impl Repl {
             block_size: cfg.block_size.0,
             peers,
             freshness_timeout: LiveDuration::new(cfg.freshness_timeout.get()),
+            handoff_gap_timeout: cfg.handoff_gap_timeout.get(),
+            gaps: Mutex::new(BTreeMap::new()),
+            late_waits: Mutex::new(BTreeMap::new()),
             backing: Backing::open(backing_dir)?,
             st: Mutex::new(State {
                 index,
@@ -401,6 +436,16 @@ impl Repl {
                 locked_here: HashMap::new(),
                 inflight: Repl::load_inflight(store.as_ref())?,
                 inflight_changed: false,
+                redirects: match store.get(Table::Meta, REDIRECTS_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                redirects_changed: false,
+                dir_changes: match store.get(Table::Meta, DIR_CHANGES_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                dir_changes_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -748,7 +793,11 @@ impl Repl {
         let deps = self.deps(st);
         st.counters.entries_made += 1;
         let key = versioned(&entry);
+        let file = super::apply::entry_file(&entry);
         let seq = st.journal.append(deps, entry);
+        if let Some(id) = file {
+            st.index.set_stamp(id, self.me, seq);
+        }
         if let Some(k) = key {
             // A later entry of an ended session's version (a suspect
             // resent after a restart): it is the final one now.
@@ -1044,12 +1093,30 @@ impl Repl {
                         drop(s);
                         let stat = node.stat()?;
                         let mut s = self.state();
-                        let version = s.index.version(&id).unwrap_or(Version {
+                        let mut version = s.index.version(&id).unwrap_or(Version {
                             seq: 0,
                             node: self.me,
                             disk: self.disk,
                         });
+                        if super::backing::kind_of(&stat) == NodeKind::Dir {
+                            // An attribute change is a write (issue #54): a
+                            // directory gets a local version one above its
+                            // own, used only to find late changes and pick
+                            // the winner (no voters).
+                            version = Version {
+                                seq: version.seq + 1,
+                                node: self.me,
+                                disk: self.disk,
+                            };
+                            s.index.set_version(id, version);
+                            s.dir_changes.insert(id, DirChange::Attrs);
+                            s.dir_changes_changed = true;
+                        }
                         let lineage = s.index.lineage(&id);
+                        // A directory's entry carries its whole set of
+                        // extended attributes (issue #54).
+                        let xattrs = (super::backing::kind_of(&stat) == NodeKind::Dir)
+                            .then(|| self.backing.xattrs(&path).unwrap_or_default());
                         self.append(
                             &mut s,
                             Entry::Attr {
@@ -1058,6 +1125,7 @@ impl Repl {
                                 version,
                                 attrs: attrs_of(&stat),
                                 lineage,
+                                xattrs,
                             },
                         );
                     }
@@ -1083,13 +1151,42 @@ impl Repl {
             Mutation::Xattr { node, name, .. } => {
                 let path = path_bytes(&node.path()?);
                 let value = node.xattr(name)?;
+                let dir_stat = node
+                    .stat()
+                    .ok()
+                    .filter(|st| super::backing::kind_of(st) == NodeKind::Dir);
+                let dir = dir_stat.is_some();
+                let mode_owner = dir_stat.map(|st| ModeOwner {
+                    mode: st.st_mode & 0o7777,
+                    uid: st.st_uid,
+                    gid: st.st_gid,
+                });
                 let mut s = self.state();
                 let id = s.index.id_at(&path);
-                if let Some(sess) = s.sessions.get_mut(&id) {
+                // An xattr change is a write (issue #54): it carries the
+                // version it belongs to.
+                let version = if let Some(sess) = s.sessions.get_mut(&id) {
                     // The session's version goes out (with an `Attr`
                     // entry), so peers' later versions descend from it.
                     sess.meta = true;
-                }
+                    Some(sess.version)
+                } else if dir {
+                    // A directory's local version, as for its attributes.
+                    let v = Version {
+                        seq: s.index.version(&id).map_or(0, |v| v.seq) + 1,
+                        node: self.me,
+                        disk: self.disk,
+                    };
+                    s.index.set_version(id, v);
+                    s.dir_changes.insert(
+                        id,
+                        DirChange::Xattr(name.as_bytes().to_vec(), value.clone()),
+                    );
+                    s.dir_changes_changed = true;
+                    Some(v)
+                } else {
+                    None
+                };
                 self.append(
                     &mut s,
                     Entry::Xattr {
@@ -1097,6 +1194,8 @@ impl Repl {
                         path,
                         name: name.as_bytes().to_vec(),
                         value,
+                        version,
+                        mode_owner,
                     },
                 );
             }
@@ -1131,6 +1230,7 @@ impl Repl {
                 version: sess.version,
                 attrs,
                 lineage,
+                xattrs: None,
             }
         })
     }
@@ -1269,6 +1369,20 @@ impl Repl {
         for id in leaving {
             st.window.remove(&id);
             ops.push((Table::Window, id.0.to_vec(), None));
+        }
+        if std::mem::take(&mut st.redirects_changed) {
+            ops.push((
+                Table::Meta,
+                REDIRECTS_KEY.to_vec(),
+                Some(encode(&st.redirects)),
+            ));
+        }
+        if std::mem::take(&mut st.dir_changes_changed) {
+            ops.push((
+                Table::Meta,
+                DIR_CHANGES_KEY.to_vec(),
+                Some(encode(&st.dir_changes)),
+            ));
         }
         if std::mem::take(&mut st.inflight_changed) {
             ops.push((

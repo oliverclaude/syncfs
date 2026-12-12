@@ -440,8 +440,15 @@ logged at warn level at most once a minute.
 
 ### Protocol versions and upgrades
 
-Each build speaks a range of protocol versions (today 7 to 7; protocol 8
-will be the first that is negotiated). The cluster runs at one target
+Each build speaks a range of protocol versions (today 7 to 8; protocol 8
+is the first that is negotiated). Protocol 8 adds a version and, for a
+directory, its mode and owner to `Xattr` journal entries, and a
+directory's set of extended attributes to `Attr` entries (issue #54); on a
+connection running 7 both go in their protocol 7 shape (without these,
+applied as before). Journal records written
+before these fields existed are read without them and written again in
+the new layout. Until the cluster's target is 8, xattr changes
+fail with `ENOTSUP`. The cluster runs at one target
 version and moves to a newer one by itself once every configured node can
 speak it. There is no manual trigger.
 
@@ -638,6 +645,8 @@ Consequences of path keys, by design:
 | Lock held by another node | wait up to `lock_wait` (default 10 s), then `EBUSY`; `lock_wait: 0` fails at once |
 | Rename involving a path another node holds a lock on | `EBUSY` at once |
 | The previous holder's changes not applied here within `freshness_timeout` although it is reachable (see [Lock handoff](#lock-handoff)) | `EBUSY` |
+| Create, hard link or rename under a lock whose handoff went ahead without an unreachable previous holder's entries, before `handoff_gap_timeout` (default 30 s) has passed since that gap began (see [Lock handoff](#lock-handoff)) | `EBUSY` |
+| Xattr change (set or remove) while the cluster's protocol target is below 8 (a node still speaks only 7; see [Protocol versions and upgrades](#protocol-versions-and-upgrades)) | `ENOTSUP` |
 | Lease lapsed (quorum lost while holding) | writes try to re-acquire; `EROFS` if that fails |
 | Voters still in their start-up grace period (below), or not answering, until `lock_wait` | `EROFS` |
 
@@ -933,8 +942,48 @@ created, giving two files at one path). So:
   create or rename at that path would otherwise later replace or move the
   new name's file with no conflict copy (#42). Every acquisition checks
   again, so these keep failing until the missing entries are applied here
-  (the previous holder or a peer that has them is reachable again);
-  writes to existing files, unlinks and rmdirs go ahead as before.
+  (the previous holder or a peer that has them is reachable again), or
+  until `handoff_gap_timeout` (default 30 s) has passed since the gap (that
+  origin and journal head) began. After that they go ahead
+  (`handoff_gap_continued` in the lock counters) and the previous holder's
+  entries, if they arrive later, are treated as late (below, #54). Writes
+  to existing files, unlinks and rmdirs go ahead as before.
+- **Late entries (#54).** Each file's index record keeps a *stamp*: the
+  journal entry (origin, sequence number) that last changed it here,
+  saved with the index so it survives a restart. An incoming entry whose
+  `deps` lack that stamp was made without the local change: it is late.
+  Then nothing is silently replaced or removed:
+  - a late rename onto, a late hard link at, or a late create (file,
+    directory, symlink) at, a
+    path that holds another file keeps both: the newer file (by version,
+    then file id; an unversioned file loses to a written one) stays at the
+    path and the other goes to `name.syncfs-conflict-<file id hex>`, the
+    same name on every node. A directory, symlink or hard-linked file
+    moves there whole. When another node's directory loses this way, that
+    node's later entries under the directory's old path (made before it
+    heard of the collision) apply under the conflict name instead, until
+    its own move of the directory arrives; this redirect is saved in the
+    store and survives a restart;
+  - a late remove of a file changed here meanwhile is dropped, and the
+    remover takes the newer copy back;
+  - late data and attribute changes keep both versions through the
+    lineage check (see [Lineage and conflict copies](#lineage-and-conflict-copies));
+  - an xattr change carries the version of the file it belongs to (on
+    protocol 8); a late one for a version the file here was written
+    without is not applied, and the conflict copy of that version keeps
+    it (conflict copies journal their xattrs);
+  - an attribute change counts as a write. A directory gets a local
+    version (one above its own) on each attribute or xattr change; of two
+    late changes to one directory the newer stays on it and the other is
+    kept on an empty directory at a conflict name: an attribute change
+    keeps its attributes and extended attributes, an xattr change its
+    xattr with the directory's mode and owner. A directory's attribute
+    entry carries its whole set of extended attributes (applying it
+    replaces the directory's set) and its xattr entry the mode and owner
+    (not the times), so the directory itself ends the same on every node
+    whichever kind of change wins (protocol 8; on 7 they go without);
+  - an exchange (`RENAME_EXCHANGE`) never drops a file, so a late one is
+    applied as it is.
 - A create that finds the name taken in the meantime (a peer's create
   applied during the wait) opens the existing file instead, unless the
   application asked for `O_EXCL`.

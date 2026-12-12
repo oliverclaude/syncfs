@@ -8,12 +8,67 @@ use crate::net::wire::{Entry, FileId, Message, PullMode, Version};
 use super::core::Repl;
 use super::net::ApplyError;
 
+/// What a late change to a directory carries (issue #54).
+enum LateDir<'a> {
+    /// An attribute change: its attributes and extended attributes.
+    Attrs(
+        &'a crate::net::wire::Attrs,
+        &'a Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    ),
+    /// An xattr change: the xattr and the directory's mode and owner.
+    Xattr(
+        &'a [u8],
+        &'a Option<Vec<u8>>,
+        &'a Option<crate::net::wire::ModeOwner>,
+    ),
+}
+
+/// What an empty conflict directory keeps (issue #54).
+enum Kept {
+    Full(crate::net::wire::Attrs, Vec<(Vec<u8>, Vec<u8>)>),
+    Xattr(crate::net::wire::ModeOwner, Vec<u8>, Option<Vec<u8>>),
+}
+
 fn skip(e: io::Error) -> ApplyError {
     ApplyError::Skip(e)
 }
 
 /// Ok(false): nothing to do (already there, or superseded).
 type Applied = Result<bool, ApplyError>;
+
+thread_local! {
+    /// The `deps` of the entry this thread is applying (issue #54).
+    static DEPS: std::cell::RefCell<Option<Vec<(NodeId, u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The file an entry changes, if it names one.
+pub(crate) fn entry_file(e: &Entry) -> Option<FileId> {
+    match e {
+        Entry::Create { id, .. }
+        | Entry::Link { id, .. }
+        | Entry::Attr { id, .. }
+        | Entry::Xattr { id, .. }
+        | Entry::Data { id, .. }
+        | Entry::Sideline { id, .. } => Some(*id),
+        Entry::Remove { id, .. } | Entry::Rename { id, .. } => *id,
+    }
+}
+
+/// The id of the empty directory that keeps directory `id`'s attributes
+/// at `version` after a late attribute change lost (issue #54): the same
+/// on every node.
+fn conflict_dir_id(id: FileId, version: Version) -> FileId {
+    let mut h = blake3::Hasher::new();
+    h.update(b"syncfs directory attribute conflict\0");
+    h.update(&id.0);
+    h.update(&version.seq.to_le_bytes());
+    h.update(&version.node.to_le_bytes());
+    h.update(&version.disk.to_le_bytes());
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    FileId(out)
+}
 
 impl Repl {
     /// Where `id` lives locally: its indexed path, or `hint` if that path
@@ -148,9 +203,262 @@ impl Repl {
         );
     }
 
+    /// [`Repl::apply`] of `origin`'s entry whose writer had applied
+    /// `deps` (origin, seq) when it made it: a collision with a local file
+    /// whose last change those deps lack is resolved as a conflict
+    /// (issue #54; see [`Repl::unseen`]).
+    pub(crate) fn apply_with_deps(
+        &self,
+        origin: NodeId,
+        via: NodeId,
+        deps: &[(NodeId, u64)],
+        entry: &Entry,
+    ) -> Applied {
+        // The origin's own earlier entries are always seen.
+        let mut seen: Vec<(NodeId, u64)> =
+            deps.iter().filter(|(n, _)| *n != origin).copied().collect();
+        seen.push((origin, u64::MAX));
+        DEPS.with(|d| *d.borrow_mut() = Some(seen));
+        let r = self.apply(origin, via, entry);
+        DEPS.with(|d| *d.borrow_mut() = None);
+        r
+    }
+
+    /// Whether `origin`'s entry being applied (see
+    /// [`Repl::apply_with_deps`]) was made without the change that last
+    /// touched the local file `local`: its writer had not applied that
+    /// change's entry (a handoff gap, issue #54). False without deps (or
+    /// without a stamp): treated as seen, the behaviour before #54.
+    pub(crate) fn unseen(&self, _origin: NodeId, local: FileId) -> bool {
+        self.unseen_create(local)
+    }
+
+    /// [`Repl::unseen`] without the origin (the caller does not have it
+    /// at hand; the deps already count the origin's own entries as seen).
+    pub(crate) fn unseen_create(&self, local: FileId) -> bool {
+        let Some((o, q)) = self.state().index.stamp(&local) else {
+            return false;
+        };
+        DEPS.with(|d| {
+            d.borrow()
+                .as_ref()
+                .is_some_and(|deps| deps.iter().find(|(n, _)| *n == o).map_or(0, |(_, s)| *s) < q)
+        })
+    }
+
+    /// Whether the file at `path` here had a change `origin`'s entry
+    /// being applied was made without (see [`Repl::unseen`]).
+    fn late_at(&self, origin: NodeId, path: &[u8]) -> bool {
+        let here = self.state().index.get(path);
+        here.is_some_and(|k| self.unseen(origin, k))
+    }
+
+    /// `origin`'s entry with its paths under a redirected directory (see
+    /// [`State::redirects`](super::core::State::redirects)) moved to the
+    /// directory's conflict name here; `None` if nothing moves. A rename
+    /// of the directory itself away from its old path ends the redirect.
+    fn redirected(&self, origin: NodeId, entry: &Entry) -> Option<Entry> {
+        let mut st = self.state();
+        if !st.redirects.keys().any(|(o, _)| *o == origin) {
+            return None;
+        }
+        let file = entry_file(entry);
+        let mut ended = None;
+        let mut moved = false;
+        let mut e = entry.clone();
+        {
+            let mut fix = |p: &mut Vec<u8>, own: bool| {
+                for ((o, old), (dir, here)) in st.redirects.iter() {
+                    if *o != origin {
+                        continue;
+                    }
+                    let under = p.len() > old.len() && p.starts_with(old) && p[old.len()] == b'/';
+                    let itself = p == old && file == Some(*dir);
+                    if itself && own {
+                        ended = Some((*o, old.clone()));
+                    }
+                    if under || itself {
+                        let mut n = here.clone();
+                        n.extend_from_slice(&p[old.len()..]);
+                        *p = n;
+                        moved = true;
+                        return;
+                    }
+                }
+            };
+            match &mut e {
+                Entry::Rename { from, to, .. } | Entry::Sideline { from, to, .. } => {
+                    fix(from, true);
+                    fix(to, false);
+                }
+                Entry::Link { existing, path, .. } => {
+                    fix(existing, false);
+                    fix(path, false);
+                }
+                Entry::Create { path, .. }
+                | Entry::Remove { path, .. }
+                | Entry::Attr { path, .. }
+                | Entry::Xattr { path, .. }
+                | Entry::Data { path, .. } => fix(path, false),
+            }
+        }
+        if let Some(k) = ended {
+            st.redirects.remove(&k);
+            st.redirects_changed = true;
+        }
+        moved.then_some(e)
+    }
+
+    /// From now on, `origin`'s entries under `old` (directory `dir`
+    /// there) apply under `here` (issue #54).
+    pub(crate) fn redirect(&self, origin: NodeId, dir: FileId, old: &[u8], here: &[u8]) {
+        let mut st = self.state();
+        st.redirects
+            .insert((origin, old.to_vec()), (dir, here.to_vec()));
+        st.redirects_changed = true;
+    }
+
+    /// Makes the empty conflict directory that keeps what lost a late
+    /// change to directory `id` (issue #54), at a name the same on every
+    /// node.
+    fn conflict_dir(
+        &self,
+        p: &[u8],
+        id: FileId,
+        loser: Version,
+        kept: &Kept,
+    ) -> Result<Vec<u8>, ApplyError> {
+        use crate::net::wire::NodeKind;
+        let copy = conflict_dir_id(id, loser);
+        let name = super::conflict::fileid_conflict_name(p, copy);
+        if !self.backing.exists(&name) {
+            let retry = ApplyError::Retry;
+            match kept {
+                Kept::Full(attrs, xattrs) => {
+                    self.backing
+                        .create(&name, NodeKind::Dir, attrs, 0, &[])
+                        .map_err(retry)?;
+                    self.backing.set_attrs(&name, attrs).map_err(retry)?;
+                    self.backing.replace_xattrs(&name, xattrs).map_err(retry)?;
+                }
+                Kept::Xattr(mo, xname, value) => {
+                    // No times are kept: the change carried none.
+                    let attrs = crate::net::wire::Attrs {
+                        mode: mo.mode,
+                        uid: mo.uid,
+                        gid: mo.gid,
+                        mtime: (0, 0),
+                        atime: (0, 0),
+                    };
+                    self.backing
+                        .create(&name, NodeKind::Dir, &attrs, 0, &[])
+                        .map_err(retry)?;
+                    self.backing.set_mode_owner(&name, mo).map_err(retry)?;
+                    self.backing
+                        .set_xattr(&name, xname, value.as_deref())
+                        .map_err(retry)?;
+                }
+            }
+        }
+        {
+            let mut st = self.state();
+            st.index.insert(&name, copy);
+            st.index.set_version(copy, loser);
+        }
+        self.invalidate_entry(&name);
+        Ok(name)
+    }
+
+    /// Records what last changed directory `id`'s attributes or extended
+    /// attributes here (issue #54), so a conflict directory made when it
+    /// loses carries what the peers' copy of it carries.
+    fn note_dir_change(&self, id: FileId, change: super::core::DirChange) {
+        let mut st = self.state();
+        if st.dir_changes.get(&id) != Some(&change) {
+            st.dir_changes.insert(id, change);
+            st.dir_changes_changed = true;
+        }
+    }
+
+    /// A late change (issue #54) to the directory `id`: the writer had
+    /// not seen the directory's last change here. The newer version (W1)
+    /// keeps the directory; the other change goes to an empty directory
+    /// at a conflict name, made the same way on every node: an attribute
+    /// change keeps its attributes and extended attributes, an xattr
+    /// change its xattr with the directory's mode and owner. `None`: not
+    /// such a case; `Some(true)`: the incoming change won and is to be
+    /// applied; `Some(false)`: it lost (its copy is made).
+    fn late_dir_change(
+        &self,
+        origin: NodeId,
+        id: FileId,
+        hint: &[u8],
+        version: Version,
+        incoming: LateDir<'_>,
+    ) -> Result<Option<bool>, ApplyError> {
+        use super::core::DirChange;
+        use crate::net::wire::{ModeOwner, NodeKind};
+        if version.seq == 0 || !self.unseen(origin, id) {
+            return Ok(None);
+        }
+        let Some(p) = self.local_path(Some(id), hint) else {
+            return Ok(None);
+        };
+        let Ok(st) = self.backing.stat(&p) else {
+            return Ok(None);
+        };
+        if super::backing::kind_of(&st) != NodeKind::Dir {
+            return Ok(None);
+        }
+        let Some(local) = self.state().index.version(&id).filter(|v| v.seq > 0) else {
+            return Ok(None);
+        };
+        if local == version {
+            return Ok(None);
+        }
+        let won = version > local;
+        let here = ModeOwner {
+            mode: st.st_mode & 0o7777,
+            uid: st.st_uid,
+            gid: st.st_gid,
+        };
+        let (loser, kept) = if won {
+            let last = self.state().dir_changes.get(&id).cloned();
+            let kept = match last {
+                Some(DirChange::Xattr(n, v)) => Kept::Xattr(here, n, v),
+                _ => Kept::Full(
+                    super::backing::attrs_of(&st),
+                    self.backing.xattrs(&p).unwrap_or_default(),
+                ),
+            };
+            (local, kept)
+        } else {
+            let kept = match incoming {
+                LateDir::Attrs(a, x) => Kept::Full(*a, x.clone().unwrap_or_default()),
+                LateDir::Xattr(n, v, mo) => Kept::Xattr(mo.unwrap_or(here), n.to_vec(), v.clone()),
+            };
+            (version, kept)
+        };
+        let name = self.conflict_dir(&p, id, loser, &kept)?;
+        log::warn!(
+            "replication: change of directory {} from node {origin} meets one here it was made \
+             without; the older is kept as {}",
+            String::from_utf8_lossy(&p),
+            String::from_utf8_lossy(&name)
+        );
+        Ok(Some(won))
+    }
+
     /// Applies `origin`'s `entry`, which came from `via` (the origin, or a
     /// node forwarding it: then data comes from `via` too).
     pub(crate) fn apply(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
+        if let Some(e) = self.redirected(origin, entry) {
+            return self.apply_here(origin, via, &e);
+        }
+        self.apply_here(origin, via, entry)
+    }
+
+    fn apply_here(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
         if let Some((id, _)) = super::core::versioned(entry) {
             if self.state().locked_here.contains_key(&id) {
                 // This node's session on the file started after the entry's
@@ -179,12 +487,24 @@ impl Repl {
                         self.state().index.insert(path, *id);
                         return Ok(false);
                     }
-                    if *kind == crate::net::wire::NodeKind::File {
+                    // Issue #54: a late create (its writer had not seen the
+                    // local file's last change) of any kind keeps both too.
+                    let late = known.is_some_and(|k| self.unseen(origin, k));
+                    if *kind == crate::net::wire::NodeKind::File || late {
                         // Two FileIds at one path: pick a winner, keep the
                         // loser as a conflict copy. Never Skip (that still
                         // advances applied; issue #2).
-                        return self
-                            .apply_create_at_taken_path(*id, path, *kind, attrs, *rdev, target);
+                        let r =
+                            self.apply_create_at_taken_path(*id, path, *kind, attrs, *rdev, target);
+                        let name = super::conflict::fileid_conflict_name(path, *id);
+                        if *kind == crate::net::wire::NodeKind::Dir
+                            && self.state().index.get(&name) == Some(*id)
+                        {
+                            // The incoming directory lost: the origin's later
+                            // entries under `path` mean it (issue #54).
+                            self.redirect(origin, *id, path, &name);
+                        }
+                        return r;
                     }
                     // Directories (and other non-files): Skip so applied
                     // advances; Retry would stall the rest of the journal
@@ -209,8 +529,21 @@ impl Repl {
                 let Some(src) = self.local_path(Some(*id), existing) else {
                     return Err(skip(io::Error::from(io::ErrorKind::NotFound)));
                 };
-                if self.state().index.get(path) == Some(*id) {
+                let here = self.state().index.get(path);
+                if here == Some(*id) {
                     return Ok(false);
+                }
+                let mut path = path.as_slice();
+                let lost_to;
+                if let Some(k) = here.filter(|k| self.unseen(origin, *k)) {
+                    // Issue #54: a late link onto another file: keep both.
+                    if self.incoming_wins(*id, k) {
+                        self.sideline_as_conflict(k, path)
+                            .map_err(ApplyError::Retry)?;
+                    } else {
+                        lost_to = super::conflict::fileid_conflict_name(path, *id);
+                        path = &lost_to;
+                    }
                 }
                 self.backing.link(&src, path).map_err(skip)?;
                 {
@@ -220,6 +553,16 @@ impl Repl {
                 }
                 self.cv.notify_all();
                 Ok(true)
+            }
+            Entry::Remove { path, .. } if self.late_at(origin, path) => {
+                // Issue #54: the file here was changed after what the
+                // remover saw (a handoff gap): the newer change stays.
+                log::warn!(
+                    "replication: remove of {} from node {origin} was made without the \
+                     change here; keeping the file",
+                    String::from_utf8_lossy(path)
+                );
+                Ok(false)
             }
             Entry::Remove {
                 id: Some(id),
@@ -346,6 +689,39 @@ impl Repl {
                         self.bind(id, &src);
                     }
                 }
+                // Issue #54: `to` holds another file whose last change the
+                // rename's writer had not applied (a handoff gap): it was
+                // not replacing that file. The newer of the two stays at
+                // `to`, the other goes to its conflict name.
+                let mut lost_to: Option<Vec<u8>> = None;
+                if let Some(dest_id) = dest_id {
+                    // A file no node touched has no id in the entry: it
+                    // is the one adopted from its path.
+                    let id = known.unwrap_or_else(|| self.id_for(&src));
+                    if dest_id != id && self.unseen(origin, dest_id) {
+                        if known.is_none() && self.state().index.get(&src).is_none() {
+                            self.bind(id, &src);
+                        }
+                        if self.incoming_wins(id, dest_id) {
+                            self.sideline_as_conflict(dest_id, to)
+                                .map_err(ApplyError::Retry)?;
+                        } else {
+                            let name = super::conflict::fileid_conflict_name(to, id);
+                            if self.backing.stat(&src).is_ok_and(|st| {
+                                super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
+                            }) {
+                                self.redirect(origin, id, to, &name);
+                            }
+                            lost_to = Some(name);
+                        }
+                        log::warn!(
+                            "replication: rename of {id} from node {origin} onto {} meets a \
+                             file it was made without; keeping both",
+                            String::from_utf8_lossy(to)
+                        );
+                    }
+                }
+                let to = lost_to.as_ref().unwrap_or(to);
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
                 if let Err(e) = self.backing.rename(&src, to, *flags) {
                     // The FileId is indexed here but its file is missing
@@ -418,8 +794,31 @@ impl Repl {
                 version,
                 attrs,
                 lineage,
+                xattrs,
             } => {
                 let _g = self.hold(*id);
+                if let Some(won) = self.late_dir_change(
+                    origin,
+                    *id,
+                    path,
+                    *version,
+                    LateDir::Attrs(attrs, xattrs),
+                )? {
+                    if !won {
+                        return Ok(true);
+                    }
+                    let Some(p) = self.local_path(Some(*id), path) else {
+                        return Ok(false);
+                    };
+                    self.backing.set_attrs(&p, attrs).map_err(skip)?;
+                    if let Some(x) = xattrs {
+                        self.backing.replace_xattrs(&p, x).map_err(skip)?;
+                    }
+                    self.state().index.set_version(*id, *version);
+                    self.note_dir_change(*id, super::core::DirChange::Attrs);
+                    self.invalidate(&p);
+                    return Ok(true);
+                }
                 if self.superseded(id, *version) {
                     return Ok(false);
                 }
@@ -433,6 +832,10 @@ impl Repl {
                     return self.copy_whole(via, *id, *version, via == origin);
                 }
                 self.backing.set_attrs(&p, attrs).map_err(skip)?;
+                if let Some(x) = xattrs {
+                    self.backing.replace_xattrs(&p, x).map_err(skip)?;
+                    self.note_dir_change(*id, super::core::DirChange::Attrs);
+                }
                 if version.seq > 0 {
                     self.record_version(*id, &p, *version, lineage);
                 }
@@ -444,10 +847,57 @@ impl Repl {
                 path,
                 name,
                 value,
+                version,
+                mode_owner,
             } => {
                 let Some(p) = self.local_path(Some(*id), path) else {
                     return Ok(false);
                 };
+                let kind = self
+                    .backing
+                    .stat(&p)
+                    .ok()
+                    .map(|st| super::backing::kind_of(&st));
+                let file = kind == Some(crate::net::wire::NodeKind::File);
+                if let Some(v) = version.filter(|_| kind == Some(crate::net::wire::NodeKind::Dir)) {
+                    let late = self.late_dir_change(
+                        origin,
+                        *id,
+                        path,
+                        v,
+                        LateDir::Xattr(name, value, mode_owner),
+                    )?;
+                    if late == Some(false) {
+                        return Ok(true);
+                    }
+                    if late.is_none() && self.superseded(id, v) {
+                        return Ok(false);
+                    }
+                    self.state().index.set_version(*id, v);
+                    self.note_dir_change(
+                        *id,
+                        super::core::DirChange::Xattr(name.clone(), value.clone()),
+                    );
+                    if let Some(mo) = mode_owner {
+                        self.backing.set_mode_owner(&p, mo).map_err(skip)?;
+                        self.invalidate(&p);
+                    }
+                }
+                if let Some(v) = version.filter(|_| file) {
+                    if self.unseen(origin, *id) && self.superseded(id, v) {
+                        // Issue #54: a late xattr change of a version the
+                        // file here has passed without it. Its version
+                        // keeps it (with the rest of that version) as a
+                        // conflict copy where it was made; it does not
+                        // land on the newer file.
+                        log::warn!(
+                            "replication: xattr change of {} from node {origin} belongs to a \
+                             version the file here was written without; not applied",
+                            String::from_utf8_lossy(&p)
+                        );
+                        return Ok(false);
+                    }
+                }
                 self.backing
                     .set_xattr(&p, name, value.as_deref())
                     .map_err(skip)?;
@@ -1759,6 +2209,7 @@ mod tests {
             version: ver(1),
             attrs: Attrs::default(),
             lineage: Vec::new(),
+            xattrs: None,
         };
         assert!(
             matches!(h.repl.apply(2, 2, &probe), Err(e) if locked_here_retry(&e)),

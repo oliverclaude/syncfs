@@ -332,8 +332,17 @@ impl Repl {
     pub fn prepare_rename(&self, from: Vec<u8>, to: Vec<u8>, flags: u32) -> io::Result<()> {
         self.finish_leftover_inflight()?;
         let mut st = self.state();
-        let id = st.index.get(&from);
         let exchange = flags & libc::RENAME_EXCHANGE != 0;
+        // A file no node touched gets its adopted id here, so the entry
+        // names it and the new path is indexed (stamped): a peer's late
+        // create there is then seen as a collision (issue #54).
+        let id = st
+            .index
+            .get(&from)
+            .or_else(|| self.backing.exists(&from).then(|| st.index.id_at(&from)));
+        if exchange && self.backing.exists(&to) {
+            st.index.id_at(&to);
+        }
         let displaced = if exchange {
             None
         } else {
@@ -490,6 +499,7 @@ impl Repl {
                 version,
                 attrs: attrs_of(&stat),
                 lineage,
+                xattrs: None,
             },
         );
         drop(st);

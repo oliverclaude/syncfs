@@ -66,6 +66,12 @@
 # version a majority has.                                  Default: 30s
 #freshness_timeout: 30s
 
+# After a lock was taken without a previous holder's changes (that node is
+# down or cut off and nobody connected has them): creates, links and
+# renames under it fail with EBUSY for this long, then go ahead. Late
+# changes of that node then become conflict copies.        Default: 30s
+#handoff_gap_timeout: 30s
+
 # How often nodes ping each other.                        Default: 1s
 #heartbeat_interval: 1s
 

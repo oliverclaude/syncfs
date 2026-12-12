@@ -23,30 +23,45 @@ pub struct Record {
 }
 
 impl Record {
-    /// Decodes a stored record. A `Remove` stored before it had
-    /// `last_link` (the entry is the record's last field, the flag the
-    /// entry's last) lacks the trailing byte: it decodes as not known to
-    /// be the last link, so peers remove only its path, as before.
+    /// Decodes a stored record. Entries gained last fields over time (the
+    /// entry is the record's last field): a `Remove` stored before it had
+    /// `last_link` lacks the trailing byte and decodes as not known to be
+    /// the last link, so peers remove only its path, as before. In issue
+    /// #54 `Attr` gained `xattrs` and `Xattr` gained `version` and
+    /// `mode_owner`; a record without them decodes with `None`, applied
+    /// as before.
     pub fn decode(v: &[u8]) -> std::io::Result<Record> {
+        Self::decode_old(v).map(|(r, _)| r)
+    }
+
+    /// [`Record::decode`], and whether the record was in an older layout
+    /// (to be written again in the current one).
+    pub fn decode_old(v: &[u8]) -> std::io::Result<(Record, bool)> {
         match decode::<Record>(v) {
-            Ok(r) => Ok(r),
+            Ok(r) => Ok((r, false)),
             Err(e) => {
-                let mut old = v.to_vec();
-                old.push(0);
-                match decode::<Record>(&old) {
-                    Ok(r)
-                        if matches!(
-                            r.entry,
-                            Entry::Remove {
-                                last_link: false,
-                                ..
-                            }
-                        ) =>
-                    {
-                        Ok(r)
+                // Each missing trailing field is a `None`: one 0 byte.
+                for missing in 1..=2 {
+                    let mut old = v.to_vec();
+                    old.resize(v.len() + missing, 0);
+                    let Ok(r) = decode::<Record>(&old) else {
+                        continue;
+                    };
+                    let migrated = match &r.entry {
+                        Entry::Remove { last_link, .. } => missing == 1 && !last_link,
+                        Entry::Attr { xattrs, .. } => missing == 1 && xattrs.is_none(),
+                        Entry::Xattr {
+                            version,
+                            mode_owner,
+                            ..
+                        } => mode_owner.is_none() && (missing == 2) == version.is_none(),
+                        _ => false,
+                    };
+                    if migrated {
+                        return Ok((r, true));
                     }
-                    _ => Err(e),
                 }
+                Err(e)
             }
         }
     }
@@ -86,8 +101,13 @@ impl Journal {
             let Ok(seq) = <[u8; 8]>::try_from(k.as_slice()) else {
                 continue;
             };
-            j.entries
-                .insert(u64::from_be_bytes(seq), Record::decode(&v)?);
+            let seq = u64::from_be_bytes(seq);
+            let (r, old) = Record::decode_old(&v)?;
+            if old {
+                // Written again in the current layout on the next flush.
+                j.new.insert(seq);
+            }
+            j.entries.insert(seq, r);
         }
         let stored_next: u64 = meta_next.map(|b| decode(&b)).transpose()?.unwrap_or(1);
         let last = j.entries.keys().next_back().copied().unwrap_or(0);
@@ -384,5 +404,135 @@ mod tests {
         };
         assert_eq!(Record::decode(&encode(&new)).unwrap(), new);
         assert!(Record::decode(&old[..old.len() - 3]).is_err());
+    }
+
+    /// Issue #54: a journal written before `Xattr` had a version is read
+    /// (no version) and written again in the current layout.
+    #[test]
+    fn an_old_xattr_record_is_read_and_migrated() {
+        #[derive(Serialize)]
+        enum OldEntry {
+            _Create,
+            _Link,
+            _Remove,
+            _Rename,
+            _Attr,
+            Xattr {
+                id: FileId,
+                path: Vec<u8>,
+                name: Vec<u8>,
+                value: Option<Vec<u8>>,
+            },
+        }
+        #[derive(Serialize)]
+        struct OldRecord {
+            deps: Vec<(NodeId, u64)>,
+            entry: OldEntry,
+        }
+        let old = encode(&OldRecord {
+            deps: vec![(2, 7)],
+            entry: OldEntry::Xattr {
+                id: FileId([9; 16]),
+                path: b"f".to_vec(),
+                name: b"user.k".to_vec(),
+                value: Some(b"v".to_vec()),
+            },
+        });
+        let want = Record {
+            deps: vec![(2, 7)],
+            entry: Entry::Xattr {
+                id: FileId([9; 16]),
+                path: b"f".to_vec(),
+                name: b"user.k".to_vec(),
+                value: Some(b"v".to_vec()),
+                version: None,
+                mode_owner: None,
+            },
+        };
+        let mut j =
+            Journal::load([2], vec![(5u64.to_be_bytes().to_vec(), old)], None, &[]).unwrap();
+        assert_eq!(
+            j.entries().find(|(s, _)| *s == 5).map(|(_, r)| r),
+            Some(&want)
+        );
+        let (ops, _) = j.take_changed();
+        let rewritten = ops
+            .iter()
+            .find(|(t, k, _)| *t == Table::Journal && k.as_slice() == 5u64.to_be_bytes())
+            .and_then(|(_, _, v)| v.clone())
+            .expect("the old record is written again");
+        assert_eq!(decode::<Record>(&rewritten).unwrap(), want);
+    }
+
+    /// Issue #54: an `Attr` stored before it had `xattrs` is read (none)
+    /// and written again in the current layout.
+    #[test]
+    fn an_old_attr_record_is_read_and_migrated() {
+        use crate::net::wire::{Attrs, Version};
+        #[derive(Serialize)]
+        enum OldEntry {
+            _Create,
+            _Link,
+            _Remove,
+            _Rename,
+            Attr {
+                id: FileId,
+                path: Vec<u8>,
+                version: Version,
+                attrs: Attrs,
+                lineage: Vec<Version>,
+            },
+        }
+        #[derive(Serialize)]
+        struct OldRecord {
+            deps: Vec<(NodeId, u64)>,
+            entry: OldEntry,
+        }
+        let version = Version {
+            seq: 3,
+            node: 2,
+            disk: 5,
+        };
+        let attrs = Attrs {
+            mode: 0o750,
+            uid: 1,
+            gid: 2,
+            mtime: (3, 4),
+            atime: (5, 6),
+        };
+        let old = encode(&OldRecord {
+            deps: vec![(2, 7)],
+            entry: OldEntry::Attr {
+                id: FileId([9; 16]),
+                path: b"d".to_vec(),
+                version,
+                attrs,
+                lineage: vec![version],
+            },
+        });
+        let want = Record {
+            deps: vec![(2, 7)],
+            entry: Entry::Attr {
+                id: FileId([9; 16]),
+                path: b"d".to_vec(),
+                version,
+                attrs,
+                lineage: vec![version],
+                xattrs: None,
+            },
+        };
+        let mut j =
+            Journal::load([2], vec![(5u64.to_be_bytes().to_vec(), old)], None, &[]).unwrap();
+        assert_eq!(
+            j.entries().find(|(s, _)| *s == 5).map(|(_, r)| r),
+            Some(&want)
+        );
+        let (ops, _) = j.take_changed();
+        let rewritten = ops
+            .iter()
+            .find(|(t, k, _)| *t == Table::Journal && k.as_slice() == 5u64.to_be_bytes())
+            .and_then(|(_, _, v)| v.clone())
+            .expect("the old record is written again");
+        assert_eq!(decode::<Record>(&rewritten).unwrap(), want);
     }
 }

@@ -2226,12 +2226,15 @@ fn contents(root: &std::path::Path) -> std::collections::BTreeMap<String, String
 }
 
 /// A lock cluster (mounts 1 and 2, daemon 3) whose node 2 holds peer
-/// journal entries unapplied while the returned gate file exists.
-fn gap_cluster() -> (Cluster, PathBuf) {
+/// journal entries unapplied while the returned gate file exists, and
+/// refuses creates and renames after a handoff gap for `gap_timeout`.
+fn gap_cluster(gap_timeout: &str) -> (Cluster, PathBuf) {
     use Kind::{Daemon, Mount};
     let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
     let gate = c.node(2).dir.join("hold-apply");
     c.node(2).stop();
+    c.node(2).args.push("--handoff-gap-timeout".into());
+    c.node(2).args.push(gap_timeout.into());
     c.node(2)
         .env
         .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
@@ -2249,7 +2252,7 @@ fn gap_cluster() -> (Cluster, PathBuf) {
 #[test]
 fn handoff_gap_create_at_a_peers_rename_target_is_not_lost() {
     require_fuse!();
-    let (mut c, gate) = gap_cluster();
+    let (mut c, gate) = gap_cluster("60s");
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
     // Node 2 receives node 1's rename but does not apply it; node 1 dies.
     std::fs::write(&gate, b"1").unwrap();
@@ -2298,6 +2301,119 @@ fn handoff_gap_create_at_a_peers_rename_target_is_not_lost() {
             Some("h\n"),
             "node {n}: {t:?}"
         );
+        assert!(!t.contains_key("f"), "node {n}: {t:?}");
+    }
+}
+
+/// Issue #54: creates and renames under a lock taken across a handoff gap
+/// fail with EBUSY until `handoff_gap_timeout` has passed since the gap
+/// began, then go ahead.
+#[test]
+fn handoff_gap_create_is_busy_until_the_timeout_then_goes_ahead() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("3s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).kill();
+    let create = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(m2.join("g"))
+    };
+    assert_eq!(errno(create()), Some(libc::EBUSY));
+    let began = Instant::now();
+    loop {
+        match create() {
+            Ok(_) => break,
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EBUSY), "{e}");
+                assert!(began.elapsed() < Duration::from_secs(10), "still EBUSY");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2500),
+        "went ahead after {waited:?}"
+    );
+    assert!(c.node(2).backing().join("g").exists());
+    // Given up on node 1's head: a rename onto `g` (the same gap) goes
+    // ahead at once.
+    std::fs::write(m2.join("h"), b"h\n").unwrap();
+    let t = Instant::now();
+    std::fs::rename(m2.join("h"), m2.join("g")).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let l = c.node(2).status("locks").unwrap();
+    assert!(
+        l["counters"]["handoff_gap_refused"].as_u64().unwrap() >= 1,
+        "{l:#}"
+    );
+    assert!(
+        l["counters"]["handoff_gap_continued"].as_u64().unwrap() >= 1,
+        "{l:#}"
+    );
+    std::fs::remove_file(&gate).unwrap();
+}
+
+/// Node 1 does `one` and stops before node 2 applies it (a handoff gap);
+/// node 2 does `two` once it goes through (after `handoff_gap_timeout`
+/// for creates, links and renames). Then node 2 applies node 1's late
+/// entries and node 1 comes back. Returns the cluster once both trees are
+/// the same (issue #54).
+fn late_entry(
+    one: impl Fn(&std::path::Path),
+    two: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Cluster {
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    one(&m1);
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("node 2's change after the gap", || two(&m2));
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    c
+}
+
+fn late_rename_onto(make: impl Fn(&std::path::Path) -> std::io::Result<()>) -> Cluster {
+    late_entry(
+        |m| std::fs::rename(m.join("f"), m.join("g")).unwrap(),
+        |m| make(&m.join("g")),
+    )
+}
+
+/// The single conflict copy of `name` in `t`.
+fn conflict_copy<'a>(t: &'a std::collections::BTreeMap<String, String>, name: &str) -> &'a str {
+    let copies: Vec<&String> = t
+        .keys()
+        .filter(|k| k.starts_with(&format!("{name}.syncfs-conflict-")))
+        .collect();
+    assert_eq!(copies.len(), 1, "{t:?}");
+    &t[copies[0]]
+}
+
+/// Issue #54: a late rename onto a file its writer never saw (node 2's
+/// new `g`, made after the gap timeout) keeps both: the newer (node 2's,
+/// written) stays at `g`, node 1's file becomes a conflict copy.
+#[test]
+fn late_rename_onto_a_new_file_keeps_both() {
+    require_fuse!();
+    let mut c = late_rename_onto(|g| std::fs::write(g, b"written after\n"));
+    for n in [1, 2] {
+        let t = contents(&c.node(n).backing());
+        assert_eq!(
+            t.get("g").map(String::as_str),
+            Some("written after\n"),
+            "node {n}: {t:?}"
+        );
+        assert_eq!(conflict_copy(&t, "g"), "initial\n", "node {n}");
         assert!(!t.contains_key("f"), "node {n}: {t:?}");
     }
 }
@@ -3136,4 +3252,526 @@ fn open_file_renamed_over_an_open_file_replicates() {
             .then_some(())
             .ok_or_else(|| std::io::Error::other(r["locked_files"].to_string()))
     });
+}
+
+/// The files of node `n` that are `name` or its conflict copies, by
+/// content, sorted.
+fn kept(c: &Cluster, n: u16, name: &str) -> Vec<String> {
+    let t = contents(&c.nodes[n as usize - 1].backing());
+    let mut v: Vec<String> = t
+        .iter()
+        .filter(|(k, _)| *k == name || k.starts_with(&format!("{name}.syncfs-conflict-")))
+        .map(|(_, v)| v.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+fn create_new(p: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)?
+        .write_all(data)
+}
+
+/// Issue #54: node 1's late create of `g` meets node 2's: both stay.
+#[test]
+fn late_create_of_a_file_at_a_taken_path_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| create_new(&m.join("g"), b"one\n").unwrap(),
+        |m| create_new(&m.join("g"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "g"), ["one\n", "two\n"], "node {n}");
+    }
+}
+
+/// The kinds at `name` and its conflict copies on node `n`, sorted
+/// ("dir", "file", or "link:<target>").
+fn kinds(c: &Cluster, n: u16, name: &str) -> Vec<String> {
+    let root = c.nodes[n as usize - 1].backing();
+    let mut v: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let f = e.file_name().to_string_lossy().into_owned();
+            f == name || f.starts_with(&format!("{name}.syncfs-conflict-"))
+        })
+        .map(|e| {
+            let md = std::fs::symlink_metadata(e.path()).unwrap();
+            if md.is_dir() {
+                "dir".to_string()
+            } else if md.file_type().is_symlink() {
+                format!("link:{}", std::fs::read_link(e.path()).unwrap().display())
+            } else {
+                "file".to_string()
+            }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Issue #54: node 1's late mkdir of `g` meets node 2's new file `g`:
+/// the loser is kept as a conflict copy (Claude, 2026-12-12).
+#[test]
+fn late_mkdir_at_a_file_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::fs::create_dir(m.join("g")).unwrap(),
+        |m| create_new(&m.join("g"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["dir", "file"], "node {n}");
+        assert_eq!(kept(&c, n, "g"), ["two\n"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late symlink `g` meets node 2's: both stay.
+#[test]
+fn late_symlink_at_a_taken_path_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::os::unix::fs::symlink("one", m.join("g")).unwrap(),
+        |m| std::os::unix::fs::symlink("two", m.join("g")),
+    );
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["link:one", "link:two"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late remove of `f` meets node 2's write to it,
+/// which node 1 never saw: the written file stays.
+#[test]
+fn late_remove_of_a_written_file_keeps_it() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::fs::remove_file(m.join("f")).unwrap(),
+        |m| std::fs::write(m.join("f"), b"written\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "f"), ["written\n"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late write to `f` meets node 2's: both versions
+/// stay (one as a conflict copy).
+#[test]
+fn late_data_write_keeps_both_versions() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::fs::write(m.join("f"), b"one\n").unwrap(),
+        |m| std::fs::write(m.join("f"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "f"), ["one\n", "two\n"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late chmod of `f` meets node 2's write to it:
+/// both stay (the loser as a conflict copy).
+#[test]
+fn late_chmod_of_a_written_file_keeps_both() {
+    require_fuse!();
+    use std::os::unix::fs::PermissionsExt;
+    let c = late_entry(
+        |m| std::fs::set_permissions(m.join("f"), std::fs::Permissions::from_mode(0o600)).unwrap(),
+        |m| std::fs::write(m.join("f"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "f"), ["initial\n", "two\n"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late exchange of `f` and `g` meets node 2's write
+/// to `f`: an exchange drops no file, so nothing is lost.
+#[test]
+fn late_exchange_loses_nothing() {
+    require_fuse!();
+    let c = late_entry(
+        |m| {
+            create_new(&m.join("g"), b"g\n").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                m.join("f"),
+                rustix::fs::CWD,
+                m.join("g"),
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .unwrap();
+        },
+        |m| std::fs::write(m.join("f"), b"two\n"),
+    );
+    for n in [1, 2] {
+        let t = contents(&c.nodes[n as usize - 1].backing());
+        let mut v: Vec<&String> = t.values().collect();
+        v.sort();
+        assert!(v.contains(&&"two\n".to_string()), "node {n}: {t:?}");
+        assert!(v.contains(&&"g\n".to_string()), "node {n}: {t:?}");
+    }
+}
+
+/// Issue #54: the stamp outlives a restart. Node 2 makes symlink `g`
+/// after the gap and restarts before applying node 1's late symlink `g`
+/// (node 1 restarts too): both still see the collision and keep both.
+#[test]
+fn late_create_after_a_restart_keeps_both() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    std::os::unix::fs::symlink("one", m1.join("g")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("symlink g on node 2", || {
+        std::os::unix::fs::symlink("two", m2.join("g"))
+    });
+    c.node(2).stop();
+    c.node(2).start();
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["link:one", "link:two"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late hard link `g` to `f` meets node 2's new file
+/// `g`: both stay.
+#[test]
+fn late_link_at_a_taken_path_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| std::fs::hard_link(m.join("f"), m.join("g")).unwrap(),
+        |m| create_new(&m.join("g"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "g"), ["initial\n", "two\n"], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late file `g` meets node 2's new directory `g`
+/// (with a file in it): both are kept.
+#[test]
+fn late_file_at_a_dir_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| create_new(&m.join("g"), b"one\n").unwrap(),
+        |m| {
+            std::fs::create_dir(m.join("g"))?;
+            create_new(&m.join("g/x"), b"x\n")
+        },
+    );
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["dir", "file"], "node {n}");
+        let t = contents(&c.nodes[n as usize - 1].backing());
+        assert_eq!(
+            t.iter()
+                .filter(|(_, v)| *v == "x\n" || *v == "one\n")
+                .count(),
+            2,
+            "node {n}: {t:?}"
+        );
+    }
+}
+
+/// Issue #54: the redirect of a losing directory outlives a restart.
+/// Node 1's late file `g` beats node 2's directory `g` on node 1, which
+/// keeps the directory at its conflict name; node 1 restarts, and node 2's
+/// later file in `g` (made before node 2 heard of node 1's file) still
+/// lands in that directory.
+#[test]
+fn late_dir_redirect_survives_a_restart() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    create_new(&m1.join("g"), b"one\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("mkdir g on node 2", || std::fs::create_dir(m2.join("g")));
+    create_new(&m2.join("g/x"), b"x\n").unwrap();
+    c.node(1).start();
+    // Node 1 applies node 2's directory (it loses to node 1's written
+    // file there) and `g/x`; node 2 still holds node 1's entries.
+    eventually("node 1 has g/x in the conflict directory", || {
+        let t = contents(&c.node(1).backing());
+        if t.iter().any(|(k, v)| k.ends_with("/x") && v == "x\n") {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("{t:?}")))
+        }
+    });
+    c.node(1).stop();
+    create_new(&m2.join("g/y"), b"y\n").unwrap();
+    c.node(1).start();
+    std::fs::remove_file(&gate).unwrap();
+    c.converge("both back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        assert_eq!(kinds(&c, n, "g"), ["dir", "file"], "node {n}");
+        let t = contents(&c.nodes[n as usize - 1].backing());
+        assert_eq!(
+            t.get("g").map(String::as_str),
+            Some("one\n"),
+            "node {n}: {t:?}"
+        );
+        let inside: Vec<&str> = t
+            .iter()
+            .filter(|(k, _)| k.starts_with("g.syncfs-conflict-"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(inside, ["x\n", "y\n"], "node {n}: {t:?}");
+    }
+}
+
+/// Issue #54: node 1's late chmod of directory `d` meets node 2's: an
+/// attribute change is a write, so the newer stays on `d` and the other
+/// is kept as an empty directory at a conflict name with its attributes.
+#[test]
+fn late_dir_attr_change_keeps_an_empty_conflict_dir() {
+    require_fuse!();
+    use std::os::unix::fs::PermissionsExt;
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    eventually("d on node 2", || {
+        std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::set_permissions(m1.join("d"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("chmod d on node 2", || {
+        std::fs::set_permissions(m2.join("d"), std::fs::Permissions::from_mode(0o750))
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1u16, 2] {
+        let root = c.nodes[n as usize - 1].backing();
+        let mut modes: Vec<(bool, u32)> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let f = e.file_name().to_string_lossy().into_owned();
+                f == "d" || f.starts_with("d.syncfs-conflict-")
+            })
+            .map(|e| {
+                let md = std::fs::symlink_metadata(e.path()).unwrap();
+                assert!(md.is_dir(), "node {n}: {:?}", e.path());
+                (e.file_name() == "d", md.permissions().mode() & 0o777)
+            })
+            .collect();
+        modes.sort();
+        assert_eq!(modes, [(false, 0o700), (true, 0o750)], "node {n}");
+    }
+}
+
+/// Issue #54: node 1's late xattr on `f` meets node 2's write to it: an
+/// attribute change counts as a write, so the loser is kept as a
+/// whole-file conflict copy (Claude, 2026-12-12).
+#[test]
+fn late_xattr_on_a_written_file_keeps_both() {
+    require_fuse!();
+    let c = late_entry(
+        |m| {
+            rustix::fs::setxattr(
+                m.join("f"),
+                "user.k",
+                b"one",
+                rustix::fs::XattrFlags::empty(),
+            )
+            .unwrap()
+        },
+        |m| std::fs::write(m.join("f"), b"two\n"),
+    );
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "f"), ["initial\n", "two\n"], "node {n}");
+        let root = c.nodes[n as usize - 1].backing();
+        let with: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let mut b = [0u8; 16];
+                rustix::fs::lgetxattr(e.path(), "user.k", &mut b).is_ok()
+            })
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .collect();
+        assert_eq!(with, ["initial\n"], "node {n}");
+    }
+}
+
+/// (is `d`, mode, `user.k`, `user.j`, entries).
+type DirState = (bool, u32, Option<Vec<u8>>, Option<Vec<u8>>, usize);
+
+/// Node 1 does `one` to directory `d` (which has `user.j` set before) and
+/// stops before node 2 applies it; node 2 does `two` to `d`. Then they
+/// meet. Returns, for each node, `d` and its conflict directories,
+/// sorted (issue #54).
+fn late_dir(
+    one: impl Fn(&std::path::Path),
+    two: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> [Vec<DirState>; 2] {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    eventually("d on node 2", || {
+        std::fs::metadata(c.node(2).backing().join("d")).map(|_| ())
+    });
+    rustix::fs::setxattr(
+        m1.join("d"),
+        "user.j",
+        b"base",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    eventually("user.j on node 2", || {
+        let mut b = [0u8; 8];
+        rustix::fs::getxattr(c.node(2).backing().join("d"), "user.j", &mut b)
+            .map(|_| ())
+            .map_err(Into::into)
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    one(&m1.join("d"));
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).stop();
+    eventually("node 2's change to d", || two(&m2.join("d")));
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    [1u16, 2].map(|n| {
+        let root = c.nodes[n as usize - 1].backing();
+        let mut got: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let f = e.file_name().to_string_lossy().into_owned();
+                f == "d" || f.starts_with("d.syncfs-conflict-")
+            })
+            .map(|e| {
+                assert!(e.path().is_dir(), "node {n}: {:?}", e.path());
+                let get = |name| {
+                    let mut b = [0u8; 16];
+                    rustix::fs::lgetxattr(e.path(), name, &mut b)
+                        .ok()
+                        .map(|l| b[..l].to_vec())
+                };
+                let mode = std::fs::metadata(e.path()).unwrap().permissions().mode() & 0o777;
+                let kids = std::fs::read_dir(e.path()).unwrap().count();
+                (
+                    e.file_name() == "d",
+                    mode,
+                    get("user.k"),
+                    get("user.j"),
+                    kids,
+                )
+            })
+            .collect();
+        got.sort();
+        got
+    })
+}
+
+fn set_k(p: &std::path::Path, v: &[u8]) -> rustix::io::Result<()> {
+    rustix::fs::setxattr(p, "user.k", v, rustix::fs::XattrFlags::empty())
+}
+
+fn chmod(p: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+}
+
+/// Issue #54: node 1's late xattr on directory `d` meets node 2's xattr
+/// on it: the newer change (node 2's, same seq, higher node) stays on
+/// `d`, and an empty conflict directory carries the losing xattr
+/// (Claude, 2026-12-12 15:45).
+#[test]
+fn late_xattr_on_a_written_dir_keeps_an_empty_conflict_dir() {
+    require_fuse!();
+    let got = late_dir(
+        |d| set_k(d, b"one").unwrap(),
+        |d| set_k(d, b"two").map_err(Into::into),
+    );
+    let want = vec![
+        (false, 0o755, Some(b"one".to_vec()), None, 0),
+        (
+            true,
+            0o755,
+            Some(b"two".to_vec()),
+            Some(b"base".to_vec()),
+            0,
+        ),
+    ];
+    assert_eq!(got, [want.clone(), want]);
+}
+
+/// Issue #54: node 1's late chmod of `d` meets node 2's xattr on it.
+/// Node 2's wins; the directory ends with node 2's xattr and mode (the
+/// xattr entry carries the mode), and node 1's chmod is kept on an empty
+/// conflict directory (Claude, 2026-12-12 16:13).
+#[test]
+fn late_dir_chmod_meets_an_xattr_change() {
+    require_fuse!();
+    let got = late_dir(
+        |d| chmod(d, 0o700).unwrap(),
+        |d| set_k(d, b"two").map_err(Into::into),
+    );
+    let want = vec![
+        (false, 0o700, None, Some(b"base".to_vec()), 0),
+        (
+            true,
+            0o755,
+            Some(b"two".to_vec()),
+            Some(b"base".to_vec()),
+            0,
+        ),
+    ];
+    assert_eq!(got, [want.clone(), want]);
+}
+
+/// Issue #54: node 1's late xattr on `d` meets node 2's chmod of it.
+/// Node 2's wins; the directory ends with node 2's mode and without the
+/// xattr (the attribute entry carries the full xattr set), and node 1's
+/// xattr is kept on an empty conflict directory (Claude, 2026-12-12 16:13).
+#[test]
+fn late_dir_xattr_meets_a_chmod() {
+    require_fuse!();
+    let got = late_dir(|d| set_k(d, b"one").unwrap(), |d| chmod(d, 0o750));
+    let want = vec![
+        (false, 0o755, Some(b"one".to_vec()), None, 0),
+        (true, 0o750, None, Some(b"base".to_vec()), 0),
+    ];
+    assert_eq!(got, [want.clone(), want]);
+}
+
+/// Issue #54: while the cluster is not on protocol 8 (a node is capped at
+/// 7), an xattr change fails with ENOTSUP; other writes go ahead.
+#[test]
+fn xattr_change_is_refused_while_a_node_is_on_7() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Daemon],
+        &["--lock-lease-timeout", "1s", "--lock-wait", "5s"],
+    );
+    std::fs::write(c.node(1).backing().join("f"), b"initial\n").unwrap();
+    std::fs::write(c.node(2).backing().join("f"), b"initial\n").unwrap();
+    c.node(3).args.push("--max-protocol".into());
+    c.node(3).args.push("7".into());
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let f = c.node(1).mnt().join("f");
+    let r = rustix::fs::setxattr(&f, "user.k", b"v", rustix::fs::XattrFlags::empty());
+    assert_eq!(r, Err(rustix::io::Errno::NOTSUP));
+    std::fs::write(&f, b"still writable\n").unwrap();
 }
