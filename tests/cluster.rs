@@ -3608,6 +3608,9 @@ fn late_xattr_on_a_written_file_keeps_both() {
     }
 }
 
+/// (is `d`, mode, `user.k`, entries).
+type DirState = (bool, u32, Option<Vec<u8>>, usize);
+
 /// Node 1 does `one` to directory `d` and stops before node 2 applies it;
 /// node 2 does `two` to `d`. Then they meet. Returns, for each node, `d`
 /// and its conflict directories as (is `d`, mode, `user.k`, entries),
@@ -3615,7 +3618,7 @@ fn late_xattr_on_a_written_file_keeps_both() {
 fn late_dir(
     one: impl Fn(&std::path::Path),
     two: impl Fn(&std::path::Path) -> std::io::Result<()>,
-) -> [Vec<(bool, u32, Option<Vec<u8>>, usize)>; 2] {
+) -> [Vec<DirState>; 2] {
     use std::os::unix::fs::PermissionsExt;
     let (mut c, gate) = gap_cluster("2s");
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());

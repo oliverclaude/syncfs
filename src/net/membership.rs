@@ -205,7 +205,7 @@ impl Snapshot {
 enum Out {
     /// A message and the protocol version it needs (7 for every message
     /// today; see [`Network::send_at`]).
-    Msg(Message, u16),
+    Msg(Box<Message>, u16),
     Bulk,
     /// Look again: the target or the session's version changed.
     Wake,
@@ -543,12 +543,12 @@ impl Network {
                     return Some(false);
                 }
                 Some(match (&i.lane, msg.is_bulk()) {
-                    (Some(lane), true) => lane.tx.send(Out::Msg(msg, since)).is_ok(),
+                    (Some(lane), true) => lane.tx.send(Out::Msg(Box::new(msg), since)).is_ok(),
                     (None, true) => {
                         lock(&main.bulk).push_back((msg, since));
                         main.tx.send(Out::Bulk).is_ok()
                     }
-                    (_, false) => main.tx.send(Out::Msg(msg, since)).is_ok(),
+                    (_, false) => main.tx.send(Out::Msg(Box::new(msg), since)).is_ok(),
                 })
             })
             .unwrap_or(false)
@@ -636,9 +636,9 @@ impl Network {
         for s in &sh.slots {
             if let Some(c) = &lock(&s.info).conn {
                 let _ = c.tx.send(Out::Msg(
-                    Message::Goodbye {
+                    Box::new(Message::Goodbye {
                         reason: "shutting down".into(),
-                    },
+                    }),
                     BASELINE,
                 ));
             }
@@ -1629,7 +1629,7 @@ fn write_loop(
                 Err(mpsc::TryRecvError::Empty) => {
                     queued -= 1;
                     match lock(bulk).pop_front() {
-                        Some((m, since)) => Out::Msg(m, since),
+                        Some((m, since)) => Out::Msg(Box::new(m), since),
                         None => continue,
                     }
                 }
@@ -1647,7 +1647,7 @@ fn write_loop(
                 continue;
             }
             Out::Wake => continue,
-            Out::Msg(m, since) => (m, since),
+            Out::Msg(m, since) => (*m, since),
         };
         let bye = matches!(msg, Message::Goodbye { .. });
         // A goodbye ends the session: it does not wait either.
