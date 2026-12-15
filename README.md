@@ -530,9 +530,14 @@ speak it. There is no manual trigger.
   are fixed for the life of the process, like `max_protocol`: a reload
   that changes them is refused.
 - **Framing per version.** `wire::Dialect` frames messages at one
-  version; protocol 7 is plain postcard. Until a build speaks 8 there is
-  nothing to switch to in practice; `tests/protocol.rs` defines a fake 8
-  (`wire::define_test_dialect`) to exercise live switches.
+  version. Protocol 8 is plain postcard. Protocol 7 is plain postcard
+  under one trailing-field rule (issue #40): fields that protocol 8
+  appended at the end of a message (`Attr`'s `xattrs`, `Xattr`'s
+  `version` and `mode_owner`) are written as no bytes and read back as
+  absent, so a protocol 7 peer sees and sends its old shapes.
+  `tests/protocol.rs` defines a fake 9 (`wire::define_test_dialect`) to
+  exercise live switches past 8, and has a raw protocol 7 peer that
+  checks the old shapes with bytes it builds itself.
 
 The status file's `protocol` object shows this node's range (`own`), the
 `target`, the `pin` (or null), the target its heartbeats `announced`

@@ -133,9 +133,10 @@ pub fn read_frame(r: &mut impl Read, max: u32) -> Result<Message, WireError> {
     decode_payload(&payload)
 }
 
-/// How message payloads are written at one protocol version. Protocol 7
-/// is plain postcard ([`encode`] / [`decode_payload`]); a later version
-/// that changes shapes (issue #33, F-F) adds its own.
+/// How message payloads are written at one protocol version. Protocol 8
+/// is plain postcard ([`encode`] / [`decode_payload`]); protocol 7 is
+/// plain postcard under the trailing-field rule ([`since_8`], issue
+/// #40); a later version that changes shapes adds its own.
 pub trait Dialect: Send + Sync {
     fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8>;
     fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError>;
