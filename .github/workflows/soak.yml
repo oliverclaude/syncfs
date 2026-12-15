@@ -1,0 +1,94 @@
+name: Soak
+
+# Short fault soak (#14): soak_three_mounts for 30 s with all faults, once
+# with a fixed seed and once with a random seed (printed in the log).
+# Runs on pushes to main and nightly, not on pull requests yet; it moves
+# to every pull request once it is reliable. It is non-blocking
+# (continue-on-error) until then.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 20 * * *" # 22:00 SAST, the same time as the package nightly
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: soak ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # Non-blocking until the soak is reliable (#14, chosen by Claude).
+    continue-on-error: true
+    # Two 30 s runs take about 1-2 min when they pass, but a failing run
+    # can take 3-4 min, plus the release build.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FUSE
+        # Retries and a short network timeout make apt fail fast instead of
+        # hanging (issue #25).
+        timeout-minutes: 5
+        run: |
+          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get $apt update
+          sudo apt-get $apt install -y fuse3
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          ls -l /dev/fuse
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the soak test
+        run: cargo test --release --test soak --no-run
+      - name: Short fault soak (fixed seed, then random seed)
+        id: soak
+        env:
+          # Passed once, in measurement run 4 on c76ef44 (2026-12-15).
+          FIXED_SEED: "0x7626abe064df"
+        run: |
+          set -uo pipefail
+          bin=$(cargo test --release --test soak --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.executable != null) | .executable' | grep "/soak-")
+          status=0
+          run_soak() { # name, extra env
+            local name=$1; shift
+            echo "::group::soak $name"
+            if env SYNCFS_SOAK_SECS=30 SYNCFS_SOAK_KEEP=1 "$@" \
+                "$bin" soak_three_mounts --exact --ignored --nocapture 2>&1 | tee "soak-$name.log"; then
+              echo "soak $name: exit 0"
+            else
+              echo "soak $name: failed"
+              status=1
+            fi
+            # A skipped soak exits 0; it must not count as a pass (#64).
+            if grep -q 'SKIPPED:' "soak-$name.log"; then
+              echo "::error::soak $name was skipped (FUSE unavailable)"
+              status=1
+            fi
+            if ! grep -q 'soak: seed ' "soak-$name.log"; then
+              echo "::error::soak $name did not run"
+              status=1
+            fi
+            grep -E '^soak: ' "soak-$name.log" || true
+            echo "::endgroup::"
+          }
+          run_soak fixed SYNCFS_SOAK_SEED="$FIXED_SEED"
+          run_soak random
+          exit $status
+      - name: Upload soak directories and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ matrix.os }}
+          path: |
+            /tmp/syncfs-soak-*
+            soak-*.log
+          if-no-files-found: warn
+          retention-days: 14
