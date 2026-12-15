@@ -18,6 +18,39 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-15 — Short fault soak in CI (#14)
+
+**Issue:** [#14](https://github.com/oliverclaude/syncfs/issues/14)
+
+The hold recorded on 2026-11-24 ended once [#2](https://github.com/oliverclaude/syncfs/issues/2),
+[#3](https://github.com/oliverclaude/syncfs/issues/3) and [#5](https://github.com/oliverclaude/syncfs/issues/5)
+were closed. Later partition,kill failures stayed open as separate issues
+(#28, #43, #44 and others).
+
+**Measurement.** 10 runs of `soak_three_mounts` on `main` c76ef44, release,
+30 s, all faults, random seeds, one at a time: **2 of 10 passed (20%)**.
+7 of 10 failed with `node N did not stop in 30 s` after a SIGTERM stop
+([#66](https://github.com/oliverclaude/syncfs/issues/66)). Other failures
+were stale reads under lock (#28), no convergence (#43 or #7), an unexpected
+conflict copy (#44) and lost committed changes
+([#67](https://github.com/oliverclaude/syncfs/issues/67)). Seeds
+0x7626abe064df and 0x762e82ff8ffc passed once each. A later check of the
+workflow step repeated 0x7626abe064df, and it failed with no convergence,
+so a fixed seed is not deterministic.
+
+Choices, chosen by Claude (2026-12-15 20:13 SAST):
+
+- **Gate: measure first.** Measure the pass rate on current `main` (c76ef44) before adding the job.
+- **When it runs: pushes to `main` plus nightly.** Not on pull requests yet; move to every pull request once it is reliable.
+- **Duration and seeds:** each run is 30 s, with one fixed seed plus one random seed. The seed is always printed. The fixed seed is 0x7626abe064df, which passed in measurement run 4.
+- **Faults: all faults,** including disk loss (open bug #7), on `soak_three_mounts`.
+- **Runners: amd64 and arm** (`ubuntu-24.04` and `ubuntu-24.04-arm`).
+- **Failures:** upload `/tmp/syncfs-soak-*` on failure, and fail the job if FUSE is missing or the soak was skipped. The skip check is a workflow `grep` for `SKIPPED:` and for the soak's seed line, so #64 is not changed.
+- **Non-blocking:** `continue-on-error` until it is reliable.
+- **#61** is fixed separately and is not touched here.
+
+**Status.** Decided; the workflow `.github/workflows/soak.yml` adds the job as chosen, not yet merged.
+
 ## 2026-12-15 — Protocol 7 shapes once protocol 8 changed the wire (#40)
 
 **Issue:** [#40](https://github.com/oliverclaude/syncfs/issues/40), F-F
@@ -1434,8 +1467,8 @@ re-check which seeds pass reliably and add the short fault soak as a
 blocking CI job. The issue stays open. (The lettered alternatives to
 C were not written down on the issue.)
 
-**Status.** Held. #3 and #5 are fixed; #2 is still open. The job is
-not in CI yet.
+**Status.** Held at the time. #2, #3 and #5 were all closed later (#2 on
+2026-12-06). See the 2026-12-15 entry "Short fault soak in CI (#14)".
 
 ## 2026-11-19 to 2026-11-22 — Process
 
