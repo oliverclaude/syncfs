@@ -3775,3 +3775,70 @@ fn xattr_change_is_refused_while_a_node_is_on_7() {
     assert_eq!(r, Err(rustix::io::Errno::NOTSUP));
     std::fs::write(&f, b"still writable\n").unwrap();
 }
+
+/// Issue #40: a cluster held at protocol 7 (a node is capped at 7) still
+/// replicates creates, writes, directories, chmod of a file and of a
+/// directory, symlinks, renames and removes; xattr changes are refused.
+#[test]
+fn a_cluster_held_at_7_still_replicates_changes() {
+    require_fuse!();
+    use std::os::unix::fs::PermissionsExt;
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Daemon],
+        &["--lock-lease-timeout", "1s", "--lock-wait", "5s"],
+    );
+    c.node(3).args.push("--max-protocol".into());
+    c.node(3).args.push("7".into());
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let m1 = c.node(1).mnt();
+    let m2 = c.node(2).mnt();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let b2 = c.node(2).backing();
+    let b1 = c.node(1).backing();
+
+    std::fs::write(m1.join("a"), b"one\n").unwrap();
+    std::fs::create_dir(m2.join("d")).unwrap();
+    std::fs::write(m2.join("d/g"), b"g\n").unwrap();
+    wait_same_tree(&c, 1, 2);
+    std::fs::write(m2.join("a"), b"two\n").unwrap();
+    std::fs::set_permissions(m1.join("a"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(m2.join("d"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink("a", m1.join("l")).unwrap();
+    wait_same_tree(&c, 1, 2);
+    wait_for("node 2 has the chmod of a", || {
+        (mode(&b2.join("a")) == 0o600).then_some(())
+    });
+    wait_for("node 1 has the chmod of d", || {
+        (mode(&b1.join("d")) == 0o700).then_some(())
+    });
+    std::fs::rename(m1.join("a"), m1.join("a2")).unwrap();
+    std::fs::rename(m2.join("d/g"), m2.join("g2")).unwrap();
+    wait_for("renames reach the peers", || {
+        (b2.join("a2").exists()
+            && !b2.join("a").exists()
+            && b1.join("g2").exists()
+            && !b1.join("d/g").exists())
+        .then_some(())
+    });
+    std::fs::remove_file(m1.join("g2")).unwrap();
+    std::fs::remove_dir(m2.join("d")).unwrap();
+    wait_for("removes reach the peers", || {
+        (!b2.join("g2").exists() && !b1.join("d").exists()).then_some(())
+    });
+    let r = rustix::fs::setxattr(
+        m1.join("a2"),
+        "user.k",
+        b"v",
+        rustix::fs::XattrFlags::empty(),
+    );
+    assert_eq!(r, Err(rustix::io::Errno::NOTSUP));
+    wait_same_tree(&c, 1, 2);
+    assert_eq!(c.peer_field(1, 2, "session_protocol"), 7);
+    assert_eq!(c.peer_field(1, 3, "session_protocol"), 7);
+    for n in [1, 2] {
+        assert_eq!(in_sync(&c, n)["in_sync"], true);
+    }
+}
