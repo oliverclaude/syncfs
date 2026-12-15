@@ -18,6 +18,42 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-15 — Protocol 7 shapes once protocol 8 changed the wire (#40)
+
+**Issue:** [#40](https://github.com/oliverclaude/syncfs/issues/40), F-F
+from #33: how old message shapes are encoded on a connection that runs an
+older protocol. Protocol 8 (PR #55, merged) changed only `Entry::Attr`
+(a trailing `xattrs`) and `Entry::Xattr` (trailing `version` and
+`mode_owner`), and PR #55 already writes them in their protocol 7 shape
+on protocol 7 connections.
+
+Choices, chosen by Claude (2026-12-15 09:25 SAST):
+
+- **Encoding: (a).** Keep the trailing-field mechanism built in #54.
+  Rejected: (b) mirror types; (c) generalise it into a per-version rule.
+- **The `Attr`/`Xattr` protocol 7 encoding: (b).** Fold it into the
+  chosen encoding: the per-entry handling becomes the one trailing-field
+  rule for protocol 7. In the code the rule is the serde adapter
+  `since_8`, marked on each field protocol 8 appended; it was already one
+  adapter shared by the three fields, so the fold-in renames and
+  redocuments it and changes no behaviour. Rejected: (a) keep the
+  special cases and document them.
+- **Messages that cannot be expressed in protocol 7: (a).** None exist
+  today; decide when protocol 9 needs it. Rejected: (b) record now that
+  such a message waits for the switch.
+- **Tests: (a).** A raw-peer test with hand-built old-shape `Attr` and
+  `Xattr` frames, independent of this build's protocol 7 encoder, plus a
+  cluster test that a cluster held at 7 still replicates chmod, rename
+  and other changes. Rejected: (b) an old binary in CI; (c) only
+  `--max-protocol 7` on the new build.
+- **Journal and relay records: (a).** Records are always stored in the
+  newest layout, and older layouts are migrated on read. This matches
+  the documented rule that an older binary on a store written at a higher
+  version is unsupported (#39). Rejected: (b) store records in the
+  active target's layout.
+- **Closing: (a).** Do the tests, docs and decision records in a PR,
+  then close #40.
+
 ## 2026-12-12 — Lock handoff: continue after a timeout; late entries become conflict copies (#54)
 
 **Issue:** [#54](https://github.com/oliverclaude/syncfs/issues/54), the
@@ -41,7 +77,7 @@ Choices (12 Dec 05:21 SAST unless noted):
   rejected). Rejected: B (`Xattr` only, one entry per xattr, `Attr`'s
   shape unchanged); C (a new directory snapshot entry type). This
   extends the 14:13 mechanism (the 7 encoding of `Xattr`) to `Attr` by
-  Claude's choice; it bears on #40. Protocol 8 is not in `main` yet, so
+  Claude's choice; it bears on #40. Protocol 8 was not in `main` yet, so
   no protocol 9 is needed. Not chosen by Claude (mechanics): the
   conflict directory keeps the loser as its entry would: an attribute
   change keeps its attributes and its whole xattr set; an xattr change

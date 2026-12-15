@@ -133,9 +133,10 @@ pub fn read_frame(r: &mut impl Read, max: u32) -> Result<Message, WireError> {
     decode_payload(&payload)
 }
 
-/// How message payloads are written at one protocol version. Protocol 7
-/// is plain postcard ([`encode`] / [`decode_payload`]); a later version
-/// that changes shapes (issue #33, F-F) adds its own.
+/// How message payloads are written at one protocol version. Protocol 8
+/// is plain postcard ([`encode`] / [`decode_payload`]); protocol 7 is
+/// plain postcard under the trailing-field rule ([`since_8`], issue
+/// #40); a later version that changes shapes adds its own.
 pub trait Dialect: Send + Sync {
     fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8>;
     fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError>;
@@ -143,17 +144,20 @@ pub trait Dialect: Send + Sync {
 
 thread_local! {
     /// Set while a message is written or read at protocol 7 (see
-    /// [`last_at_7`]).
+    /// [`since_8`]).
     static AT_7: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The protocol 7 shape of the entries extended in issue #54
-/// ([`Entry::Attr::xattrs`], [`Entry::Xattr::version`] and
-/// [`Entry::Xattr::mode_owner`]): each is the entry's last field (in
-/// order), and at 7 it is written as a unit (no bytes) and read back as
-/// `None`, so the bytes are the old shape's. Everywhere else (protocol 8,
-/// the journal on disk) it is an `Option`.
-mod last_at_7 {
+/// The protocol 7 rule for fields added in protocol 8 (issue #40): a
+/// field marked `#[serde(with = "since_8")]` was appended after
+/// everything protocol 7 has (it is the last field of its entry, and the
+/// entry is the last field of the message), and at 7 it is written as a
+/// unit (no bytes) and read back as `None`, so the bytes are protocol
+/// 7's. Everywhere else (protocol 8, the journal on disk) it is an
+/// `Option`. Today the marked fields are [`Entry::Attr::xattrs`],
+/// [`Entry::Xattr::version`] and [`Entry::Xattr::mode_owner`] (issue
+/// #54); a later trailing field follows the same rule by the same mark.
+mod since_8 {
     use super::AT_7;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -189,7 +193,8 @@ fn at_7<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Protocol 7: plain postcard with the protocol 7 shape of `Xattr`.
+/// Protocol 7: plain postcard under the protocol 7 trailing-field rule
+/// ([`since_8`]).
 struct Plain7;
 
 impl Dialect for Plain7 {
@@ -886,7 +891,7 @@ pub enum Entry {
         /// directory's set. `None` for other files, on protocol 7 and in
         /// older journal records (the extended attributes are left as
         /// they are).
-        #[serde(with = "last_at_7")]
+        #[serde(with = "since_8")]
         xattrs: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     },
     Xattr {
@@ -898,13 +903,13 @@ pub enum Entry {
         /// issue #54): late detection and the winner, as for a write.
         /// Absent on protocol 7 connections and in journal records written
         /// before it existed (`None`: applied as before).
-        #[serde(with = "last_at_7")]
+        #[serde(with = "since_8")]
         version: Option<Version>,
         /// A directory's mode and owner after the change (protocol 8,
         /// issue #54), so the directory's state converges whichever of
         /// two late changes wins. Not its times. `None` for files, on
         /// protocol 7 and in older journal records.
-        #[serde(with = "last_at_7")]
+        #[serde(with = "since_8")]
         mode_owner: Option<ModeOwner>,
     },
     /// Contents changed: pull the dirty blocks from the origin.

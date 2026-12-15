@@ -1304,3 +1304,192 @@ fn downgrade_and_unpin_together_are_refused() {
         "{err}"
     );
 }
+
+/// Issue #40: helpers for a raw protocol 7 peer that speaks only the old
+/// shapes, built without this build's protocol 7 encoder. It reads and
+/// writes frames as raw bytes.
+mod old7 {
+    use super::*;
+
+    pub const JOURNAL_ENTRY: u8 = 13;
+
+    /// Reads one frame as (payload) bytes.
+    pub fn read_raw(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut len = [0; 4];
+        s.read_exact(&mut len)?;
+        let mut p = vec![0; u32::from_be_bytes(len) as usize];
+        s.read_exact(&mut p)?;
+        Ok(p)
+    }
+
+    pub fn write_raw(s: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+        s.write_all(&(payload.len() as u32).to_be_bytes())?;
+        s.write_all(payload)
+    }
+
+    /// The old (protocol 7) bytes of a `JournalEntry` carrying `entry`
+    /// in its protocol 8 shape with the added fields `None`: those
+    /// `None`s are trailing 0 bytes, `added` of them.
+    pub fn old_shape(msg: &Message, added: usize) -> Vec<u8> {
+        let f = wire::encode(msg);
+        let p = &f[4..];
+        assert_eq!(p[0], JOURNAL_ENTRY);
+        assert!(p[p.len() - added..].iter().all(|b| *b == 0));
+        p[..p.len() - added].to_vec()
+    }
+}
+
+/// Issue #40: on a connection running protocol 7, `Attr` and `Xattr`
+/// journal entries go in and come out in their protocol 7 shape. The raw
+/// peer builds and checks the old bytes itself: the protocol 8 encoding
+/// with its trailing `None` bytes cut off.
+#[test]
+fn a_protocol_7_peer_gets_and_sends_the_old_attr_and_xattr_shapes() {
+    use old7::*;
+    use syncfs::net::wire::{Attrs, Entry, FileId, Version};
+    let m = members(3);
+    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let mut c1 = config(1, &m, m[0].1);
+    c1.mode = Mode::Mount;
+    c1.heartbeat_interval = "200ms".parse().unwrap();
+    // Node 1 speaks 7..=8 but starts at target 7; the raw peer speaks 7 only.
+    let n1 = start(&c1, range(7, 8, 7), 7, None);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    n1.add_handler(
+        |m| matches!(m, Message::JournalEntry { .. }),
+        Arc::new(move |_, m| g.lock().unwrap().push(m)),
+    );
+    // Handshake both lanes as a peer that speaks only 7.
+    let accept7 = |l: &TcpListener| -> (TcpStream, Lane) {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_preamble(&mut s), Some(EXTENDED_PREAMBLE));
+        s.write_all(&preamble(EXTENDED_PREAMBLE)).unwrap();
+        let hello = match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
+            Message::HelloExt(h) => h,
+            other => panic!("{other:?}"),
+        };
+        let welcome = WelcomeExt {
+            welcome: Welcome {
+                node_id: 2,
+                incarnation: 99,
+                software: "raw-7".into(),
+                members: hello.hello.members.clone(),
+                role: Role {
+                    data: true,
+                    disk: 0,
+                },
+            },
+            protocol: range(7, 7, 7),
+        };
+        wire::write_frame(&mut s, &Message::WelcomeExt(welcome)).unwrap();
+        (s, hello.hello.lane)
+    };
+    let (main, lm) = accept7(&listener);
+    let (bulk, lb) = accept7(&listener);
+    assert_eq!((lm, lb), (Lane::Main, Lane::Bulk));
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).bulk_lane));
+    assert_eq!(peer_of(&n1, 2).session_protocol, Some(7));
+
+    // Heartbeats on main keep the session up.
+    let mut hb = main.try_clone().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = Arc::clone(&stop);
+    let hbt = std::thread::spawn(move || {
+        for seq in 0.. {
+            if st.load(Ordering::SeqCst) {
+                return;
+            }
+            let m = Message::HeartbeatExt(HeartbeatExt {
+                seq,
+                up: vec![1, 2],
+                target: 7,
+            });
+            if wire::write_frame(&mut hb, &m).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let v = Version {
+        seq: 3,
+        node: 1,
+        disk: 9,
+    };
+    let attrs = Attrs {
+        mode: 0o750,
+        uid: 1,
+        gid: 2,
+        mtime: (3, 4),
+        atime: (5, 6),
+    };
+    let attr = |xattrs| Message::JournalEntry {
+        origin: 1,
+        seq: 5,
+        deps: vec![],
+        entry: Entry::Attr {
+            id: FileId([4; 16]),
+            path: b"d".to_vec(),
+            version: v,
+            attrs,
+            lineage: vec![v],
+            xattrs,
+        },
+    };
+    let xattr = |version, mode_owner| Message::JournalEntry {
+        origin: 1,
+        seq: 6,
+        deps: vec![],
+        entry: Entry::Xattr {
+            id: FileId([6; 16]),
+            path: b"d".to_vec(),
+            name: b"user.k".to_vec(),
+            value: Some(b"v".to_vec()),
+            version,
+            mode_owner,
+        },
+    };
+    let set = Some(vec![(b"user.k".to_vec(), b"v".to_vec())]);
+    let mo = syncfs::net::wire::ModeOwner {
+        mode: 0o700,
+        uid: 1,
+        gid: 2,
+    };
+    let old_attr = old_shape(&attr(None), 1);
+    let old_xattr = old_shape(&xattr(None, None), 2);
+
+    // Node 1 sends entries that carry the protocol 8 fields: on 7 they
+    // must arrive in the old shape.
+    assert!(n1.send(2, attr(set.clone())));
+    assert!(n1.send(2, xattr(Some(v), Some(mo))));
+    let mut bulk_r = bulk.try_clone().unwrap();
+    let mut seen = Vec::new();
+    let t = Instant::now();
+    while seen.len() < 2 && t.elapsed() < WAIT {
+        let p = read_raw(&mut bulk_r).expect("a frame from node 1");
+        if p.first() == Some(&JOURNAL_ENTRY) {
+            seen.push(p);
+        }
+    }
+    assert_eq!(seen.len(), 2, "both journal entries arrived");
+    assert_eq!(seen[0], old_attr, "Attr on protocol 7 is the old shape");
+    assert_eq!(seen[1], old_xattr, "Xattr on protocol 7 is the old shape");
+
+    // The raw peer sends the old shapes; node 1 reads them, with no
+    // protocol 8 fields, and the connection stays up.
+    let mut bulk_w = bulk.try_clone().unwrap();
+    write_raw(&mut bulk_w, &old_attr).unwrap();
+    write_raw(&mut bulk_w, &old_xattr).unwrap();
+    wait_for("node 1 got both old-shape entries", || {
+        got.lock().unwrap().len() == 2
+    });
+    let got = got.lock().unwrap().clone();
+    assert_eq!(got, vec![attr(None), xattr(None, None)]);
+    assert_eq!(peer_of(&n1, 2).state, PeerState::Up);
+    assert_eq!(peer_of(&n1, 2).session_protocol, Some(7));
+    stop.store(true, Ordering::SeqCst);
+    n1.shutdown();
+    let _ = hbt.join();
+}

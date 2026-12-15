@@ -203,7 +203,7 @@ impl Snapshot {
 /// queued". Control messages (heartbeats, locks) go out before queued bulk
 /// ones (journal entries, blocks), so transfers cannot delay them much.
 enum Out {
-    /// A message and the protocol version it needs (7 for every message
+    /// A message and the protocol version it needs (7, the baseline, for every message
     /// today; see [`Network::send_at`]).
     Msg(Box<Message>, u16),
     Bulk,
