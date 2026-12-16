@@ -499,14 +499,6 @@ fn lock_cluster_with(kinds: &[Kind], lock_wait: &str, setup: impl Fn(&std::path:
             setup(&n.backing());
         }
     }
-    if std::env::var_os("REPRO67_LOG").is_some() {
-        for n in &mut c.nodes {
-            let ll = n.dir.join("locks.log");
-            n.env.push(("SYNCFS_TEST_LOCK_LOG".into(), ll.display().to_string()));
-            n.args.push("--log-level".into());
-            n.args.push("debug".into());
-        }
-    }
     c.start_all();
     c.converge("start");
     // Voters grant nothing during their first lease.
@@ -1309,57 +1301,44 @@ fn repro67_failed_create_without_quorum_leaves_no_file() {
     );
 }
 
-/// Issue #67 repro (run 8), variant: node 3 killed, node 2 sent SIGTERM
-/// (the #66 hang keeps it from exiting), then node 1 unlinks and recreates.
+/// Issue #67 (soak run 8): node 3 is down and node 2 is shutting down
+/// (SIGTERM; it leaves the cluster at once but keeps running, #66). Node 1
+/// unlinks a file and creates it again for writing while its quorum goes.
+/// The create used to be journaled under its own lock, and the write lock
+/// taken after it failed with EROFS: open(2) failed, yet an empty file was
+/// left on every node. A create refused for writing must leave no file.
+/// The race is not deterministic (the create must win the lock just before
+/// node 2 leaves): before the fix it failed in most runs.
 #[test]
 fn repro67_failed_create_while_peer_sigterm_hung_leaves_no_file() {
     require_fuse!();
     use Kind::Mount;
     let mut c = lock_cluster(&[Mount, Mount, Mount], "2s", &["b_f2"]);
-    let ll = c.node(1).dir.join("locks.log");
-    let _ = &ll;
     let mnt = c.node(1).mnt();
     let backing = c.node(1).backing();
     std::thread::sleep(Duration::from_millis(500));
     c.node(3).kill();
-    if std::env::var_os("REPRO67_STOP").is_some() {
-        c.node(2).signal(libc::SIGSTOP);
-    } else {
-        c.node(2).signal(libc::SIGTERM);
+    c.node(2).signal(libc::SIGTERM);
+    let unlinked = std::fs::remove_file(mnt.join("b_f2"));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(mnt.join("b_f2"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"soak x\n"));
+    let created = errno(created);
+    let size = std::fs::metadata(backing.join("b_f2")).map(|m| m.len()).ok();
+    eprintln!(
+        "unlink: {:?}; create: {created:?}; b_f2 on the backing: {size:?}",
+        errno(unlinked)
+    );
+    if created.is_some() {
+        assert_ne!(
+            size,
+            Some(0),
+            "a create refused with {created:?} left an empty file behind"
+        );
     }
-    let t = Instant::now();
-    let mut tried = 0;
-    let mut results = Vec::new();
-    while t.elapsed() < Duration::from_secs(25) {
-        let _ = std::fs::remove_file(mnt.join("b_f2"));
-        let gone = !backing.join("b_f2").exists();
-        let r = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(mnt.join("b_f2"))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, b"soak x\n"));
-        tried += 1;
-        let e = errno(r);
-        let exists = backing.join("b_f2").exists();
-        let size = std::fs::metadata(backing.join("b_f2")).map(|m| m.len()).ok();
-        results.push(format!("{:?} unlinked_before={gone} open_errno={e:?} exists_after={exists} size={size:?}", t.elapsed()));
-        if e.is_some() && exists && size == Some(0) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    for l in &results {
-        eprintln!("{l}");
-    }
-    eprintln!("--- locks.log\n{}", std::fs::read_to_string(&ll).unwrap_or_default());
-    let lg = std::fs::read_to_string(c.node(1).dir.join("log")).unwrap_or_default();
-    eprintln!("--- node 1 log\n{}", lg.lines().filter(|l| !l.contains("heartbeat")).collect::<Vec<_>>().join("\n"));
-    let hung = c.node(2).child.as_mut().unwrap().try_wait().unwrap().is_none();
-    eprintln!("node 2 still running after SIGTERM: {hung}; tries {tried}");
-    eprintln!("node 1 peers: {:?}", c.node(1).peers());
-    let bad = results.iter().any(|l| l.contains("exists_after=true size=Some(0)") && !l.contains("open_errno=None"));
-    assert!(!bad, "a failed create left an empty file behind");
 }
 
 /// A lease lapse during a partition (the 0x2 r2 / 0x5 r2 pattern) must
