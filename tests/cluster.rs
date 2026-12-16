@@ -1260,8 +1260,8 @@ fn locks_quorum_loss_is_erofs_while_reads_work() {
     eprintln!("writable {:?} after the voters came back", t.elapsed());
 }
 
-/// Issue #67 repro (run 8): an open(O_CREAT) that fails with EROFS (no
-/// quorum) must not leave the new, empty file behind.
+/// Issue #67: a create for writing refused with EROFS (no quorum) leaves
+/// no file, here or on the peers after they come back.
 #[test]
 fn repro67_failed_create_without_quorum_leaves_no_file() {
     require_fuse!();
@@ -1284,21 +1284,13 @@ fn repro67_failed_create_without_quorum_leaves_no_file() {
         .create(true)
         .truncate(true)
         .open(mnt.join("b_f2"));
-    let e = errno(r);
-    let left_mnt = mnt.join("b_f2").exists();
-    let left_backing = backing.join("b_f2").exists();
-    eprintln!("open(O_CREAT) without quorum: errno {e:?}; left on mount {left_mnt}, on backing {left_backing}");
+    assert_eq!(errno(r), Some(libc::EROFS));
+    assert!(!backing.join("b_f2").exists(), "left behind at once");
     c.node(2).signal(libc::SIGCONT);
     c.node(3).signal(libc::SIGCONT);
     c.converge("healed");
     std::thread::sleep(Duration::from_secs(2));
-    let after = backing.join("b_f2").exists();
-    eprintln!("after heal: b_f2 on backing {after}, size {:?}", std::fs::metadata(backing.join("b_f2")).map(|m| m.len()));
-    assert_eq!(e, Some(libc::EROFS));
-    assert!(
-        !left_backing && !after,
-        "a create refused with EROFS left an empty file behind"
-    );
+    assert!(!backing.join("b_f2").exists(), "left behind after the heal");
 }
 
 /// Issue #67 (soak run 8): node 3 is down and node 2 is shutting down
@@ -1327,7 +1319,9 @@ fn repro67_failed_create_while_peer_sigterm_hung_leaves_no_file() {
         .open(mnt.join("b_f2"))
         .and_then(|mut f| std::io::Write::write_all(&mut f, b"soak x\n"));
     let created = errno(created);
-    let size = std::fs::metadata(backing.join("b_f2")).map(|m| m.len()).ok();
+    let size = std::fs::metadata(backing.join("b_f2"))
+        .map(|m| m.len())
+        .ok();
     eprintln!(
         "unlink: {:?}; create: {created:?}; b_f2 on the backing: {size:?}",
         errno(unlinked)

@@ -255,9 +255,23 @@ pub trait WriteHooks: Send + Sync + 'static {
     /// change may have been partly applied.
     fn failed(&self, _op: &Mutation<'_>) {}
 
-    /// Called when a file is opened (or created) for writing.
+    /// Called when a file is opened for writing.
     fn open_write(&self, _node: NodeRef<'_>) -> Result<(), Errno> {
         Ok(())
+    }
+
+    /// Before a create that opens the new file for writing: everything
+    /// that can refuse the write (no quorum, rebuilding, a handoff gap) is
+    /// checked here, before the create is journaled, and the write lock on
+    /// the new name is held until the returned guard drops (issue #67).
+    fn reserve_create(&self, _parent: NodeRef<'_>, _name: &OsStr) -> Result<OpGuard, Errno> {
+        Ok(OpGuard::none())
+    }
+
+    /// Opens the file just made by a create for writing, under the lock
+    /// `reserve_create`(Self::reserve_create) holds.
+    fn open_created(&self, node: NodeRef<'_>) -> Result<(), Errno> {
+        self.open_write(node)
     }
 
     /// Called when a file is opened read-only.
@@ -302,6 +316,14 @@ impl<T: WriteHooks + ?Sized> WriteHooks for std::sync::Arc<T> {
 
     fn open_write(&self, node: NodeRef<'_>) -> Result<(), Errno> {
         (**self).open_write(node)
+    }
+
+    fn reserve_create(&self, parent: NodeRef<'_>, name: &OsStr) -> Result<OpGuard, Errno> {
+        (**self).reserve_create(parent, name)
+    }
+
+    fn open_created(&self, node: NodeRef<'_>) -> Result<(), Errno> {
+        (**self).open_created(node)
     }
 
     fn open_read(&self, node: NodeRef<'_>) -> Result<(), Errno> {

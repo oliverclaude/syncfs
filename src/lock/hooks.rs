@@ -534,6 +534,26 @@ impl WriteHooks for ClusterHooks {
             return Err(Errno::EROFS);
         }
         self.repl.rejoin_gate();
+        self.open_created(node)
+    }
+
+    fn reserve_create(&self, parent: NodeRef<'_>, name: &OsStr) -> Result<OpGuard, Errno> {
+        if self.repl.is_rebuilding() {
+            return Err(Errno::EROFS);
+        }
+        self.repl.rejoin_gate();
+        // The create's own lock (taken next, in `before`) and the write
+        // lock (`open_created`) then join this hold instead of asking the
+        // voters again, so neither can fail for want of a quorum after
+        // the create is journaled. The handoff-gap check (#42) is made
+        // here, while the lock is new.
+        self.op_lock_with(vec![child(parent, name)?], false, true)
+    }
+
+    /// The lock checks of `open_write`, without the rebuild and rejoin
+    /// checks, which a create made before it journaled anything
+    /// (`reserve_create`).
+    fn open_created(&self, node: NodeRef<'_>) -> Result<(), Errno> {
         let Some(key) = key_of(node)? else {
             // The inode has no name any more: removed (by a peer's entry,
             // after the kernel looked it up). Opening it would write to a
