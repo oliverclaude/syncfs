@@ -194,13 +194,15 @@ impl Repl {
                 match self.peer_ahead(pause) {
                     None => {
                         log::warn!(
-                            "rejoin: not caught up after a reconnect in time, but no connected                              data node has changes this node lacks; taking changes"
+                            "rejoin: not caught up after a reconnect in time, but no connected \
+                            data node has changes this node lacks; taking changes"
                         );
                         break;
                     }
                     Some(p) if noticed.elapsed() >= self.handoff_gap_timeout => {
                         log::warn!(
-                            "rejoin: node {p} still has changes this node has not applied {}                              after a reconnect; taking changes anyway",
+                            "rejoin: node {p} still has changes this node has not applied {} \
+                            after a reconnect; taking changes anyway",
                             humantime::format_duration(self.handoff_gap_timeout)
                         );
                         break;
@@ -266,7 +268,8 @@ impl Repl {
         let first = !std::mem::replace(&mut lock(&self.gate).refused, true);
         if first {
             log::warn!(
-                "rejoin: not caught up {when}: node {peer} has changes this node has not                  applied; changes fail with EBUSY until caught up (at most {})",
+                "rejoin: not caught up {when}: node {peer} has changes this node has not \
+                applied; changes fail with EBUSY until caught up (at most {})",
                 humantime::format_duration(self.handoff_gap_timeout)
             );
         }
@@ -298,14 +301,16 @@ impl Repl {
                 match self.peer_ahead(pause) {
                     None => {
                         log::warn!(
-                            "rejoin: not caught up with any data peer within {}, and no                              connected data node has changes this node lacks; taking changes",
+                            "rejoin: not caught up with any data peer within {}, and no \
+                            connected data node has changes this node lacks; taking changes",
                             humantime::format_duration(ft)
                         );
                         break;
                     }
                     Some(p) if self.started.elapsed() >= self.handoff_gap_timeout => {
                         log::warn!(
-                            "rejoin: node {p} still has changes this node has not applied {}                              after the start; taking changes anyway",
+                            "rejoin: node {p} still has changes this node has not applied {} \
+                            after the start; taking changes anyway",
                             humantime::format_duration(self.handoff_gap_timeout)
                         );
                         break;
