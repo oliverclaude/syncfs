@@ -2651,7 +2651,6 @@ fn reconnected_node_catches_up_before_changes() {
 /// up, its writes must fail with EBUSY; once caught up, the write lands
 /// in f0.
 #[test]
-#[ignore = "#67 rejoin fix pending: fails until the gate refuses writes while not caught up"]
 fn repro67_rejoin_not_caught_up_refuses_writes_until_caught_up() {
     require_fuse!();
     use Kind::{Daemon, Mount};

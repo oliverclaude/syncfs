@@ -414,7 +414,7 @@ impl WriteHooks for ClusterHooks {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
-        self.repl.rejoin_gate();
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
         if matches!(op, Mutation::Xattr { .. }) && self.repl.net.protocol_target() < XATTR_SINCE {
             // Issue #54: an xattr change carries a version, which protocol
             // 7 has no room for; refused until the whole cluster is on 8.
@@ -533,7 +533,7 @@ impl WriteHooks for ClusterHooks {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
-        self.repl.rejoin_gate();
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
         self.open_created(node)
     }
 
@@ -541,7 +541,7 @@ impl WriteHooks for ClusterHooks {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
-        self.repl.rejoin_gate();
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
         // The create's own lock (taken next, in `before`) and the write
         // lock (`open_created`) then join this hold instead of asking the
         // voters again, so neither can fail for want of a quorum after
