@@ -1333,6 +1333,13 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
             let p = self.inode(parent)?;
             let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
             let (uid, gid) = self.create_owner(req, &p);
+            // Refused writes are refused here, before the create is
+            // journaled: a create that fails leaves no file (issue #67).
+            let reserved = if writable {
+                self.hooks.reserve_create(self.node(&p), name)?
+            } else {
+                OpGuard::none()
+            };
             let op = Mutation::Create {
                 parent: self.node(&p),
                 name,
@@ -1367,6 +1374,9 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
             });
             let (inode, attr, file) = match created {
                 Err(e) if e == Errno::EEXIST && flags & libc::O_EXCL == 0 => {
+                    // Someone else's file: its write lock is taken anew,
+                    // with its versions (the reserved hold has none).
+                    drop(reserved);
                     let (inode, _) = self.do_lookup(&p, name)?;
                     let fh = match self.open_inode(Arc::clone(&inode), flags) {
                         Ok(fh) => fh,
@@ -1380,12 +1390,13 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
                 other => other?,
             };
             if writable {
-                if let Err(e) = self.hooks.open_write(self.node(&inode)) {
+                if let Err(e) = self.hooks.open_created(self.node(&inode)) {
                     self.inodes.forget(inode.ino, 1);
                     return Err(e);
                 }
             }
             let fh = self.register_file(file, inode, writable);
+            drop(reserved);
             Ok((attr, fh))
         })();
         reply!(self, Op::Create, reply, res, |(attr, fh)| reply.created(

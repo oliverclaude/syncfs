@@ -414,7 +414,7 @@ impl WriteHooks for ClusterHooks {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
-        self.repl.rejoin_gate();
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
         if matches!(op, Mutation::Xattr { .. }) && self.repl.net.protocol_target() < XATTR_SINCE {
             // Issue #54: an xattr change carries a version, which protocol
             // 7 has no room for; refused until the whole cluster is on 8.
@@ -533,7 +533,27 @@ impl WriteHooks for ClusterHooks {
         if self.repl.is_rebuilding() {
             return Err(Errno::EROFS);
         }
-        self.repl.rejoin_gate();
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
+        self.open_created(node)
+    }
+
+    fn reserve_create(&self, parent: NodeRef<'_>, name: &OsStr) -> Result<OpGuard, Errno> {
+        if self.repl.is_rebuilding() {
+            return Err(Errno::EROFS);
+        }
+        self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
+        // The create's own lock (taken next, in `before`) and the write
+        // lock (`open_created`) then join this hold instead of asking the
+        // voters again, so neither can fail for want of a quorum after
+        // the create is journaled. The handoff-gap check (#42) is made
+        // here, while the lock is new.
+        self.op_lock_with(vec![child(parent, name)?], false, true)
+    }
+
+    /// The lock checks of `open_write`, without the rebuild and rejoin
+    /// checks, which a create made before it journaled anything
+    /// (`reserve_create`).
+    fn open_created(&self, node: NodeRef<'_>) -> Result<(), Errno> {
         let Some(key) = key_of(node)? else {
             // The inode has no name any more: removed (by a peer's entry,
             // after the kernel looked it up). Opening it would write to a

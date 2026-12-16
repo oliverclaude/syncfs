@@ -75,6 +75,9 @@ pub(crate) struct Counters {
     /// file that still has links but no path, say): a bug, since peers
     /// never get the change. Logged as a warning.
     pub unrecorded_changes: u64,
+    /// Local changes refused (EBUSY) by the rejoin gate: a connected data
+    /// peer had changes this node had not applied yet (issue #67).
+    pub rejoin_refused: u64,
 }
 
 pub(crate) struct State {
