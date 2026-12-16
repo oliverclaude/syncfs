@@ -2642,6 +2642,79 @@ fn reconnected_node_catches_up_before_changes() {
     wait_same_tree(&c, 1, 2);
 }
 
+/// Issue #67 (soak run 7): node 1 was away while node 2 created f0, then
+/// came back but could not catch up within the reconnect wait (here: its
+/// apply is held). Its voters had restarted, so no lock handoff named
+/// node 2's entries. The rejoin gate let node 1's create of f0 through
+/// after 2 s: a new file, which lost to node 2's f0 and ended up as a
+/// conflict copy although the write succeeded. Until node 1 has caught
+/// up, its writes must fail with EBUSY; once caught up, the write lands
+/// in f0.
+#[test]
+#[ignore = "#67 rejoin fix pending: fails until the gate refuses writes while not caught up"]
+fn repro67_rejoin_not_caught_up_refuses_writes_until_caught_up() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    let hold = c.node(1).dir.join("hold-apply");
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+
+    // Node 1 is away (paused, as in a partition) while node 2 makes f0.
+    c.node(1).signal(libc::SIGSTOP);
+    eventually("node 1 seen down", || {
+        (c.peer_field(2, 1, "state") == "down")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still up"))
+    });
+    std::fs::write(m2.join("f0"), b"two\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // The voters forget node 2's lock on f0 (no handoff for node 1).
+    c.node(3).kill();
+    c.node(3).start();
+    c.node(2).stop();
+    c.node(2).start();
+    // Node 1 comes back but cannot apply node 2's entries.
+    std::fs::write(&hold, b"").unwrap();
+    c.node(1).signal(libc::SIGCONT);
+    c.converge("node 1 resumed");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    assert!(!c.node(1).backing().join("f0").exists());
+
+    let t = Instant::now();
+    let first = errno(std::fs::write(m1.join("f0"), b"one\n"));
+    eprintln!(
+        "write while not caught up: {first:?} after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(first, Some(libc::EBUSY), "accepted before catching up");
+    assert!(!c.node(1).backing().join("f0").exists());
+
+    // Caught up: the same write goes through and stays in f0.
+    std::fs::remove_file(&hold).unwrap();
+    eventually("write after catching up", || {
+        std::fs::write(m1.join("f0"), b"one\n")
+    });
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        let b = c.node(n).backing();
+        assert_eq!(std::fs::read(b.join("f0")).unwrap(), b"one\n", "node {n}");
+        let copies: Vec<_> = std::fs::read_dir(&b)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("syncfs-conflict"))
+            .collect();
+        assert!(copies.is_empty(), "node {n}: {copies:?}");
+    }
+}
+
 /// Panics for a write that took too long, naming the check, every time
 /// measured so far and the tail of each node's log, so a flake on a slow
 /// runner says what the node was doing (issue #46).
