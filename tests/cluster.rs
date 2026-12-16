@@ -2714,6 +2714,139 @@ fn repro67_rejoin_not_caught_up_refuses_writes_until_caught_up() {
     }
 }
 
+/// #67, option C: after a rejoin with no connected data node that has
+/// changes this node lacks, writes go ahead after the reconnect wait.
+#[test]
+fn rejoin_with_no_data_node_ahead_allows_writes() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let m1 = c.node(1).mnt();
+
+    c.node(1).signal(libc::SIGSTOP);
+    eventually("node 1 seen down", || {
+        (c.peer_field(2, 1, "state") == "down")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still up"))
+    });
+    std::fs::write(c.node(2).mnt().join("f0"), b"two\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // The only data node that could supply f0 goes away.
+    c.node(2).stop();
+    c.node(1).signal(libc::SIGCONT);
+    eventually("node 1 sees node 3", || {
+        (c.peer_field(1, 3, "state") == "up")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("not up"))
+    });
+
+    let t = Instant::now();
+    let r = errno(std::fs::write(m1.join("g"), b"one\n"));
+    eprintln!(
+        "write with no data node ahead: {r:?} after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(r, None, "refused with no data node ahead");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let log = c.node(1).log_text();
+    assert!(!log.contains("changes fail with EBUSY"), "refused a write");
+    assert!(log.contains("no connected data node has changes this node lacks"));
+}
+
+/// #67 backstop: a connected data node stays ahead, so writes get EBUSY,
+/// until handoff_gap_timeout runs out; then they go ahead with a warning.
+#[test]
+fn rejoin_refusal_ends_after_handoff_gap_timeout() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    let hold = c.node(1).dir.join("hold-apply");
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.node(1).args.push("--handoff-gap-timeout".into());
+    c.node(1).args.push("4s".into());
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let m1 = c.node(1).mnt();
+
+    c.node(1).signal(libc::SIGSTOP);
+    eventually("node 1 seen down", || {
+        (c.peer_field(2, 1, "state") == "down")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still up"))
+    });
+    std::fs::write(c.node(2).mnt().join("f0"), b"two\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&hold, b"").unwrap();
+    c.node(1).signal(libc::SIGCONT);
+    c.converge("node 1 resumed");
+
+    // Node 1 never applies node 2's entries while the hold file exists.
+    let t = Instant::now();
+    let mut refused = 0;
+    let accepted = loop {
+        match errno(std::fs::write(m1.join("g"), b"one\n")) {
+            None => break t.elapsed(),
+            Some(libc::EBUSY) => refused += 1,
+            Some(e) => panic!("write failed with {e}"),
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "never accepted");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    eprintln!("refused {refused} times, accepted after {accepted:?}");
+    assert!(refused > 0, "accepted at once");
+    assert!(accepted >= Duration::from_secs(1), "{accepted:?}");
+    let log = c.node(1).log_text();
+    assert!(
+        log.contains("changes fail with EBUSY"),
+        "no refusal warning"
+    );
+    assert!(log.contains("taking changes anyway"), "no backstop warning");
+    std::fs::remove_file(&hold).unwrap();
+}
+
+/// #67, startup: a node that starts behind a connected data node refuses
+/// writes with EBUSY until it has caught up.
+#[test]
+fn start_behind_data_node_refuses_writes_until_caught_up() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    let hold = c.node(1).dir.join("hold-apply");
+    c.node(1).stop();
+    std::fs::write(c.node(2).mnt().join("g"), b"two\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&hold, b"").unwrap();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.node(1).start();
+    c.converge("node 1 started");
+    let m1 = c.node(1).mnt();
+
+    let t = Instant::now();
+    let first = errno(std::fs::write(m1.join("h"), b"one\n"));
+    eprintln!(
+        "write while behind at start: {first:?} after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(first, Some(libc::EBUSY), "accepted before catching up");
+
+    std::fs::remove_file(&hold).unwrap();
+    eventually("write after catching up", || {
+        std::fs::write(m1.join("h"), b"one\n")
+    });
+    wait_same_tree(&c, 1, 2);
+    assert_eq!(
+        std::fs::read(c.node(1).backing().join("g")).unwrap(),
+        b"two\n"
+    );
+}
+
 /// Panics for a write that took too long, naming the check, every time
 /// measured so far and the tail of each node's log, so a flake on a slow
 /// runner says what the node was doing (issue #46).
