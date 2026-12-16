@@ -18,6 +18,58 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-16 07:36 — Writes after a rejoin wait until caught up (#67, fix 2)
+
+**Issue:** [#67](https://github.com/oliverclaude/syncfs/issues/67). Status: decided, not yet merged.
+
+**Problem.** After the 2 s rejoin wait (or the startup wait of
+`freshness_timeout`), a node took writes even when a connected data node had
+changes it had not applied yet. A write to a file that peer had changed made a
+conflict copy, and the committed change lost its name.
+
+**Options considered:**
+
+- **A (strict):** refuse writes with EBUSY until caught up, with no limit.
+- **B:** refuse writes with EBUSY until caught up, but only up to
+  `handoff_gap_timeout`; then take writes with a warning.
+- **C:** refuse writes with EBUSY only while a connected data node is ahead of
+  this node; with no such node, take writes. No time limit.
+- **C with B's timeout backstop.**
+
+Also considered for the scope of the rejoin fix: let causal order pick the
+conflict winner, or split the rejoin case into a separate issue.
+
+**Chosen by Claude:** C with B's timeout backstop. After the rejoin wait, writes
+get EBUSY only while a connected data node is ahead of this node. When no
+connected node can supply missing changes, writes go ahead. Once
+`handoff_gap_timeout` (default 30 s) runs out, writes go ahead with a warning,
+as before. The startup wait follows the same rule. Reads are not affected.
+
+**Rejected:** A (strict), B alone, C without the timeout. For the rejoin scope:
+the causal-order conflict winner, and splitting it into a separate issue.
+
+**Implementation detail.** A connected data node that has not yet sent its
+positions on its current connection counts as ahead.
+
+## 2026-12-16 07:19 — Check a create's write lock before journaling it (#67, fix 1)
+
+**Issue:** [#67](https://github.com/oliverclaude/syncfs/issues/67). Status: decided, not yet merged.
+
+**Problem.** A create for writing journaled the new file and only then took the
+content lock. When the lock failed (EROFS), the empty file stayed, and it
+replicated over a committed file.
+
+**Options considered:** take the write lock and do the checks that can fail
+before journaling the create; or journal first and undo the create on failure.
+
+**Chosen by Claude:** take the lock and do the checks first.
+
+**Rejected:** undo on failure.
+
+**Follow-up:** a lease that lapses between the reserved lock and the open can
+still leave an empty file
+([#69](https://github.com/oliverclaude/syncfs/issues/69)).
+
 ## 2026-12-15 — Short fault soak in CI (#14)
 
 **Issue:** [#14](https://github.com/oliverclaude/syncfs/issues/14)
