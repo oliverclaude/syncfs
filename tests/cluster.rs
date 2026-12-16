@@ -2538,7 +2538,18 @@ fn crash_window_namespace_changes_are_reconciled() {
     c.converge("node 1 back");
     std::thread::sleep(LEASE + Duration::from_millis(100));
     let m1 = c.node(1).mnt();
-    std::fs::create_dir(m1.join("d2")).unwrap();
+    if let Err(e) = std::fs::create_dir(m1.join("d2")) {
+        // Seen only on the arm runner as root (PR #71): say why.
+        let log = c.node(1).log_text();
+        let tail: Vec<&str> = log.lines().rev().take(60).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        panic!(
+            "create d2 on node 1: {e}\nnode 1 replication: {:#?}\nnode 2 replication: {:#?}\nnode 1 log tail:\n{}",
+            c.node(1).status("replication"),
+            c.node(2).status("replication"),
+            tail.join("\n")
+        );
+    }
     std::os::unix::fs::symlink("f", m1.join("s")).unwrap();
     std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
     c.node(1).kill();
