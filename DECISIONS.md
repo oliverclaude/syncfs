@@ -18,6 +18,27 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-17 13:12: Serve a renamed file from its old path while the rename is in flight (#73)
+
+**Issue:** [#73](https://github.com/oliverclaude/syncfs/issues/73). Status: decided, not yet merged.
+
+**Problem.** A rename is journaled, and the index moved to the new names,
+before its syscall. A peer that pulled the moved file in that window was
+served by the indexed path, which still held the file the rename replaced.
+The peer stored those bytes, and the nodes ended with different contents.
+
+**Options considered:**
+
+- **A:** while a rename is in flight (`st.inflight` from/to), `serve_pull`
+  and `serve_hashes` read the moved file from its old (`from`) path.
+- **B:** one lock covering the rename syscall and the index update.
+- **C:** the receiver checks the pulled blocks against hashes and retries.
+
+**Chosen by Claude:** A.
+
+**Rejected:** B (touches locking on the write path and crash-recovery
+ordering), C (extra round trips and retries, and it does not fix the source).
+
 ## 2026-12-16 07:36 — Writes after a rejoin wait until caught up (#67, fix 2)
 
 **Issue:** [#67](https://github.com/oliverclaude/syncfs/issues/67). Status: decided, not yet merged.
