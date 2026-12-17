@@ -107,6 +107,26 @@ pub struct SyncFs<H: WriteHooks = LocalOnly> {
     shadowed: bool,
 }
 
+/// `SYNCFS_TEST_HOLD_RENAME` is a path. While that file exists, a rename
+/// waits after it is journaled and before its syscall, so a test can hold
+/// the window in which the index already names the new path (#73). Unset,
+/// this does nothing. The variable is read once, so it has to be set
+/// before the daemon starts.
+fn wait_test_rename() {
+    static HOLD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let hold = HOLD.get_or_init(|| {
+        std::env::var_os("SYNCFS_TEST_HOLD_RENAME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = hold else {
+        return;
+    };
+    while path.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl<H: WriteHooks> SyncFs<H> {
     /// Opens `backing_dir` (which must be a directory) as the root.
     /// `status` supplies the files of the `.syncfs` directory.
@@ -335,6 +355,9 @@ impl<H: WriteHooks> SyncFs<H> {
         } else {
             OpGuard::none()
         };
+        if matches!(op, Mutation::Rename { .. }) {
+            wait_test_rename();
+        }
         match apply() {
             Ok(v) => {
                 if namespace {
