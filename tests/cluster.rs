@@ -1637,6 +1637,88 @@ fn changes_to_a_deleted_open_file_are_not_warnings() {
     assert_eq!(counters["unrecorded_changes"], 0, "{counters}");
 }
 
+/// A rename is journaled, and the index moved, before its syscall. While
+/// it waits there, the origin must still serve the moved file's bytes from
+/// its old path: a peer that pulls them meanwhile would otherwise get the
+/// file that is still at the new path (#73).
+#[test]
+fn pull_during_a_rename_before_its_syscall_gets_the_moved_file() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = Cluster::build(
+        &[Mount, Mount, Daemon],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let hold_rename = c.node(1).dir.join("hold-rename");
+    let hold_apply = c.node(2).dir.join("hold-apply");
+    c.node(1).env.push((
+        "SYNCFS_TEST_HOLD_RENAME".into(),
+        hold_rename.display().to_string(),
+    ));
+    c.node(2).env.push((
+        "SYNCFS_TEST_HOLD_APPLY".into(),
+        hold_apply.display().to_string(),
+    ));
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let m1 = c.node(1).mnt();
+
+    // Node 2 receives node 1's entries but does not apply them yet.
+    std::fs::write(&hold_apply, b"").unwrap();
+    std::fs::write(m1.join("old"), b"old\n").unwrap();
+    std::fs::write(m1.join("new"), b"new\n").unwrap();
+    let f = open_rw(&m1.join("old")).unwrap();
+
+    // Rename `new` over `old`, held between its journal entry and syscall.
+    std::fs::write(&hold_rename, b"").unwrap();
+    let (from, to) = (m1.join("new"), m1.join("old"));
+    let rename = std::thread::spawn(move || std::fs::rename(from, to));
+    let b1 = c.node(1).backing();
+    eventually("rename journaled, not yet done", || {
+        (b1.join("new").exists() && std::fs::read(b1.join("old")).ok().as_deref() == Some(b"old\n"))
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("not held"))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Node 2 applies everything, the Data of `new` included, in the window.
+    std::fs::remove_file(&hold_apply).unwrap();
+    let b2 = c.node(2).backing();
+    eventually("node 2 applied the rename", || {
+        (!b2.join("new").exists() && b2.join("old").exists())
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("not yet"))
+    });
+    // Node 2 may have created `old` empty before its Data arrives, and
+    // `new` does not exist there until its Create is applied, so wait for
+    // the content (bounded) instead of for the names.
+    let t = Instant::now();
+    let mut during = std::fs::read(b2.join("old")).unwrap_or_default();
+    while during != b"new\n" && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+        during = std::fs::read(b2.join("old")).unwrap_or_default();
+    }
+
+    std::fs::remove_file(&hold_rename).unwrap();
+    rename.join().unwrap().unwrap();
+    drop(f);
+    assert_eq!(during, b"new\n", "node 2 pulled the wrong file's bytes");
+    c.converge("end");
+    wait_same_tree(&c, 1, 2);
+    assert_eq!(
+        std::fs::read(c.node(2).mnt().join("old")).unwrap(),
+        b"new\n"
+    );
+}
+
 #[test]
 fn pre_existing_hard_links_stay_one_file() {
     require_fuse!();
