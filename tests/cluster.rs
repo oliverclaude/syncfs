@@ -1697,7 +1697,15 @@ fn pull_during_a_rename_before_its_syscall_gets_the_moved_file() {
             .then_some(())
             .ok_or_else(|| std::io::Error::other("not yet"))
     });
-    let during = std::fs::read(b2.join("old")).unwrap();
+    // Node 2 may have created `old` empty before its Data arrives, and
+    // `new` does not exist there until its Create is applied, so wait for
+    // the content (bounded) instead of for the names.
+    let t = Instant::now();
+    let mut during = std::fs::read(b2.join("old")).unwrap_or_default();
+    while during != b"new\n" && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+        during = std::fs::read(b2.join("old")).unwrap_or_default();
+    }
 
     std::fs::remove_file(&hold_rename).unwrap();
     rename.join().unwrap().unwrap();
