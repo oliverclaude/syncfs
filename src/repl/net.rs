@@ -403,6 +403,46 @@ impl Repl {
         self.state().index.rec(file).is_none()
     }
 
+    /// Where `file`, indexed at `path`, is on disk now. A local rename is
+    /// journaled, and the index moved to the new names, before its syscall
+    /// (see prepare_rename). While it is in flight, the moved file and
+    /// everything below a moved directory are still at the old path, so
+    /// serving them by the indexed path would read whatever is at the new
+    /// path, often the file the rename replaces (#73).
+    fn disk_path(&self, st: &super::core::State, file: FileId, path: Vec<u8>) -> Vec<u8> {
+        use super::files::under;
+        use super::prepare::InflightOp;
+        let Some(InflightOp::Rename {
+            from, to, flags, ..
+        }) = st.inflight.as_ref().map(|i| &i.op)
+        else {
+            return path;
+        };
+        let rebase = |p: &[u8], prefix: &[u8], dest: &[u8]| {
+            let mut out = dest.to_vec();
+            out.extend_from_slice(&p[prefix.len()..]);
+            out
+        };
+        if *flags & libc::RENAME_EXCHANGE != 0 {
+            if under(&path, to) {
+                return rebase(&path, to, from);
+            }
+            if under(&path, from) {
+                return rebase(&path, from, to);
+            }
+            return path;
+        }
+        // The destination may be a directory above the source, whose other
+        // children stay where they are. The moved entry itself always ends
+        // up at the destination.
+        let moved =
+            under(&path, to) && !(under(to, from) && path != *to && self.backing.exists(&path));
+        if moved && st.index.get(&path) == Some(file) {
+            return rebase(&path, to, from);
+        }
+        path
+    }
+
     fn serve_pull(&self, peer: NodeId, req: u64, file: FileId, mode: PullMode) {
         // A rebuilding node has nothing to serve of a file it lacks.
         let lacking = self.rebuild_missing(&file);
@@ -412,6 +452,7 @@ impl Repl {
                 .index
                 .path_of(&file)
                 .map(<[u8]>::to_vec)
+                .map(|p| self.disk_path(&st, file, p))
                 .filter(|_| !lacking);
             let version = st.index.version(&file);
             match mode {
@@ -492,7 +533,10 @@ impl Repl {
         let (path, version, lineage, removed) = {
             let st = self.state();
             (
-                st.index.path_of(&file).map(<[u8]>::to_vec),
+                st.index
+                    .path_of(&file)
+                    .map(<[u8]>::to_vec)
+                    .map(|p| self.disk_path(&st, file, p)),
                 st.index.version(&file),
                 st.index.lineage(&file),
                 st.index.tombstone(&file).is_some(),
