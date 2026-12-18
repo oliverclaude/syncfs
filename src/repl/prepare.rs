@@ -76,6 +76,14 @@ pub enum InflightOp {
         rdev: u64,
         target: Vec<u8>,
         displaced: Option<Displaced>,
+        /// Whether the path was already taken on disk just before the
+        /// create syscall (issue #77). Every create is exclusive
+        /// (O_CREAT|O_EXCL, mkdir, mknod, symlink), so if the path was
+        /// taken, the syscall cannot have made the file, and recovery
+        /// must not take the create as done because something is at the
+        /// path. Markers written before this field lack it and decode as
+        /// false (see Repl::load_inflight).
+        occupied: bool,
     },
     Rename {
         id: Option<FileId>,
@@ -128,7 +136,7 @@ pub fn intended_attrs(mode: u32, uid: u32, gid: u32) -> Attrs {
 impl Repl {
     pub fn load_inflight(store: &super::store::Store) -> io::Result<Option<Inflight>> {
         match store.get(Table::Meta, INFLIGHT_KEY)? {
-            Some(v) => Ok(Some(decode(&v)?)),
+            Some(v) => Ok(Some(decode_inflight(&v)?)),
             None => Ok(None),
         }
     }
@@ -300,6 +308,7 @@ impl Repl {
         if displaced.is_some() {
             self.displace_last_link(&mut st, &path);
         }
+        let occupied = self.backing.exists(&path);
         st.index.insert(&path, id);
         let seq = self.append(
             &mut st,
@@ -322,11 +331,46 @@ impl Repl {
                 rdev,
                 target: target.to_vec(),
                 displaced,
+                // Refreshed just before the syscall
+                // (note_create_occupied). Set here too, so a crash
+                // between this flush and that check is covered as well.
+                occupied,
             },
         });
         st.inflight_changed = true;
         drop(st);
         self.flush_or_retract()
+    }
+
+    /// Just before the create syscall: record durably in the inflight
+    /// marker whether the path is already taken on disk (issue #77). A
+    /// peer's create can be applied after prepare_create, so this is
+    /// checked here, as late as possible before the syscall. Written
+    /// durably only when it differs from what prepare_create recorded,
+    /// so the usual create (path free both times) writes nothing extra.
+    pub fn note_create_occupied(&self, op: &crate::fs::Mutation<'_>) -> io::Result<()> {
+        use super::core::{join, path_bytes};
+        let crate::fs::Mutation::Create { parent, name, .. } = *op else {
+            return Ok(());
+        };
+        let path = join(&path_bytes(&parent.path()?), name);
+        let taken = self.backing.exists(&path);
+        {
+            let mut st = self.state();
+            match st.inflight.as_mut().map(|i| &mut i.op) {
+                Some(InflightOp::Create {
+                    path: p, occupied, ..
+                }) if *p == path => {
+                    if *occupied == taken {
+                        return Ok(());
+                    }
+                    *occupied = taken;
+                    st.inflight_changed = true;
+                }
+                _ => return Ok(()),
+            }
+        }
+        self.flusher.flush_now()
     }
 
     pub fn prepare_rename(&self, from: Vec<u8>, to: Vec<u8>, flags: u32) -> io::Result<()> {
@@ -551,6 +595,13 @@ impl Repl {
         let Some(inflight) = self.state().inflight.clone() else {
             return Ok(());
         };
+        // The path was taken just before the create syscall, so the
+        // exclusive create cannot have made the file: whatever is at the
+        // path is someone else's. Undo the create, as the live path does
+        // after EEXIST (issue #77).
+        if create_found_path_taken(&inflight.op) {
+            return self.compensate_inflight();
+        }
         if backing_matches(&self.backing, &inflight.op) {
             self.confirm_if_create(&inflight.op)?;
             return self.clear_inflight();
@@ -594,8 +645,17 @@ impl Repl {
                 attrs,
                 rdev,
                 target,
+                occupied,
                 ..
             } => {
+                // Taken before the syscall: the create cannot have
+                // succeeded, and the file there is not ours (issue #77).
+                if *occupied {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the path was taken before the create",
+                    ));
+                }
                 if !self.backing.exists(path) {
                     self.backing
                         .create_intended(path, *kind, attrs, *rdev, target)?;
@@ -854,6 +914,39 @@ fn revert_index(st: &mut super::core::State, op: &InflightOp) {
             }
         }
         InflightOp::Remove { id: None, .. } => {}
+    }
+}
+
+/// Whether op is a create whose path was already taken on disk just
+/// before its syscall (issue #77).
+fn create_found_path_taken(op: &InflightOp) -> bool {
+    matches!(op, InflightOp::Create { occupied: true, .. })
+}
+
+/// Decodes the stored inflight marker. A create marker written before
+/// occupied was added (issue #77) lacks that trailing field (one
+/// byte); it decodes as not occupied, as recovery treated it then.
+fn decode_inflight(v: &[u8]) -> io::Result<Inflight> {
+    match decode::<Inflight>(v) {
+        Ok(i) => Ok(i),
+        Err(e) => {
+            let mut old = v.to_vec();
+            old.push(0);
+            match decode::<Inflight>(&old) {
+                Ok(i)
+                    if matches!(
+                        i.op,
+                        InflightOp::Create {
+                            occupied: false,
+                            ..
+                        }
+                    ) =>
+                {
+                    Ok(i)
+                }
+                _ => Err(e),
+            }
+        }
     }
 }
 
@@ -1446,5 +1539,36 @@ pub(crate) mod tests {
             "#77: recovery took the failed create as done: the path names the failed create's FileId"
         );
         assert_eq!(std::fs::read(h.backing_path().join("f")).unwrap(), b"old\n");
+    }
+
+    /// A create marker stored before the occupied field existed
+    /// (issue #77) still loads, as not occupied.
+    #[test]
+    fn a_create_marker_without_the_occupied_field_still_loads() {
+        let h = start();
+        h.repl()
+            .prepare_create(b"f".to_vec(), NodeKind::File, attrs(), 0, b"")
+            .unwrap();
+        let marker = h.repl().state().inflight.clone().unwrap();
+        let bytes = crate::repl::store::encode(&marker);
+        // The old layout is the new one without the trailing bool.
+        let old = &bytes[..bytes.len() - 1];
+        let loaded = decode_inflight(old).expect("old marker decodes");
+        assert_eq!(loaded.seq, marker.seq);
+        assert!(matches!(
+            loaded.op,
+            InflightOp::Create {
+                occupied: false,
+                ..
+            }
+        ));
+        let loaded = decode_inflight(&bytes).expect("new marker decodes");
+        assert!(matches!(
+            loaded.op,
+            InflightOp::Create {
+                occupied: false,
+                ..
+            }
+        ));
     }
 }

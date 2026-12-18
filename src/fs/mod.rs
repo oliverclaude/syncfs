@@ -358,6 +358,17 @@ impl<H: WriteHooks> SyncFs<H> {
         if matches!(op, Mutation::Rename { .. }) {
             wait_test_rename();
         }
+        // Just before a create syscall: record whether the path is
+        // already taken, so recovery after a crash does not take a
+        // create that failed with EEXIST as done (issue #77).
+        if matches!(op, Mutation::Create { .. }) {
+            if let Err(e) = self.hooks.before_create_syscall(&op) {
+                if namespace {
+                    self.hooks.abort(&op);
+                }
+                return Err(e);
+            }
+        }
         match apply() {
             Ok(v) => {
                 if namespace {
