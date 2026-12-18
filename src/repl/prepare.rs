@@ -1363,4 +1363,88 @@ pub(crate) mod tests {
         assert!(h.repl().state().index.get(b"f").is_none());
         assert!(h.repl().state().inflight.is_none());
     }
+
+    /// Crash recovery after a create that fails with EEXIST (issue #77).
+    ///
+    /// A local create is journaled, and its new FileId indexed at the
+    /// path, before its syscall. If another file is at the path on disk
+    /// (the kernel looked the name up as missing, then a peer's create
+    /// was applied), the exclusive create fails with EEXIST and the live
+    /// path undoes the create. If the node crashes after the failed
+    /// syscall and before that undo, recovery sees the other file at the
+    /// path. It must undo the create, as the live path would: the path
+    /// keeps the FileId it had, and the failed create's FileId goes.
+    ///
+    /// The crash is a restart of the harness with the inflight marker
+    /// still stored, which is the state SIGKILL leaves.
+    #[test]
+    fn recovery_undoes_a_create_that_failed_because_the_path_was_taken() {
+        let h = start();
+        // The file a peer created at "f", applied here before our create.
+        create_and_confirm(&h, b"f", b"old\n");
+        let old = h.repl().state().index.get(b"f").unwrap();
+
+        h.repl()
+            .prepare_create(b"f".to_vec(), NodeKind::File, attrs(), 0, b"")
+            .unwrap();
+        let new = h.repl().state().index.get(b"f").unwrap();
+        assert_ne!(new, old);
+        let err = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(h.backing_path().join("f"))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // Crash here, before abort compensates.
+
+        let h = h.restart();
+        let st = h.repl().state();
+        assert!(st.inflight.is_none(), "recovery left the marker");
+        let at = st.index.get(b"f");
+        assert_ne!(
+            at,
+            Some(new),
+            "#77: recovery took the failed create as done: the path names the failed create's FileId"
+        );
+        assert_eq!(
+            at,
+            Some(old),
+            "#77: the file that was at the path lost its FileId"
+        );
+        drop(st);
+        assert_eq!(std::fs::read(h.backing_path().join("f")).unwrap(), b"old\n");
+    }
+
+    /// As above, when the file at the path is not indexed (issue #77):
+    /// recovery must still not take the failed create as done.
+    #[test]
+    fn recovery_undoes_a_failed_create_at_a_path_with_an_unindexed_file() {
+        let h = start();
+        std::fs::write(h.backing_path().join("f"), b"old\n").unwrap();
+        assert!(h.repl().state().index.get(b"f").is_none());
+
+        h.repl()
+            .prepare_create(b"f".to_vec(), NodeKind::File, attrs(), 0, b"")
+            .unwrap();
+        let new = h.repl().state().index.get(b"f").unwrap();
+        let err = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(h.backing_path().join("f"))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // Crash here, before abort compensates.
+
+        let h = h.restart();
+        let st = h.repl().state();
+        assert!(st.inflight.is_none(), "recovery left the marker");
+        let at = st.index.get(b"f");
+        drop(st);
+        assert_ne!(
+            at,
+            Some(new),
+            "#77: recovery took the failed create as done: the path names the failed create's FileId"
+        );
+        assert_eq!(std::fs::read(h.backing_path().join("f")).unwrap(), b"old\n");
+    }
 }
