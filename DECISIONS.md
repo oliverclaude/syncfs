@@ -18,6 +18,40 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-18 15:08: Record whether a create's path was taken, so recovery undoes a create that failed with EEXIST (#77)
+
+**Issue:** [#77](https://github.com/oliverclaude/syncfs/issues/77). Status: decided, not yet merged.
+
+**Problem.** A local create is journaled, and its new FileId indexed at the
+path, before its syscall. If another file is at the path on disk, the
+exclusive create fails with EEXIST, and the live path undoes the create. If
+the node crashes before that undo, recovery decided from
+`backing_matches`, which for a create only checked that something is at the
+path. It took the failed create as done: the path kept the failed create's
+FileId, with the other file's bytes, and the other file's own FileId, if it
+had one, was not restored.
+
+**Options considered:**
+
+- **A:** just before the create syscall, record in the inflight marker
+  whether the path was already taken. On recovery, if it was, the exclusive
+  create cannot have succeeded, so undo the create and leave the existing
+  file and its FileId intact. If the path was free and a file is there now,
+  confirm the create as before. Markers from older versions lack the field
+  and decode as not taken.
+- **B:** on recovery, undo the create when the marker holds a displaced
+  snapshot. This misses a file at the path that is not indexed.
+- **C:** after a successful syscall, record the created file's inode and
+  device in the marker, and trust the create on recovery only if they
+  match. This adds a write per create, and a crash between the syscall and
+  that record needs a fallback.
+
+**Chosen by Claude (2026-12-18 15:08):** A.
+
+**Rejected:** B (undo when the marker holds a displaced snapshot; misses
+unindexed files) and C (record the created inode and device; an extra write
+per create and needs a fallback).
+
 ## 2026-12-18: Register the lock and replication handlers before the node accepts connections (#72)
 
 **Issue:** [#72](https://github.com/oliverclaude/syncfs/issues/72). Status: decided, not yet merged.
