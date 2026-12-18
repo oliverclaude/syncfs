@@ -18,6 +18,31 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-18 05:56: Answer "not there yet" for a new FileId while its create is in flight (#75)
+
+**Issue:** [#75](https://github.com/oliverclaude/syncfs/issues/75). Status: decided, not yet merged.
+
+**Problem.** A create is journaled, and the new FileId indexed at the path,
+before its syscall. If another file is still at the path on disk (the create
+then fails with EEXIST), a peer that pulled or asked for the hashes of the new
+FileId in that window could be served the other file's bytes. The window was
+found by reading the code and shown with a unit test; it was not reproduced
+through FUSE.
+
+**Options considered:**
+
+- **A:** while a create is in flight, `serve_pull` and `serve_hashes`
+  answer for its new FileId as "not there yet". The pull reply carries
+  `gone=false`, so no peer treats the file as deleted.
+- **B:** refuse to serve the new FileId only when the path was occupied at
+  prepare.
+- **C:** hide the new FileId from serving until after the syscall.
+- Close #75 without a change.
+
+**Chosen by Claude:** A.
+
+**Rejected:** B, C, and closing #75 without a change.
+
 ## 2026-12-17 13:12: Serve a renamed file from its old path while the rename is in flight (#73)
 
 **Issue:** [#73](https://github.com/oliverclaude/syncfs/issues/73). Status: decided, not yet merged.

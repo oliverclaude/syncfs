@@ -874,7 +874,7 @@ fn backing_matches(backing: &super::backing::Backing, op: &InflightOp) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
 
@@ -914,7 +914,7 @@ mod tests {
         resolve(p, &env).unwrap().config
     }
 
-    struct Harness {
+    pub(crate) struct Harness {
         repl: Option<Arc<Repl>>,
         backing: Option<tempfile::TempDir>,
         state: Option<tempfile::TempDir>,
@@ -929,11 +929,11 @@ mod tests {
     }
 
     impl Harness {
-        fn repl(&self) -> &Repl {
+        pub(crate) fn repl(&self) -> &Repl {
             self.repl.as_ref().unwrap()
         }
 
-        fn backing_path(&self) -> &std::path::Path {
+        pub(crate) fn backing_path(&self) -> &std::path::Path {
             self.backing.as_ref().unwrap().path()
         }
 
@@ -957,7 +957,7 @@ mod tests {
         }
     }
 
-    fn start() -> Harness {
+    pub(crate) fn start() -> Harness {
         start_at(tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
     }
 
@@ -987,6 +987,10 @@ mod tests {
             net: Some(net),
             locks: Some(locks),
         }
+    }
+
+    pub(crate) fn attrs_of_test() -> Attrs {
+        attrs()
     }
 
     fn attrs() -> Attrs {

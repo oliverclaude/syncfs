@@ -244,6 +244,10 @@ pub struct Repl {
     /// Files being written by replication (catch-up or applying a peer's
     /// data); others wait.
     pub(crate) busy: Mutex<HashSet<FileId>>,
+    /// Test only: when set, the answers of serve_pull and serve_hashes are
+    /// collected here instead of being sent (#75).
+    #[cfg(test)]
+    pub(crate) test_served: Mutex<Option<Vec<crate::net::wire::Message>>>,
     pub(crate) busy_cv: Condvar,
     /// Taken by a local namespace change from its prepare until its
     /// confirm or abort: `State::inflight` holds one change, so a second
@@ -455,6 +459,8 @@ impl Repl {
             net: net.clone(),
             locks,
             busy: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            test_served: Mutex::new(None),
             busy_cv: Condvar::new(),
             namespace_turn: Mutex::new(false),
             namespace_turn_cv: Condvar::new(),

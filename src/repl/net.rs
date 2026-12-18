@@ -443,10 +443,36 @@ impl Repl {
         path
     }
 
+    /// Sends an answer of serve_pull or serve_hashes.
+    fn serve_send(&self, peer: NodeId, msg: Message) {
+        #[cfg(test)]
+        if let Some(sent) = super::core::lock(&self.test_served).as_mut() {
+            sent.push(msg);
+            return;
+        }
+        self.net.send(peer, msg);
+    }
+
+    /// Whether `file` is the new FileId of a local create that is in
+    /// flight. A create is journaled, and the new FileId indexed at the
+    /// path, before its syscall (see prepare_create). Until the syscall
+    /// has made the file, or the failed create has been undone, the path
+    /// may still hold another file, so serving the new FileId by its
+    /// indexed path could send that other file's bytes (#75). The inflight
+    /// marker is set by prepare_create and cleared by confirm, abort, or
+    /// the retraction of an undurable entry, so it covers the window on
+    /// every exit path. Startup recovers a leftover marker before serving.
+    fn create_in_flight(&self, st: &super::core::State, file: FileId) -> bool {
+        matches!(
+            st.inflight.as_ref().map(|i| &i.op),
+            Some(super::prepare::InflightOp::Create { id, .. }) if *id == file
+        )
+    }
+
     fn serve_pull(&self, peer: NodeId, req: u64, file: FileId, mode: PullMode) {
         // A rebuilding node has nothing to serve of a file it lacks.
         let lacking = self.rebuild_missing(&file);
-        let (blocks, more, path, version) = {
+        let (blocks, more, path, version, creating) = {
             let mut st = self.state();
             let path = st
                 .index
@@ -455,10 +481,11 @@ impl Repl {
                 .map(|p| self.disk_path(&st, file, p))
                 .filter(|_| !lacking);
             let version = st.index.version(&file);
+            let creating = self.create_in_flight(&st, file);
             match mode {
                 PullMode::Discard(v) => {
                     st.dirty.discard(peer, file, v);
-                    (Ranges::default(), false, path, version)
+                    (Ranges::default(), false, path, version, creating)
                 }
                 PullMode::Dirty { restart } => {
                     if restart {
@@ -468,17 +495,20 @@ impl Repl {
                         st.dirty.forget(file);
                     }
                     let (r, more) = st.dirty.take_for_pull(peer, file, self.pull_max_blocks());
-                    (r, more, path, version)
+                    (r, more, path, version, creating)
                 }
                 PullMode::Ranges(list) => {
                     let mut r: Ranges = list.into_iter().collect();
                     let r = r.take_front(self.pull_max_blocks());
-                    (r, false, path, version)
+                    (r, false, path, version, creating)
                 }
             }
         };
         let mut size = 0;
         let mut count = 0u64;
+        // Not there yet while its create is in flight (#75): answer as a
+        // miss, never as gone (the new FileId has a live record).
+        let path = if creating { None } else { path };
         let found = match path.as_deref().map(|p| self.backing.open_read(p)) {
             Some(Ok(f)) => {
                 size = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -493,7 +523,7 @@ impl Repl {
                     };
                     sent += data.len() as u64;
                     count += 1;
-                    self.net.send(
+                    self.serve_send(
                         peer,
                         Message::BlockData {
                             req,
@@ -511,7 +541,7 @@ impl Repl {
             _ => false,
         };
         let gone = self.pull_is_gone(&file);
-        self.net.send(
+        self.serve_send(
             peer,
             Message::BlockDone {
                 req,
@@ -542,6 +572,10 @@ impl Repl {
                 st.index.tombstone(&file).is_some(),
             )
         };
+        let creating = {
+            let st = self.state();
+            self.create_in_flight(&st, file)
+        };
         let reply =
             |presence, size, attrs, hashes: Vec<BlockHash>, more, xattrs| Message::HashReply {
                 req,
@@ -554,7 +588,9 @@ impl Repl {
                 xattrs,
                 lineage: lineage.clone(),
             };
-        if self.rebuild_missing(&file) {
+        // Not there yet while its create is in flight (#75): Missing, as
+        // for a rebuilding node, which the requester treats as transient.
+        if creating || self.rebuild_missing(&file) {
             let msg = reply(
                 Presence::Missing,
                 0,
@@ -563,7 +599,7 @@ impl Repl {
                 false,
                 Vec::new(),
             );
-            self.net.send(peer, msg);
+            self.serve_send(peer, msg);
             return;
         }
         let msg = (|| {
@@ -610,7 +646,7 @@ impl Repl {
             };
             reply(presence, 0, Attrs::default(), Vec::new(), false, Vec::new())
         });
-        self.net.send(peer, msg);
+        self.serve_send(peer, msg);
     }
 
     /// Asks `peer` for every block hash of `file`.
@@ -1029,5 +1065,105 @@ fn relay_loop(weak: Weak<Repl>) {
         }
         let st = r.state();
         let _ = r.cv.wait_timeout(st, RELAY_POLL);
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use crate::net::wire::NodeKind;
+    use crate::repl::prepare::tests::{attrs_of_test, start as start_harness, Harness};
+
+    /// The answers serve_pull and serve_hashes give for the file.
+    fn served(h: &Harness, file: FileId) -> (Vec<Message>, Vec<Message>) {
+        let repl = h.repl();
+        *crate::repl::core::lock(&repl.test_served) = Some(Vec::new());
+        repl.serve_pull(2, 1, file, PullMode::Ranges(vec![(0, 16)]));
+        let pull = crate::repl::core::lock(&repl.test_served).take().unwrap();
+        *crate::repl::core::lock(&repl.test_served) = Some(Vec::new());
+        repl.serve_hashes(2, 2, file, 0, repl.block_size);
+        let hashes = crate::repl::core::lock(&repl.test_served).take().unwrap();
+        (pull, hashes)
+    }
+
+    fn new_id(h: &Harness, path: &[u8]) -> FileId {
+        h.repl().state().index.get(path).expect("indexed")
+    }
+
+    /// #75: a create is journaled, and its new FileId indexed at the path,
+    /// before its syscall. If another file is still at the path on disk
+    /// (the create will fail with EEXIST), a peer that pulls or asks for
+    /// the hashes of the new FileId meanwhile must not be served that
+    /// other file: the answer is "not there yet", and never "gone".
+    #[test]
+    fn serve_while_a_create_is_in_flight_at_an_occupied_path() {
+        let h = start_harness();
+        std::fs::write(h.backing_path().join("f"), b"old\n").unwrap();
+        h.repl()
+            .prepare_create(b"f".to_vec(), NodeKind::File, attrs_of_test(), 0, b"")
+            .unwrap();
+        let id = new_id(&h, b"f");
+        let (pull, hashes) = served(&h, id);
+        let data: Vec<_> = pull
+            .iter()
+            .filter(|m| matches!(m, Message::BlockData { .. }))
+            .collect();
+        assert!(data.is_empty(), "served the other file's bytes: {data:?}");
+        let done = pull
+            .iter()
+            .find_map(|m| match m {
+                Message::BlockDone { found, gone, .. } => Some((*found, *gone)),
+                _ => None,
+            })
+            .expect("BlockDone");
+        assert_eq!(done, (false, false), "pull answer (found, gone)");
+        match hashes.as_slice() {
+            [Message::HashReply { presence, .. }] => {
+                assert_eq!(*presence, Presence::Missing, "hash answer")
+            }
+            other => panic!("hash answer {other:?}"),
+        }
+
+        // The create fails (EEXIST) and is undone: nothing is in flight,
+        // and the old file is served as itself again.
+        h.repl().abort_namespace().unwrap();
+        assert!(h.repl().state().inflight.is_none());
+    }
+
+    /// After its syscall and confirm, the created file is served normally.
+    #[test]
+    fn serve_after_a_create_is_confirmed() {
+        let h = start_harness();
+        h.repl()
+            .prepare_create(b"g".to_vec(), NodeKind::File, attrs_of_test(), 0, b"")
+            .unwrap();
+        let id = new_id(&h, b"g");
+        let (pull, _) = served(&h, id);
+        assert!(pull.iter().any(|m| matches!(
+            m,
+            Message::BlockDone {
+                found: false,
+                gone: false,
+                ..
+            }
+        )));
+        std::fs::write(h.backing_path().join("g"), b"new\n").unwrap();
+        h.repl().end_namespace(Some(b"g")).unwrap();
+        let (pull, hashes) = served(&h, id);
+        assert!(
+            pull.iter()
+                .any(|m| matches!(m, Message::BlockDone { found: true, .. })),
+            "{pull:?}"
+        );
+        assert!(
+            matches!(
+                hashes.as_slice(),
+                [Message::HashReply {
+                    presence: Presence::Found,
+                    ..
+                }]
+            ),
+            "{hashes:?}"
+        );
     }
 }
