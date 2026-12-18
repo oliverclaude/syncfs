@@ -1069,6 +1069,18 @@ fn relay_loop(weak: Weak<Repl>) {
     }
 }
 
+/// `SYNCFS_TEST_HANDLER_DELAY_MS` delays registering the replication
+/// handler by that many milliseconds, to widen the start-up window of
+/// issue #72 (a peer's `Positions` dropped before the handler exists).
+fn test_handler_delay() {
+    if let Some(ms) = std::env::var("SYNCFS_TEST_HANDLER_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 #[cfg(test)]
 mod serve_tests {
     use super::*;
@@ -1166,17 +1178,5 @@ mod serve_tests {
             ),
             "{hashes:?}"
         );
-    }
-}
-
-/// `SYNCFS_TEST_HANDLER_DELAY_MS` delays registering the replication
-/// handler by that many milliseconds, to widen the start-up window of
-/// issue #72 (a peer's `Positions` dropped before the handler exists).
-fn test_handler_delay() {
-    if let Some(ms) = std::env::var("SYNCFS_TEST_HANDLER_DELAY_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        std::thread::sleep(Duration::from_millis(ms));
     }
 }

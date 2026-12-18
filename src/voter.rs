@@ -55,9 +55,16 @@ pub fn run(cfg: &Config, base: reload::Base) -> anyhow::Result<()> {
         // Voters are full participants in the protocol agreement (F-G).
         let protocol = ProtocolStore::open(&flusher, cfg)?;
         let flush_thread = flusher.start();
-        let net = Network::start_with(cfg, 0, Some(protocol))
-            .with_context(|| format!("listening on {}", cfg.listen))?;
+        // Not listening yet: peers can connect only once the lock handler
+        // is registered (issue #72).
+        let net = Network::deferred(cfg, 0, Some(protocol))
+            .with_context(|| format!("preparing the network for {}", cfg.listen))?;
         let locks = LockManager::start_with_versions(settings, net.clone(), Arc::clone(&versions));
+        if let Err(e) = net.listen() {
+            locks.shutdown();
+            net.shutdown();
+            return Err(anyhow::Error::from(e).context(format!("listening on {}", cfg.listen)));
+        }
         let status = Registry::new();
         let info = providers::NodeInfo {
             config: cfg.clone(),
