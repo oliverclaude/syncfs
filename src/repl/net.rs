@@ -40,6 +40,7 @@ const RELAY_BATCH: usize = 256;
 
 pub(crate) fn start(repl: &Arc<Repl>) {
     let weak = Arc::downgrade(repl);
+    test_handler_delay();
     repl.net.add_handler(
         Message::is_repl,
         Arc::new(move |from, msg| {
@@ -1065,6 +1066,18 @@ fn relay_loop(weak: Weak<Repl>) {
         }
         let st = r.state();
         let _ = r.cv.wait_timeout(st, RELAY_POLL);
+    }
+}
+
+/// `SYNCFS_TEST_HANDLER_DELAY_MS` delays registering the replication
+/// handler by that many milliseconds, to widen the start-up window of
+/// issue #72 (a peer's `Positions` dropped before the handler exists).
+fn test_handler_delay() {
+    if let Some(ms) = std::env::var("SYNCFS_TEST_HANDLER_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 

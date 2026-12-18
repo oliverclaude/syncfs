@@ -2651,6 +2651,28 @@ fn crash_window_namespace_changes_are_reconciled() {
     }
 }
 
+/// Issue #72: a node starts listening before its replication handler is
+/// registered, so a peer's `Positions` sent on the new connection can be
+/// dropped. The node then hears nothing from that peer until the peer
+/// resends (up to 5 s), and meanwhile its first change fails with EBUSY.
+/// `SYNCFS_TEST_HANDLER_DELAY_MS` widens that window so it is hit every
+/// time.
+#[test]
+fn restart_hears_peer_positions_sent_before_its_handler_is_registered() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HANDLER_DELAY_MS".into(), "500".into()));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let r = std::fs::create_dir(c.node(1).mnt().join("d"));
+    assert_eq!(errno(r), None, "first create on node 1 after its restart");
+}
+
 /// A new lock holder first applies the previous holder's journal up to
 /// the head it released with. If those entries do not arrive within
 /// `freshness_timeout` while their origin is connected, the operation

@@ -322,6 +322,11 @@ struct Shared {
     /// Last time each refusal message was logged at warn level.
     logged: Mutex<HashMap<String, Instant>>,
     acceptor: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Where to listen, until [`Network::listen`] binds it (issue #72).
+    pending_listen: Mutex<Option<SocketAddr>>,
+    /// The bound listen address (`None` before listening, and for a
+    /// standalone node). Shared by clones, which may listen.
+    listen: Mutex<Option<SocketAddr>>,
     handlers: std::sync::RwLock<Vec<(Filter, Handler)>>,
     /// What every configured node supports, and the protocol target.
     protocol: Arc<Mutex<Agreement>>,
@@ -341,7 +346,6 @@ pub type Filter = fn(&Message) -> bool;
 #[derive(Clone)]
 pub struct Network {
     shared: Arc<Shared>,
-    listen: Option<SocketAddr>,
 }
 
 fn random_u64() -> u64 {
@@ -374,6 +378,16 @@ impl Network {
         disk: u64,
         store: Option<ProtocolStore>,
     ) -> io::Result<Network> {
+        let net = Self::deferred(cfg, disk, store)?;
+        net.listen()?;
+        Ok(net)
+    }
+
+    /// Like [`start_with`](Self::start_with), but does not bind or connect
+    /// yet: call [`listen`](Self::listen) once every message handler is
+    /// registered, so no peer message arrives before its handler exists
+    /// and is dropped (issue #72).
+    pub fn deferred(cfg: &Config, disk: u64, store: Option<ProtocolStore>) -> io::Result<Network> {
         let mut me = Identity::from_config(cfg, random_u64());
         me.role.disk = disk;
         let heartbeat = cfg.heartbeat_interval.get();
@@ -437,6 +451,8 @@ impl Network {
             changed: Condvar::new(),
             logged: Mutex::new(HashMap::new()),
             acceptor: Mutex::new(None),
+            pending_listen: Mutex::new(None),
+            listen: Mutex::new(None),
             handlers: std::sync::RwLock::new(Vec::new()),
             protocol,
             flusher,
@@ -444,13 +460,23 @@ impl Network {
         });
         shared.maybe_upgrade();
         if shared.slots.is_empty() {
-            return Ok(Network {
-                shared,
-                listen: None,
-            });
+            return Ok(Network { shared });
         }
-        let listener = TcpListener::bind(cfg.listen)?;
+        *lock(&shared.pending_listen) = Some(cfg.listen);
+        Ok(Network { shared })
+    }
+
+    /// Binds the listen address and starts accepting and dialing. Does
+    /// nothing if already listening, or for a standalone node.
+    pub fn listen(&self) -> io::Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let Some(addr) = lock(&shared.pending_listen).take() else {
+            return Ok(());
+        };
+        let cfg_listen = addr;
+        let listener = TcpListener::bind(cfg_listen)?;
         let listen = listener.local_addr()?;
+        *lock(&shared.listen) = Some(listen);
         log::info!(
             "node {} of cluster {:?} listening on {listen}; {} peers, quorum {}",
             shared.me.node_id,
@@ -473,10 +499,7 @@ impl Network {
                     .spawn(move || dial_loop(sh, i))?;
             }
         }
-        Ok(Network {
-            shared,
-            listen: Some(listen),
-        })
+        Ok(())
     }
 
     /// Adds a receiver for the application messages `filter` accepts (the
@@ -512,7 +535,7 @@ impl Network {
 
     /// The bound listen address (`None` for a standalone node).
     pub fn listen_addr(&self) -> Option<SocketAddr> {
-        self.listen
+        *lock(&self.shared.listen)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -654,7 +677,7 @@ impl Network {
                 let _ = c.stream.shutdown(Shutdown::Both);
             }
         }
-        if let Some(addr) = self.listen {
+        if let Some(addr) = self.listen_addr() {
             // Wake the accept loop so it sees `stopping`.
             let ip = if addr.ip().is_unspecified() {
                 match addr {
@@ -694,7 +717,7 @@ impl Network {
                     "announced": sh.announced.load(Ordering::SeqCst),
                     "heard": lock(&sh.protocol).heard().clone(),
                 },
-                "listen": net.listen.map(|a| a.to_string()),
+                "listen": net.listen_addr().map(|a| a.to_string()),
                 "heartbeat_ms": sh.heartbeat.get().as_millis() as u64,
                 "down_after_ms": sh.down_after().as_millis() as u64,
                 "cluster_size": snap.cluster_size,

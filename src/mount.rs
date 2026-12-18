@@ -462,8 +462,10 @@ fn start_cluster(cfg: &Config, backing: &Path) -> anyhow::Result<Cluster> {
     settings.disk = disk;
     let versions = version::persisted(settings.quorum(), &flusher)?;
     let protocol = ProtocolStore::open(&flusher, cfg)?;
-    let net = Network::start_with(cfg, disk, Some(protocol))
-        .with_context(|| format!("listening on {}", cfg.listen))?;
+    // Not listening yet: peers can connect only once the lock and
+    // replication handlers are registered (issue #72).
+    let net = Network::deferred(cfg, disk, Some(protocol))
+        .with_context(|| format!("preparing the network for {}", cfg.listen))?;
     let locks = LockManager::start_with_versions(settings, net.clone(), versions);
     let repl = match Repl::start(
         cfg,
@@ -481,6 +483,12 @@ fn start_cluster(cfg: &Config, backing: &Path) -> anyhow::Result<Cluster> {
             return Err(anyhow::Error::from(e).context("starting replication"));
         }
     };
+    if let Err(e) = net.listen() {
+        repl.shutdown();
+        locks.shutdown();
+        net.shutdown();
+        return Err(anyhow::Error::from(e).context(format!("listening on {}", cfg.listen)));
+    }
     let flush_thread = flusher.start();
     if cause.is_some_and(|c| c != rebuild::Cause::NewMember) {
         // Mount with the tree complete if the peers answer in time (a new

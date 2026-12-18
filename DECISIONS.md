@@ -18,6 +18,31 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-18: Register the lock and replication handlers before the node accepts connections (#72)
+
+**Issue:** [#72](https://github.com/oliverclaude/syncfs/issues/72). Status: decided, not yet merged.
+
+**Problem.** A node started listening and connecting to its peers before its
+lock and replication handlers were registered. A peer message that arrived in
+that window was dropped. When the dropped message was a peer's `Positions`,
+the restarted node had not heard that peer, and the start gate (#67) treats an
+unheard data peer as ahead, so the node's first change failed with EBUSY until
+the peer resent its positions (up to 5 s). This was the intermittent EBUSY in
+`crash_window_namespace_changes_are_reconciled`.
+
+**Options considered:**
+
+- **A:** register the lock and replication handlers before the node accepts
+  connections, so no message can arrive before its handler exists.
+- **B:** queue messages that arrive before their handler exists, and deliver
+  them once it is registered.
+- **C:** resend `Positions` sooner, which only narrows the window.
+- **D:** change only the test, so it waits for catch-up or retries on EBUSY.
+
+**Chosen by Claude (2026-12-18):** A.
+
+**Rejected:** B (queue early messages), C (resend sooner), and D (test-only).
+
 ## 2026-12-18 05:56: Answer "not there yet" for a new FileId while its create is in flight (#75)
 
 **Issue:** [#75](https://github.com/oliverclaude/syncfs/issues/75). Status: decided, not yet merged.
