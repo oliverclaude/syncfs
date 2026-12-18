@@ -2575,6 +2575,21 @@ fn late_rename_onto_a_new_file_keeps_both() {
     }
 }
 
+/// Calls `f` until it no longer fails with EBUSY, for at most CONVERGE,
+/// and returns the last result.
+fn retry_while_busy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let t = Instant::now();
+    loop {
+        let r = f();
+        if r.as_ref().err().and_then(|e| e.raw_os_error()) != Some(libc::EBUSY)
+            || t.elapsed() >= CONVERGE
+        {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A node that restarts takes changes only once it has caught up with its
 /// peers: its mkdir of a directory a peer made meanwhile fails with EEXIST
 /// instead of racing the peer's entry.
@@ -2590,10 +2605,52 @@ fn restarted_node_catches_up_before_changes() {
     }
     std::fs::create_dir(m1.join("d")).unwrap();
     c.node(2).start();
-    let r = std::fs::create_dir(c.node(2).mnt().join("d"));
+    // Issue #81: the restarted node 2 holds its first change until it has
+    // caught up, for at most the ~2 s start wait (#67). Node 1 (the lower id, which dials node 2)
+    // redials with a backoff of up to about 1.2 s, and catch-up follows.
+    // If that passes the start wait, node 2 answers EBUSY while it is
+    // still behind: either the rejoin gate refuses (#67), or node 1 is not
+    // connected yet and the create is refused for the lock handoff gap
+    // (#42). Both are EBUSY by design, and both end once node 2 has
+    // caught up, so retry on EBUSY for a bounded time. Then d, made on
+    // node 1 meanwhile, must be there: EEXIST.
+    let d2 = c.node(2).mnt().join("d");
+    let r = retry_while_busy(|| std::fs::create_dir(&d2));
     assert_eq!(errno(r), Some(libc::EEXIST));
     let r = c.node(2).status("replication").unwrap();
     assert_eq!(r["rejoining"], false, "{r:#}");
+    wait_same_tree(&c, 1, 2);
+}
+
+/// As `restarted_node_catches_up_before_changes`, with node 1's redial of the restarted node 2 delayed past
+/// node 2's start wait (issue #81). SYNCFS_TEST_REDIAL_DELAY_MS makes
+/// node 1 wait 3 s between redials once its backoff is at the cap, so
+/// node 2's first mkdir runs before node 1 is back and is refused with
+/// EBUSY. It must still end with EEXIST.
+#[test]
+fn restarted_node_catches_up_before_changes_with_a_delayed_redial() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    // Node 1 reads the variable at its start, so restart it with it set.
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_REDIAL_DELAY_MS".into(), "3000".into()));
+    c.node(1).start();
+    c.converge("node 1 back with the delayed redial");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    c.node(2).stop();
+    let m1 = c.node(1).mnt();
+    for i in 0..50 {
+        std::fs::write(m1.join(format!("f{i}")), format!("{i}\n")).unwrap();
+    }
+    std::fs::create_dir(m1.join("d")).unwrap();
+    c.node(2).start();
+    // As in restarted_node_catches_up_before_changes: retry on EBUSY (#81).
+    let d2 = c.node(2).mnt().join("d");
+    let r = retry_while_busy(|| std::fs::create_dir(&d2));
+    assert_eq!(errno(r), Some(libc::EEXIST));
     wait_same_tree(&c, 1, 2);
 }
 

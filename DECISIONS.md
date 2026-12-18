@@ -18,6 +18,39 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-18 17:04: Retry the restarted node's mkdir on EBUSY in the restart catch-up test (#81)
+
+**Issue:** [#81](https://github.com/oliverclaude/syncfs/issues/81). Status: decided, not yet merged.
+
+**Problem.** `restarted_node_catches_up_before_changes` restarts node 2 and
+at once runs `mkdir d` on it, expecting EEXIST because node 1 made `d`
+meanwhile. A restarted node holds its first change until it has caught up,
+for at most the ~2 s start wait (#67). Node 1, the lower id, redials node 2
+with a backoff of up to about 1.2 s, and catch-up follows. If that passes
+the start wait, node 2 answers EBUSY while it is still behind: either the
+rejoin gate refuses (#67), or node 1 is not connected yet and the create is
+refused for the lock handoff gap (#42). Both answers are by design. The
+test assumed the first mkdir always waits long enough.
+
+**Options considered:**
+
+- **A:** in the test, retry node 2's `mkdir d` on EBUSY for a bounded time,
+  then expect EEXIST. No product change.
+- **B:** in the test, wait until node 2 has caught up before the mkdir.
+  This weakens the test, which checks that the first change itself waits
+  for catch-up.
+- **C:** make the product wait longer before refusing. This changes the
+  start wait of #67.
+- **D:** make the product wait for a peer that is briefly down. This is a
+  product change, and it misses route 1, where node 1 is connected but its
+  changes are not applied yet.
+
+**Chosen by Claude (2026-12-18 17:04):** A.
+
+**Rejected:** B (wait for caught-up first; weakens the test), C (the
+product waits longer; changes #67) and D (wait for a peer that is briefly
+down; a product change that misses route 1).
+
 ## 2026-12-18 15:08: Record whether a create's path was taken, so recovery undoes a create that failed with EEXIST (#77)
 
 **Issue:** [#77](https://github.com/oliverclaude/syncfs/issues/77). Status: decided, not yet merged.
