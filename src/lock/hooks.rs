@@ -506,6 +506,13 @@ impl WriteHooks for ClusterHooks {
         Ok(OpGuard::none())
     }
 
+    fn before_create_syscall(&self, op: &Mutation<'_>) -> Result<(), Errno> {
+        self.repl.note_create_occupied(op).map_err(|e| {
+            log::error!("replication: cannot record whether the create path is taken: {e}");
+            Errno::EIO
+        })
+    }
+
     fn confirm(&self, op: &Mutation<'_>) -> Result<(), Errno> {
         if matches!(
             op,

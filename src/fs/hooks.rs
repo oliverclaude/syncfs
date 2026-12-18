@@ -241,6 +241,13 @@ pub trait WriteHooks: Send + Sync + 'static {
         Ok(OpGuard::none())
     }
 
+    /// Just before the syscall of a create that prepare journaled:
+    /// record whether the path is already taken on disk (issue #77).
+    /// An error stops the create before its syscall. Default: no-op.
+    fn before_create_syscall(&self, _op: &Mutation<'_>) -> Result<(), Errno> {
+        Ok(())
+    }
+
     /// After a successful namespace syscall: record post-syscall Attr
     /// for a Create, and clear the inflight marker.
     fn confirm(&self, _op: &Mutation<'_>) -> Result<(), Errno> {
@@ -300,6 +307,10 @@ impl<T: WriteHooks + ?Sized> WriteHooks for std::sync::Arc<T> {
 
     fn prepare(&self, op: &Mutation<'_>) -> Result<OpGuard, Errno> {
         (**self).prepare(op)
+    }
+
+    fn before_create_syscall(&self, op: &Mutation<'_>) -> Result<(), Errno> {
+        (**self).before_create_syscall(op)
     }
 
     fn confirm(&self, op: &Mutation<'_>) -> Result<(), Errno> {
