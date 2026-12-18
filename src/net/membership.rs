@@ -1247,6 +1247,12 @@ fn dial_loop(sh: Arc<Shared>, index: usize) {
         rng ^= rng << 17;
         let jitter = 0.8 + (rng % 1000) as f64 / 2500.0;
         let wait = backoff.mul_f64(jitter);
+        // Test hook (issue #81): once the redial backoff is at its cap,
+        // wait this long instead, to delay reconnecting to a restarted peer.
+        let wait = match test_redial_delay() {
+            Some(d) if backoff >= cap => d,
+            _ => wait,
+        };
         let epoch = lock(&sh.epoch);
         // Sleep, but wake early on shutdown.
         let deadline = Instant::now() + wait;
@@ -1683,6 +1689,18 @@ fn write_loop(
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// SYNCFS_TEST_REDIAL_DELAY_MS: see the dial loop. Unset, this does
+/// nothing. The variable is read once.
+fn test_redial_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        std::env::var("SYNCFS_TEST_REDIAL_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+    })
 }
 
 #[cfg(test)]

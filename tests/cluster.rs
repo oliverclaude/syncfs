@@ -2597,6 +2597,36 @@ fn restarted_node_catches_up_before_changes() {
     wait_same_tree(&c, 1, 2);
 }
 
+/// As `restarted_node_catches_up_before_changes`, with node 1's redial of the restarted node 2 delayed past
+/// node 2's start wait (issue #81). SYNCFS_TEST_REDIAL_DELAY_MS makes
+/// node 1 wait 3 s between redials once its backoff is at the cap, so
+/// node 2's first mkdir runs before node 1 is back and is refused with
+/// EBUSY. It must still end with EEXIST.
+#[test]
+fn restarted_node_catches_up_before_changes_with_a_delayed_redial() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    // Node 1 reads the variable at its start, so restart it with it set.
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_REDIAL_DELAY_MS".into(), "3000".into()));
+    c.node(1).start();
+    c.converge("node 1 back with the delayed redial");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    c.node(2).stop();
+    let m1 = c.node(1).mnt();
+    for i in 0..50 {
+        std::fs::write(m1.join(format!("f{i}")), format!("{i}\n")).unwrap();
+    }
+    std::fs::create_dir(m1.join("d")).unwrap();
+    c.node(2).start();
+    let r = std::fs::create_dir(c.node(2).mnt().join("d"));
+    assert_eq!(errno(r), Some(libc::EEXIST));
+    wait_same_tree(&c, 1, 2);
+}
+
 /// Namespace create, rename and unlink (and symlink) are journaled
 /// durably before the backing syscall, even when the periodic flusher
 /// is slowed down. A kill after those syscalls therefore still has the
