@@ -132,6 +132,12 @@ impl Repl {
             .collect()
     }
 
+    /// Starts the pause detector's clock now, when its ticker starts, so
+    /// the time spent in start-up is not taken as a pause (issue #74).
+    pub(crate) fn start_pause_detection(&self) {
+        lock(&self.gate).tick = Instant::now();
+    }
+
     /// The end of a pause since the gate last passed, if any (a tick
     /// overdue counts: the ticker has not run since the pause).
     fn pause_since_pass(&self) -> Option<Instant> {
