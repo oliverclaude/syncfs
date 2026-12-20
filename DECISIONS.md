@@ -18,6 +18,34 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-20 08:26: #83: A, assert the end state only
+
+**Issue:** [#83](https://github.com/oliverclaude/syncfs/issues/83). Status: decided, not yet merged.
+
+**Problem.** `a_node_without_a_record_stops_being_a_holder` recorded node 1
+as a holder of a file it has no record of, then checked that node 1 was
+still listed before calling `drop_holdings_without_record` itself. The
+harness starts a real `Repl`, whose background placement pass runs the same
+drop. If that pass ran between the two, node 1 was already gone and the
+check failed.
+
+**Options considered:**
+
+- **A:** assert only the end state: holders and committed holders [2, 3],
+  committed version kept, 0 or 1 from the test's own drop call, and 0 from
+  a second call. Test only.
+- **B:** add a test-only hook to pause the placement loop in this test, so
+  only the test's own call drops. Test only, but adds a hook to product
+  code paths.
+- **C:** run the drop logic on a bare version table, without a live
+  `Repl` and its background threads. Test only, but needs more
+  restructuring.
+
+**Chosen by Claude (2026-12-20 08:26):** A, assert the end state only.
+
+**Rejected:** B (test-only hook to pause placement) and C (bare version
+table).
+
 ## 2026-12-18 17:04: Retry the restarted node's mkdir on EBUSY in the restart catch-up test (#81)
 
 **Issue:** [#81](https://github.com/oliverclaude/syncfs/issues/81). Status: decided, not yet merged.

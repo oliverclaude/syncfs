@@ -2528,15 +2528,20 @@ mod tests {
 
     /// 0x5 r3 shape (n1/n2): this node (1) has no record of the file but
     /// is still a holder and committed holder of its version. It drops
-    /// itself, locally and for the voters, and only itself.
+    /// itself, locally and for the voters, and only itself. Only the end
+    /// state is asserted: the background placement pass runs the same
+    /// drop and may get there first (issue #83).
     #[test]
     fn a_node_without_a_record_stops_being_a_holder() {
         let h = start();
         let x = FileId([0xfa; 16]);
         let v = ver_at(4, 3, 3);
         table_holders(&h, x, v, &[1, 2, 3]);
-        assert_eq!(table_info(&h, x).committed_holders, [1, 2, 3]);
-        assert_eq!(h.repl.drop_holdings_without_record(), 1);
+        // The background placement pass may run the same drop before this
+        // call (issue #83), so only the end state is checked, and this
+        // call may find the drop already done.
+        let dropped = h.repl.drop_holdings_without_record();
+        assert!(dropped <= 1, "dropped {dropped}");
         let i = table_info(&h, x);
         assert_eq!(i.holders, [2, 3]);
         assert_eq!(i.committed_holders, [2, 3]);
