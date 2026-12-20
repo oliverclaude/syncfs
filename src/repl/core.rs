@@ -504,6 +504,9 @@ impl Repl {
             None => Batch::default(),
         }));
         super::net::start(&repl);
+        // Start-up time is not a pause (issue #74): the pause detector
+        // counts from when its ticker starts, not from construction.
+        repl.start_pause_detection();
         {
             let weak = Arc::downgrade(&repl);
             let h = std::thread::Builder::new()

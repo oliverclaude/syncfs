@@ -2775,6 +2775,33 @@ fn handoff_timeout_refuses_with_ebusy() {
     assert_eq!(std::fs::read(m2.join("f")).unwrap(), b"one\n");
 }
 
+/// Issue #74: a slow start-up is not a pause. Node 1 restarts with its
+/// start-up delayed by 290 ms (SYNCFS_TEST_HANDLER_DELAY_MS). With the rest
+/// of start-up, that is longer than the pause limit (3 heartbeats =
+/// 300 ms), counted from before start-up.
+/// If that delay counted as a pause, node 2's positions that arrived
+/// before the pause was recorded would be ignored, and node 1's first
+/// write would fail with EBUSY.
+#[test]
+fn restart_with_a_slow_start_is_not_taken_as_a_pause() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    c.node(1).stop();
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HANDLER_DELAY_MS".into(), "290".into()));
+    c.node(1).start();
+    c.converge("node 1 back after a slow start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let r = std::fs::write(c.node(1).mnt().join("f"), b"one\n");
+    assert_eq!(
+        errno(r),
+        None,
+        "first write on node 1 after its slow restart"
+    );
+}
+
 /// After a reconnect, local changes wait (briefly) until the node has
 /// caught up with the peer: a node that was cut off gets EEXIST for a
 /// directory made meanwhile instead of racing the peer's entry.
