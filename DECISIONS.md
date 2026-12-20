@@ -18,6 +18,33 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-20 13:55: #74: A, start pause detection only after start-up
+
+**Issue:** [#74](https://github.com/oliverclaude/syncfs/issues/74). Status: decided, not yet merged.
+
+**Problem.** The pause detector's last-tick time started when the `Repl`
+was constructed, before start-up. A slow start-up, longer than the pause
+limit (3 heartbeats), was recorded as a pause. A peer's positions that
+arrived before that false pause were then ignored, and the restarted
+node's first change could fail with EBUSY. In
+`handoff_timeout_refuses_with_ebusy`, that was node 1's own write after
+its restart.
+
+**Options considered:**
+
+- **A:** start pause detection only after start-up: reset the detector's
+  clock when its ticker starts, after `net::start`. Product change.
+- **B:** after a pause, accept positions from the current connection.
+  This changes the pause rules more broadly.
+- **C:** in the test, retry node 1's write on EBUSY. Test only, but it
+  hides a product refusal that users could also hit.
+
+**Chosen by Claude (2026-12-20 13:55):** A, start pause detection only
+after start-up.
+
+**Rejected:** B (accept positions from the current connection after a
+pause) and C (the test retries on EBUSY).
+
 ## 2026-12-20 08:26: #83: A, assert the end state only
 
 **Issue:** [#83](https://github.com/oliverclaude/syncfs/issues/83). Status: decided, not yet merged.
