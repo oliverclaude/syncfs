@@ -116,3 +116,174 @@ fn daemon_mode_needs_no_paths() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("mode: daemon\n"));
 }
+
+// Issue #70: the five formerly hard-coded timeouts are settings.
+
+const TIMEOUTS_70: [(&str, &str); 5] = [
+    ("repl_reconnect_wait", "2s"),
+    ("repl_late_version_wait", "2s"),
+    ("repl_rpc_timeout", "10s"),
+    ("net_handshake_timeout", "5s"),
+    ("store_flush_interval", "100ms"),
+];
+
+fn config70(name: &str, body: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("syncfs-cli-test-70-{name}.yaml"));
+    std::fs::write(&p, format!("mode: daemon\n{body}")).unwrap();
+    p
+}
+
+#[test]
+fn timeouts70_have_their_defaults() {
+    let o = syncfs(&["--mode", "daemon", "--print-config"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    for (k, v) in TIMEOUTS_70 {
+        assert!(out.contains(&format!("{k}: {v}\n")), "{k}: {v}: {out}");
+    }
+}
+
+#[test]
+fn timeouts70_come_from_file_options_and_flags() {
+    let f = config70(
+        "layers",
+        "repl_reconnect_wait: 1s\nrepl_late_version_wait: 0s\nrepl_rpc_timeout: 20s\n\
+         net_handshake_timeout: 6s\nstore_flush_interval: 200ms\n",
+    );
+    let f = f.to_str().unwrap();
+    // The file alone.
+    let o = syncfs(&["--config", f, "--print-config"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    for want in [
+        "repl_reconnect_wait: 1s\n",
+        "repl_late_version_wait: 0s\n",
+        "repl_rpc_timeout: 20s\n",
+        "net_handshake_timeout: 6s\n",
+        "store_flush_interval: 200ms\n",
+    ] {
+        assert!(out.contains(want), "{want:?}: {out}");
+    }
+    // -o over the file, flags over -o.
+    let o = syncfs(&[
+        "--config",
+        f,
+        "-o",
+        "repl_reconnect_wait=1500ms,net_handshake_timeout=7s,store_flush_interval=300ms",
+        "--repl-reconnect-wait",
+        "1200ms",
+        "--print-config",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("repl_reconnect_wait: 1s 200ms\n"), "{out}");
+    assert!(out.contains("net_handshake_timeout: 7s\n"), "{out}");
+    assert!(out.contains("store_flush_interval: 300ms\n"), "{out}");
+    assert!(out.contains("repl_rpc_timeout: 20s\n"), "{out}");
+    // Flags alone.
+    let o = syncfs(&[
+        "--mode",
+        "daemon",
+        "--repl-late-version-wait",
+        "3s",
+        "--repl-rpc-timeout",
+        "15s",
+        "--print-config",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("repl_late_version_wait: 3s\n"), "{out}");
+    assert!(out.contains("repl_rpc_timeout: 15s\n"), "{out}");
+}
+
+fn fails70(args: &[&str], needle: &str) {
+    let o = syncfs(args);
+    assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stdout(&o));
+    let err = stderr(&o);
+    assert!(err.contains(needle), "{args:?}: want {needle:?}: {err}");
+}
+
+#[test]
+fn timeouts70_ranges_are_checked() {
+    let d = ["--mode", "daemon", "--print-config"];
+    let case = |flag: &'static str, v: &'static str| -> Vec<&'static str> {
+        let mut a = d.to_vec();
+        a.extend([flag, v]);
+        a
+    };
+    for (flag, lo, hi) in [
+        ("--repl-reconnect-wait", "9ms", "11m"),
+        ("--repl-rpc-timeout", "199ms", "11m"),
+        ("--net-handshake-timeout", "99ms", "6m"),
+        ("--store-flush-interval", "0ms", "61s"),
+    ] {
+        fails70(&case(flag, lo), &flag[2..].replace('-', "_"));
+        fails70(&case(flag, hi), &flag[2..].replace('-', "_"));
+    }
+    fails70(&case("--repl-late-version-wait", "11m"), "repl_late_version_wait");
+    fails70(&case("--repl-reconnect-wait", "0"), "repl_reconnect_wait");
+    // Boundaries and a zero late version wait are fine.
+    for (flag, v) in [
+        ("--repl-reconnect-wait", "10ms"),
+        ("--repl-late-version-wait", "0"),
+        ("--repl-late-version-wait", "10m"),
+        ("--repl-rpc-timeout", "200ms"),
+        ("--net-handshake-timeout", "100ms"),
+        ("--store-flush-interval", "1ms"),
+        ("--store-flush-interval", "60s"),
+    ] {
+        let o = syncfs(&case(flag, v));
+        assert!(o.status.success(), "{flag} {v}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn timeouts70_cross_rules_are_errors() {
+    let d = ["--mode", "daemon", "--print-config"];
+    let case = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut a = d.to_vec();
+        a.extend_from_slice(extra);
+        a
+    };
+    // The effective reconnect wait (at most freshness_timeout) must end
+    // before handoff_gap_timeout, or the rejoin refusal never happens.
+    fails70(
+        &case(&["--repl-reconnect-wait", "5s", "--handoff-gap-timeout", "5s"]),
+        "handoff_gap_timeout",
+    );
+    fails70(
+        &case(&[
+            "--freshness-timeout",
+            "4s",
+            "--repl-rpc-timeout",
+            "3s",
+            "--handoff-gap-timeout",
+            "4s",
+        ]),
+        "handoff_gap_timeout",
+    );
+    // reconnect_wait > freshness_timeout
+    fails70(
+        &case(&["--repl-reconnect-wait", "3s", "--freshness-timeout", "2s", "--repl-rpc-timeout", "2s"]),
+        "repl_reconnect_wait",
+    );
+    // handshake_timeout < heartbeat_interval
+    fails70(
+        &case(&["--net-handshake-timeout", "500ms"]),
+        "net_handshake_timeout",
+    );
+    // flush_interval >= lock_lease_timeout
+    fails70(
+        &case(&["--store-flush-interval", "30s"]),
+        "store_flush_interval",
+    );
+    // Every reason is reported together.
+    let o = syncfs(&case(&[
+        "--net-handshake-timeout",
+        "500ms",
+        "--store-flush-interval",
+        "30s",
+    ]));
+    let err = stderr(&o);
+    assert!(err.contains("net_handshake_timeout") && err.contains("store_flush_interval"), "{err}");
+}
