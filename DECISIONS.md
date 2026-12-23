@@ -18,6 +18,25 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-23 16:52: #89: A, chosen by Claude, 2026-12-23 16:52
+
+**Issue:** [#89](https://github.com/oliverclaude/syncfs/issues/89). Status: decided, not yet merged.
+
+**Problem.** As root, one SIGTERM on a busy mount fails with EBUSY and
+leaves the mount in place. When the shutdown deadline (#66) then exits
+the daemon, the mount point stays behind as a disconnected FUSE mount.
+
+**Options recorded on the issue:**
+
+- lazily detach the mount itself before the deadline exit;
+- leave cleanup to the operator or service manager.
+
+**Chosen by Claude (2026-12-23 16:52):** A, at the shutdown deadline,
+lazily detach the daemon's own mount before exiting, using the same lazy
+detach path as the second signal (MNT_DETACH for root mounts, the
+fusermount3 fallback for user mounts). The detach is skipped if the
+mount is already detached, and the outcome is logged.
+
 ## 2026-12-23 16:13: #66: A, shutdown deadline after the first stop signal
 
 **Issue:** [#66](https://github.com/oliverclaude/syncfs/issues/66). Status: decided, not yet merged.
