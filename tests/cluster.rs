@@ -4321,3 +4321,92 @@ fn a_cluster_held_at_7_still_replicates_changes() {
         assert_eq!(in_sync(&c, n)["in_sync"], true);
     }
 }
+
+/// Issue #70: `repl_reconnect_wait` sets how long a change waits after a
+/// reconnect before it is refused while this node has not caught up.
+#[test]
+fn reconnect_wait_setting_lengthens_the_wait_before_refusal() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    let hold = c.node(1).dir.join("hold-apply");
+    c.node(1).stop();
+    // freshness_timeout above the reconnect wait, so it does not cap it.
+    let i = c
+        .node(1)
+        .args
+        .iter()
+        .position(|a| a == "--freshness-timeout")
+        .unwrap();
+    c.node(1).args[i + 1] = "15s".into();
+    c.node(1).args.push("--repl-reconnect-wait".into());
+    c.node(1).args.push("6s".into());
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+
+    c.node(1).signal(libc::SIGSTOP);
+    eventually("node 1 seen down", || {
+        (c.peer_field(2, 1, "state") == "down")
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still up"))
+    });
+    std::fs::write(m2.join("f0"), b"two\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(3).kill();
+    c.node(3).start();
+    c.node(2).stop();
+    c.node(2).start();
+    std::fs::write(&hold, b"").unwrap();
+    c.node(1).signal(libc::SIGCONT);
+    c.converge("node 1 resumed");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+
+    let t = Instant::now();
+    let first = errno(std::fs::write(m1.join("f0"), b"one\n"));
+    let took = t.elapsed();
+    eprintln!("write while not caught up: {first:?} after {took:?}");
+    assert_eq!(first, Some(libc::EBUSY), "accepted before catching up");
+    // With the default 2 s wait the refusal comes after about 2 s.
+    assert!(
+        took >= Duration::from_millis(5500) && took < Duration::from_secs(12),
+        "refused after {took:?}, expected about 6 s"
+    );
+    std::fs::remove_file(&hold).unwrap();
+}
+
+/// Issue #70: the five timeouts are fixed at start, so a reload that
+/// changes one is refused and nothing changes.
+#[test]
+fn reload_refuses_changes_to_the_timeouts_fixed_at_start() {
+    require_fuse!();
+    let mut c = reload_cluster(&[Kind::Mount, Kind::Mount, Kind::Daemon]);
+    let n1 = c.node(1);
+    for (i, opt) in [
+        "repl_reconnect_wait=1s",
+        "repl_late_version_wait=1s",
+        "repl_rpc_timeout=5s",
+        "net_handshake_timeout=3s",
+        "store_flush_interval=200ms",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = n1.remount(opt);
+        assert!(out.status.success(), "{out:?}");
+        let log = n1.wait_reloads(i + 1);
+        assert!(
+            log.contains("reload refused, nothing changed"),
+            "{opt}: {log}"
+        );
+        let key = opt.split('=').next().unwrap();
+        assert!(log.contains(&format!("{key}: ")), "{opt}: {log}");
+    }
+    let cfg = n1.status("config").unwrap();
+    assert_eq!(cfg["repl_reconnect_wait"], "2s", "{cfg:#}");
+    assert_eq!(cfg["store_flush_interval"], "100ms", "{cfg:#}");
+}

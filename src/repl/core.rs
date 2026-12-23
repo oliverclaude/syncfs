@@ -229,6 +229,12 @@ pub struct Repl {
     /// How long creates, links and renames are refused after a handoff
     /// gap begins (see [`Repl::gap_allows`]).
     pub(crate) handoff_gap_timeout: std::time::Duration,
+    /// `repl_reconnect_wait`, fixed at start (issue #70).
+    pub(crate) reconnect_wait: std::time::Duration,
+    /// `repl_late_version_wait`, fixed at start (issue #70).
+    pub(crate) late_version_wait: std::time::Duration,
+    /// `repl_rpc_timeout`, fixed at start (issue #70).
+    pub(crate) rpc_timeout: std::time::Duration,
     /// Per (origin, journal head) of a handoff gap: when it was first
     /// met (see [`Repl::gap_allows`]). In memory only.
     pub(crate) gaps: Mutex<BTreeMap<(NodeId, u64), Instant>>,
@@ -420,6 +426,9 @@ impl Repl {
             peers,
             freshness_timeout: LiveDuration::new(cfg.freshness_timeout.get()),
             handoff_gap_timeout: cfg.handoff_gap_timeout.get(),
+            reconnect_wait: cfg.repl_reconnect_wait.get(),
+            late_version_wait: cfg.repl_late_version_wait.get(),
+            rpc_timeout: cfg.repl_rpc_timeout.get(),
             gaps: Mutex::new(BTreeMap::new()),
             late_waits: Mutex::new(BTreeMap::new()),
             backing: Backing::open(backing_dir)?,

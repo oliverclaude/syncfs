@@ -44,9 +44,6 @@ pub fn is_conflict_copy_path(path: &[u8]) -> bool {
     path.windows(MARK.len()).any(|w| w == MARK)
 }
 
-/// How long a late create waits for its file's version (issue #54).
-const LATE_VERSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// A missing version is older than any real one (seq starts at 1).
 fn version_or_none(v: Option<Version>) -> Version {
     v.filter(|v| v.seq > 0).unwrap_or(Version {
@@ -332,7 +329,7 @@ impl Repl {
             // round decided with that version. Wait for it a little.
             let mut waits = super::core::lock(&self.late_waits);
             let since = *waits.entry(id).or_insert_with(std::time::Instant::now);
-            if since.elapsed() < LATE_VERSION_WAIT {
+            if since.elapsed() < self.late_version_wait {
                 return Err(ApplyError::Retry(io::Error::other(
                     "late create: waiting for the file's version",
                 )));

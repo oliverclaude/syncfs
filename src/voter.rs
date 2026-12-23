@@ -49,7 +49,7 @@ pub fn run(cfg: &Config, base: reload::Base) -> anyhow::Result<()> {
     let start = || -> anyhow::Result<Running> {
         let store = Store::open(&cfg.state_dir)
             .with_context(|| format!("opening the store in {}", cfg.state_dir.display()))?;
-        let flusher = Flusher::new(Arc::new(store));
+        let flusher = Flusher::with_interval(Arc::new(store), cfg.store_flush_interval.get());
         let settings = Settings::from_config(cfg);
         let versions = version::persisted(settings.quorum(), &flusher)?;
         // Voters are full participants in the protocol agreement (F-G).

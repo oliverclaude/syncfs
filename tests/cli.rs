@@ -220,7 +220,10 @@ fn timeouts70_ranges_are_checked() {
         fails70(&case(flag, lo), &flag[2..].replace('-', "_"));
         fails70(&case(flag, hi), &flag[2..].replace('-', "_"));
     }
-    fails70(&case("--repl-late-version-wait", "11m"), "repl_late_version_wait");
+    fails70(
+        &case("--repl-late-version-wait", "11m"),
+        "repl_late_version_wait",
+    );
     fails70(&case("--repl-reconnect-wait", "0"), "repl_reconnect_wait");
     // Boundaries and a zero late version wait are fine.
     for (flag, v) in [
@@ -228,13 +231,36 @@ fn timeouts70_ranges_are_checked() {
         ("--repl-late-version-wait", "0"),
         ("--repl-late-version-wait", "10m"),
         ("--repl-rpc-timeout", "200ms"),
-        ("--net-handshake-timeout", "100ms"),
-        ("--store-flush-interval", "1ms"),
-        ("--store-flush-interval", "60s"),
+        // 100 ms is allowed only with a heartbeat no longer than that.
     ] {
         let o = syncfs(&case(flag, v));
         assert!(o.status.success(), "{flag} {v}: {}", stderr(&o));
     }
+    let o = syncfs(&[
+        "--mode",
+        "daemon",
+        "--print-config",
+        "--net-handshake-timeout",
+        "100ms",
+        "--heartbeat-interval",
+        "100ms",
+        "--lock-lease-timeout",
+        "1s",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // 60 s is allowed only with a lease longer than that.
+    let o = syncfs(&[
+        "--mode",
+        "daemon",
+        "--print-config",
+        "--store-flush-interval",
+        "60s",
+        "--lock-lease-timeout",
+        "61s",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = syncfs(&case("--store-flush-interval", "1ms"));
+    assert!(o.status.success(), "{}", stderr(&o));
 }
 
 #[test]
@@ -251,12 +277,13 @@ fn timeouts70_cross_rules_are_errors() {
         &case(&["--repl-reconnect-wait", "5s", "--handoff-gap-timeout", "5s"]),
         "handoff_gap_timeout",
     );
+    // Capped by freshness_timeout: min(10s, 4s) = 4s >= 4s.
     fails70(
         &case(&[
+            "--repl-reconnect-wait",
+            "10s",
             "--freshness-timeout",
             "4s",
-            "--repl-rpc-timeout",
-            "3s",
             "--handoff-gap-timeout",
             "4s",
         ]),
@@ -264,7 +291,14 @@ fn timeouts70_cross_rules_are_errors() {
     );
     // reconnect_wait > freshness_timeout
     fails70(
-        &case(&["--repl-reconnect-wait", "3s", "--freshness-timeout", "2s", "--repl-rpc-timeout", "2s"]),
+        &case(&[
+            "--repl-reconnect-wait",
+            "3s",
+            "--freshness-timeout",
+            "2s",
+            "--repl-rpc-timeout",
+            "2s",
+        ]),
         "repl_reconnect_wait",
     );
     // handshake_timeout < heartbeat_interval
@@ -285,5 +319,8 @@ fn timeouts70_cross_rules_are_errors() {
         "30s",
     ]));
     let err = stderr(&o);
-    assert!(err.contains("net_handshake_timeout") && err.contains("store_flush_interval"), "{err}");
+    assert!(
+        err.contains("net_handshake_timeout") && err.contains("store_flush_interval"),
+        "{err}"
+    );
 }

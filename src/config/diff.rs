@@ -29,7 +29,8 @@ pub fn classify(setting: &str) -> Class {
         // mountpoint, state_dir, block_size, allow_other, allow_root,
         // debug (FUSE debug output and foreground), foreground (whether
         // the process daemonized), max_protocol (issue #33),
-        // handoff_gap_timeout (read once at start, issue #54): fixed.
+        // handoff_gap_timeout (read once at start, issue #54), and the five
+        // timeouts of issue #70 (fixed at start, chosen by Claude): fixed.
         _ => Class::Refused,
     }
 }
@@ -212,6 +213,11 @@ mod tests {
             "protocol_downgrade_to",
             "protocol_unpin",
             "handoff_gap_timeout",
+            "repl_reconnect_wait",
+            "repl_late_version_wait",
+            "repl_rpc_timeout",
+            "net_handshake_timeout",
+            "store_flush_interval",
         ];
         let live = ["lock_wait", "freshness_timeout", "log_level"];
         let cluster = ["lock_lease_timeout", "heartbeat_interval"];

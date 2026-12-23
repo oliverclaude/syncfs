@@ -2870,4 +2870,66 @@ mod tests {
             b"other\n"
         );
     }
+
+    /// Issue #70: `repl_late_version_wait` is how long a late create whose
+    /// file has no version yet is retried before the conflict is decided.
+    /// With 0 it is decided at once.
+    #[test]
+    fn zero_late_version_wait_decides_at_once() {
+        for (wait, decides_at_once) in [("0s", true), ("2s", false)] {
+            let state = tempfile::tempdir().unwrap();
+            let backing = tempfile::tempdir().unwrap();
+            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = sock.local_addr().unwrap().port();
+            drop(sock);
+            let mut cfg = cfg(port, state.path());
+            cfg.repl_late_version_wait = wait.parse().unwrap();
+            let store = Store::open(state.path()).unwrap();
+            let flusher = Flusher::new(Arc::new(store));
+            let net = Network::start(&cfg).unwrap();
+            let locks = LockManager::start(Settings::from_config(&cfg), net.clone());
+            let repl = Arc::new(
+                Repl::start(
+                    &cfg,
+                    backing.path(),
+                    1,
+                    Arc::clone(&flusher),
+                    net.clone(),
+                    locks.clone(),
+                    None,
+                )
+                .unwrap(),
+            );
+            let local = FileId([0x31; 16]);
+            let incoming = FileId([0x32; 16]);
+            std::fs::write(backing.path().join("g"), b"local\n").unwrap();
+            {
+                let mut st = repl.state();
+                st.index.insert(b"g", local);
+                // Made here by node 1 as its entry 5.
+                st.index.set_stamp(local, 1, 5);
+            }
+            let create = Entry::Create {
+                id: incoming,
+                path: b"g".to_vec(),
+                kind: crate::net::wire::NodeKind::File,
+                attrs: Attrs::default(),
+                rdev: 0,
+                target: Vec::new(),
+            };
+            // From node 2, which had not seen node 1's entry 5.
+            let r = repl.apply_with_deps(2, 2, &[], &create);
+            if decides_at_once {
+                assert!(
+                    !matches!(&r, Err(ApplyError::Retry(e)) if e.to_string().contains("late create")),
+                    "wait {wait}"
+                );
+            } else {
+                assert!(
+                    matches!(&r, Err(ApplyError::Retry(e)) if e.to_string().contains("late create")),
+                    "wait {wait}"
+                );
+            }
+        }
+    }
 }

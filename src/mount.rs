@@ -457,7 +457,7 @@ fn start_cluster(cfg: &Config, backing: &Path) -> anyhow::Result<Cluster> {
     if let Some(c) = cause {
         log::warn!("{c}: rebuilding from peers; writes fail (EROFS) until that is done");
     }
-    let flusher = Flusher::new(Arc::new(store));
+    let flusher = Flusher::with_interval(Arc::new(store), cfg.store_flush_interval.get());
     let mut settings = Settings::from_config(cfg);
     settings.disk = disk;
     let versions = version::persisted(settings.quorum(), &flusher)?;

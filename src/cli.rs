@@ -98,6 +98,31 @@ pub struct Cli {
     /// Peer heartbeat interval [default: 1s]
     #[arg(long, value_name = "DURATION")]
     pub heartbeat_interval: Option<HumanDuration>,
+    /// After a reconnect or a pause, how long a local change waits to catch
+    /// up with the connected data peers before it is refused with EBUSY;
+    /// at most freshness_timeout, and less than handoff_gap_timeout
+    /// [default: 2s]
+    #[arg(long, value_name = "DURATION")]
+    pub repl_reconnect_wait: Option<HumanDuration>,
+
+    /// How long a late create waits for its file's version before the
+    /// conflict is decided without it; 0 decides at once [default: 2s]
+    #[arg(long, value_name = "DURATION")]
+    pub repl_late_version_wait: Option<HumanDuration>,
+
+    /// How long to wait for one answer from a peer [default: 10s]
+    #[arg(long, value_name = "DURATION")]
+    pub repl_rpc_timeout: Option<HumanDuration>,
+
+    /// Time allowed for connecting to a peer and for the handshake; at
+    /// least heartbeat_interval [default: 5s]
+    #[arg(long, value_name = "DURATION")]
+    pub net_handshake_timeout: Option<HumanDuration>,
+
+    /// How often batched store changes are committed; less than
+    /// lock_lease_timeout [default: 100ms]
+    #[arg(long, value_name = "DURATION")]
+    pub store_flush_interval: Option<HumanDuration>,
 
     /// Dirty-bitmap block size, power of two, 4K..16M [default: 64K]
     #[arg(long, value_name = "SIZE")]
@@ -155,6 +180,11 @@ impl Cli {
                 freshness_timeout: self.freshness_timeout,
                 handoff_gap_timeout: self.handoff_gap_timeout,
                 heartbeat_interval: self.heartbeat_interval,
+                repl_reconnect_wait: self.repl_reconnect_wait,
+                repl_late_version_wait: self.repl_late_version_wait,
+                repl_rpc_timeout: self.repl_rpc_timeout,
+                net_handshake_timeout: self.net_handshake_timeout,
+                store_flush_interval: self.store_flush_interval,
                 block_size: self.block_size,
                 debug: flag(self.debug),
                 allow_other: flag(self.allow_other),
