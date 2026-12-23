@@ -605,7 +605,9 @@ fn sigterm_on_a_busy_mount_detaches_on_the_second_signal() {
 }
 
 /// Issue #66: as root, one SIGTERM on a busy mount fails with EBUSY and
-/// the daemon keeps serving. It still exits at the shutdown deadline.
+/// the daemon keeps serving. It still exits at the shutdown deadline,
+/// and the deadline detaches the mount lazily, so no disconnected mount
+/// point is left behind (#89).
 #[test]
 fn one_sigterm_on_a_busy_mount_exits_within_the_deadline() {
     require_fuse!();
@@ -625,10 +627,16 @@ fn one_sigterm_on_a_busy_mount_exits_within_the_deadline() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     eprintln!("one SIGTERM, busy: exited after {:?}", t.elapsed());
+    let still_mounted = is_mounted(&m.mnt);
+    eprintln!("mount point still in mountinfo after the exit: {still_mounted}");
     drop(held);
     let status = status.expect("daemon still running 15 s after one SIGTERM on a busy mount (#66)");
     m.child.take();
     assert!(status.success(), "{status}");
+    assert!(
+        !still_mounted,
+        "mount point left behind after the deadline exit (#89)"
+    );
 }
 
 #[test]
