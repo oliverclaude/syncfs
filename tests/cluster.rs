@@ -4431,3 +4431,67 @@ fn reload_refuses_changes_to_the_timeouts_fixed_at_start() {
     assert_eq!(cfg["repl_reconnect_wait"], "2s", "{cfg:#}");
     assert_eq!(cfg["store_flush_interval"], "100ms", "{cfg:#}");
 }
+
+/// Issue #69: the lease on the lock reserved for a create for writing
+/// lapses after the create is journaled and before `open_created`. The
+/// open then asks the voters again, fails with EROFS, and the empty file
+/// is left. SYNCFS_TEST_HOLD_CREATED holds that window open.
+#[test]
+fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Daemon, Daemon], "2s", &[]);
+    let hold = c.node(1).dir.join("hold-created");
+    c.node(1).stop();
+    c.node(1).env.push((
+        "SYNCFS_TEST_HOLD_CREATED".into(),
+        hold.display().to_string(),
+    ));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let mnt = c.node(1).mnt();
+    let backing = c.node(1).backing();
+    std::fs::write(&hold, b"").unwrap();
+
+    let m = mnt.join("n69");
+    let creator = std::thread::spawn(move || {
+        errno(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&m),
+        )
+    });
+    // The create is journaled while it waits at the hold.
+    eventually("create journaled", || {
+        backing
+            .join("n69")
+            .exists()
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("not yet"))
+    });
+    // Lose the quorum, then let the 1 s lease lapse.
+    c.node(2).signal(libc::SIGSTOP);
+    c.node(3).signal(libc::SIGSTOP);
+    std::thread::sleep(LEASE + Duration::from_millis(500));
+    let locks = c.node(1).status("locks").unwrap();
+    eprintln!("locks while held: {locks:#}");
+    std::fs::remove_file(&hold).unwrap();
+    let r = creator.join().unwrap();
+    eprintln!("create for writing returned {r:?}");
+    let left = backing.join("n69").exists();
+    eprintln!("empty file left on node 1: {left}");
+    c.node(2).signal(libc::SIGCONT);
+    c.node(3).signal(libc::SIGCONT);
+    c.converge("healed");
+    std::thread::sleep(Duration::from_secs(2));
+    let left2 = c.node(2).backing().join("n69").exists();
+    eprintln!("file on node 2 after heal: {left2}");
+    assert_eq!(
+        r, None,
+        "create should succeed (bug: EROFS after journaling)"
+    );
+    assert!(!left || r.is_none(), "empty file left");
+}
