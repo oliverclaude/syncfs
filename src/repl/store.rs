@@ -261,11 +261,7 @@ impl Flusher {
         std::thread::Builder::new()
             .name("syncfs-flush".into())
             .spawn(move || {
-                // Tests widen the crash window to lose unflushed changes.
-                let every = std::env::var("SYNCFS_TEST_FLUSH_INTERVAL_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .map_or(me.interval, Duration::from_millis);
+                let every = me.interval;
                 while !me.stop.load(Ordering::SeqCst) {
                     let g = me.wake.0.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = me

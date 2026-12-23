@@ -2670,9 +2670,8 @@ fn crash_window_namespace_changes_are_reconciled() {
     // Slow the periodic flusher so only flush_now (journal-first) can
     // make these entries durable before the kill.
     c.node(1).stop();
-    c.node(1)
-        .env
-        .push(("SYNCFS_TEST_FLUSH_INTERVAL_MS".into(), "60000".into()));
+    c.node(1).args.push("--store-flush-interval".into());
+    c.node(1).args.push("60s".into());
     c.node(1).start();
     c.converge("node 1 back");
     std::thread::sleep(LEASE + Duration::from_millis(100));
@@ -2692,7 +2691,15 @@ fn crash_window_namespace_changes_are_reconciled() {
     std::os::unix::fs::symlink("f", m1.join("s")).unwrap();
     std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
     c.node(1).kill();
-    c.node(1).env.clear();
+    // Back to the default flush interval, as clearing the test hook did.
+    if let Some(i) = c
+        .node(1)
+        .args
+        .iter()
+        .position(|a| a == "--store-flush-interval")
+    {
+        c.node(1).args.drain(i..i + 2);
+    }
     c.node(1).start();
     c.converge("node 1 restarted");
     wait_same_tree(&c, 1, 2);
@@ -2746,9 +2753,8 @@ fn handoff_timeout_refuses_with_ebusy() {
     // Node 1 flushes its store rarely, so its Data entry is not sent
     // (only durable entries are) while it stays connected.
     c.node(1).stop();
-    c.node(1)
-        .env
-        .push(("SYNCFS_TEST_FLUSH_INTERVAL_MS".into(), "60000".into()));
+    c.node(1).args.push("--store-flush-interval".into());
+    c.node(1).args.push("60s".into());
     c.node(1).start();
     c.converge("node 1 back");
     std::thread::sleep(LEASE + Duration::from_millis(100));
@@ -2768,7 +2774,15 @@ fn handoff_timeout_refuses_with_ebusy() {
     assert_eq!(l["counters"]["handoff_refused"], 1, "{l:#}");
     // Once node 1's entries go out, the same file shows the write.
     c.node(1).stop();
-    c.node(1).env.clear();
+    // Back to the default flush interval, as clearing the test hook did.
+    if let Some(i) = c
+        .node(1)
+        .args
+        .iter()
+        .position(|a| a == "--store-flush-interval")
+    {
+        c.node(1).args.drain(i..i + 2);
+    }
     c.node(1).start();
     c.converge("node 1 flushing again");
     wait_same_tree(&c, 1, 2);
@@ -3571,9 +3585,8 @@ fn write_killed_mid_session_leaves_no_unsent_changes() {
     let mut c = lock_cluster(&[Kind::Mount, Kind::Mount, Kind::Mount], "5s", &["f"]);
     // Node 1 flushes its store rarely: the write's entries die with it.
     c.node(1).stop();
-    c.node(1)
-        .env
-        .push(("SYNCFS_TEST_FLUSH_INTERVAL_MS".into(), "60000".into()));
+    c.node(1).args.push("--store-flush-interval".into());
+    c.node(1).args.push("60s".into());
     c.node(1).start();
     c.converge("node 1 back");
     std::thread::sleep(LEASE + Duration::from_millis(100));
@@ -3585,7 +3598,15 @@ fn write_killed_mid_session_leaves_no_unsent_changes() {
     drop(f);
     // Node 3 is away while node 1 resends the change.
     c.node(3).signal(libc::SIGSTOP);
-    c.node(1).env.clear();
+    // Back to the default flush interval, as clearing the test hook did.
+    if let Some(i) = c
+        .node(1)
+        .args
+        .iter()
+        .position(|a| a == "--store-flush-interval")
+    {
+        c.node(1).args.drain(i..i + 2);
+    }
     c.node(1).start();
     let b2 = c.node(2).backing();
     eventually("node 2 has the resent change", || {

@@ -1305,7 +1305,7 @@ recorded, so peers never get it: a bug, logged as a warning)), and
   tombstones, that a restarted, reconnected or paused node catches up
   before it changes the namespace (and that those waits stay short), that
   a new member rebuilds from peers, that namespace changes lost with an unflushed store are
-  reconciled (`SYNCFS_TEST_FLUSH_INTERVAL_MS` widens the crash window),
+  reconciled (`store_flush_interval` widens the crash window),
   and that a lost disk and a daemon upgraded to a mount are
   rebuilt from peers (`SYNCFS_TEST_REBUILD_DELAY_MS` slows the background
   copies so the test sees the rebuild running); an
