@@ -746,3 +746,41 @@ fn wait_for_debug_mount(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// Issue #66: a mount that is busy (a process has a file open on it, or
+/// its working directory there) gets two SIGTERMs, the second one
+/// detaching it lazily. The daemon should then exit within a bounded
+/// time even while the mount is still busy. Today it keeps running until
+/// the last reference to the mount is closed.
+#[test]
+fn sigterm_twice_on_a_busy_mount_exits_within_10s() {
+    require_fuse!();
+    let mut m = Mounted::new(&[]);
+    std::fs::write(m.m("f"), b"x").unwrap();
+    let held = std::fs::File::open(m.m("f")).unwrap();
+    let pid = m.child.as_ref().unwrap().id() as i32;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let t = std::time::Instant::now();
+    let mut exited = false;
+    while t.elapsed() < std::time::Duration::from_secs(10) {
+        if m.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!(
+        "daemon exited within 10 s while busy: {exited} ({:?})",
+        t.elapsed()
+    );
+    if exited {
+        m.child.take();
+    }
+    drop(held);
+    assert!(
+        exited,
+        "daemon still running 10 s after the second SIGTERM while the mount is busy (#66)"
+    );
+}
