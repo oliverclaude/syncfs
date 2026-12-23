@@ -412,3 +412,22 @@ fn data_nodes_open_a_bulk_lane() {
         n.shutdown();
     }
 }
+
+/// Issue #70: `net_handshake_timeout` bounds how long an accepted
+/// connection may stay silent during the handshake.
+#[test]
+fn handshake_timeout_setting_closes_a_silent_connection() {
+    let mut cfgs = cluster(3);
+    cfgs[1].net_handshake_timeout = "1s".parse().unwrap();
+    let port = cfgs[1].listen.port();
+    let _node2 = Network::start(&cfgs[1]).unwrap();
+    let mut r = Raw::connect(port);
+    let t = Instant::now();
+    r.0.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    assert!(r.closed(), "connection still open after 8 s");
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        "closed after {took:?}, expected about 1 s"
+    );
+}

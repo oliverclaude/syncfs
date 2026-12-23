@@ -29,6 +29,13 @@ pub const DEFAULT_LOCK_WAIT: HumanDuration = HumanDuration::from_secs(10);
 pub const DEFAULT_FRESHNESS_TIMEOUT: HumanDuration = HumanDuration::from_secs(30);
 pub const DEFAULT_HANDOFF_GAP_TIMEOUT: HumanDuration = HumanDuration::from_secs(30);
 pub const DEFAULT_HEARTBEAT_INTERVAL: HumanDuration = HumanDuration::from_secs(1);
+/// Defaults of the timeouts that were constants before issue #70.
+pub const DEFAULT_REPL_RECONNECT_WAIT: HumanDuration = HumanDuration::from_secs(2);
+pub const DEFAULT_REPL_LATE_VERSION_WAIT: HumanDuration = HumanDuration::from_secs(2);
+pub const DEFAULT_REPL_RPC_TIMEOUT: HumanDuration = HumanDuration::from_secs(10);
+pub const DEFAULT_NET_HANDSHAKE_TIMEOUT: HumanDuration = HumanDuration::from_secs(5);
+pub const DEFAULT_STORE_FLUSH_INTERVAL: HumanDuration =
+    HumanDuration(std::time::Duration::from_millis(100));
 pub const DEFAULT_BLOCK_SIZE: ByteSize = ByteSize(64 * ByteSize::KIB);
 pub const MIN_BLOCK_SIZE: ByteSize = ByteSize(4 * ByteSize::KIB);
 pub const MAX_BLOCK_SIZE: ByteSize = ByteSize(16 * ByteSize::MIB);
@@ -126,6 +133,17 @@ pub struct Config {
     /// previous holder's changes fail with EBUSY before they go ahead.
     pub handoff_gap_timeout: HumanDuration,
     pub heartbeat_interval: HumanDuration,
+    /// After a reconnect or a pause, how long a change waits to catch up
+    /// (at most `freshness_timeout`). Fixed at start (issue #70).
+    pub repl_reconnect_wait: HumanDuration,
+    /// How long a late create waits for its file's version. Fixed at start.
+    pub repl_late_version_wait: HumanDuration,
+    /// How long to wait for one answer from a peer. Fixed at start.
+    pub repl_rpc_timeout: HumanDuration,
+    /// Time allowed for connecting and for the handshake. Fixed at start.
+    pub net_handshake_timeout: HumanDuration,
+    /// How often batched store changes are committed. Fixed at start.
+    pub store_flush_interval: HumanDuration,
     pub block_size: ByteSize,
     pub debug: bool,
     pub allow_other: bool,
@@ -206,6 +224,13 @@ pub enum ValidationError {
         lease: HumanDuration,
         heartbeat: HumanDuration,
     },
+    #[error("{name} ({value}) must be between {min} and {max}")]
+    TimeoutOutOfRange {
+        name: &'static str,
+        value: HumanDuration,
+        min: HumanDuration,
+        max: HumanDuration,
+    },
     #[error("block_size {0} must be a power of two between {MIN_BLOCK_SIZE} and {MAX_BLOCK_SIZE}")]
     BadBlockSize(ByteSize),
     #[error("allow_other and allow_root cannot both be set")]
@@ -266,6 +291,17 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
     let freshness_timeout = p.freshness_timeout.unwrap_or(DEFAULT_FRESHNESS_TIMEOUT);
     let handoff_gap_timeout = p.handoff_gap_timeout.unwrap_or(DEFAULT_HANDOFF_GAP_TIMEOUT);
     let heartbeat_interval = p.heartbeat_interval.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL);
+    let repl_reconnect_wait = p.repl_reconnect_wait.unwrap_or(DEFAULT_REPL_RECONNECT_WAIT);
+    let repl_late_version_wait = p
+        .repl_late_version_wait
+        .unwrap_or(DEFAULT_REPL_LATE_VERSION_WAIT);
+    let repl_rpc_timeout = p.repl_rpc_timeout.unwrap_or(DEFAULT_REPL_RPC_TIMEOUT);
+    let net_handshake_timeout = p
+        .net_handshake_timeout
+        .unwrap_or(DEFAULT_NET_HANDSHAKE_TIMEOUT);
+    let store_flush_interval = p
+        .store_flush_interval
+        .unwrap_or(DEFAULT_STORE_FLUSH_INTERVAL);
     let block_size = p.block_size.unwrap_or(DEFAULT_BLOCK_SIZE);
     let allow_other = p.allow_other.unwrap_or(false);
     let allow_root = p.allow_root.unwrap_or(false);
@@ -332,6 +368,22 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
         });
     }
 
+    check_timeouts(
+        &Timeouts {
+            reconnect: repl_reconnect_wait,
+            late: repl_late_version_wait,
+            rpc: repl_rpc_timeout,
+            handshake: net_handshake_timeout,
+            flush: store_flush_interval,
+            freshness: freshness_timeout,
+            gap: handoff_gap_timeout,
+            heartbeat: heartbeat_interval,
+            lease: lock_lease_timeout,
+        },
+        &mut errors,
+        &mut warnings,
+    );
+
     let b = block_size.bytes();
     if !b.is_power_of_two() || block_size < MIN_BLOCK_SIZE || block_size > MAX_BLOCK_SIZE {
         errors.push(ValidationError::BadBlockSize(block_size));
@@ -379,6 +431,11 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
             freshness_timeout,
             handoff_gap_timeout,
             heartbeat_interval,
+            repl_reconnect_wait,
+            repl_late_version_wait,
+            repl_rpc_timeout,
+            net_handshake_timeout,
+            store_flush_interval,
             block_size,
             debug,
             allow_other,
@@ -391,6 +448,75 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
         },
         warnings,
     })
+}
+
+/// The timeouts of issue #70 and the settings they are checked against.
+struct Timeouts {
+    reconnect: HumanDuration,
+    late: HumanDuration,
+    rpc: HumanDuration,
+    handshake: HumanDuration,
+    flush: HumanDuration,
+    freshness: HumanDuration,
+    gap: HumanDuration,
+    heartbeat: HumanDuration,
+    lease: HumanDuration,
+}
+
+/// Range and cross-setting rules of the issue #70 timeouts. A value out of
+/// range is an error; a combination that may behave badly is a warning that
+/// says what can happen (Claude, 2026-12-23: all cross-setting rules warn).
+fn check_timeouts(t: &Timeouts, errors: &mut Vec<ValidationError>, warnings: &mut Vec<String>) {
+    let ms = |n: u64| HumanDuration(std::time::Duration::from_millis(n));
+    let secs = HumanDuration::from_secs;
+    for (name, value, min, max) in [
+        ("repl_reconnect_wait", t.reconnect, ms(10), secs(600)),
+        ("repl_late_version_wait", t.late, ms(0), secs(600)),
+        ("repl_rpc_timeout", t.rpc, ms(200), secs(600)),
+        ("net_handshake_timeout", t.handshake, ms(100), secs(300)),
+        ("store_flush_interval", t.flush, ms(1), secs(60)),
+    ] {
+        if value.get() < min.get() || value.get() > max.get() {
+            errors.push(ValidationError::TimeoutOutOfRange {
+                name,
+                value,
+                min,
+                max,
+            });
+        }
+    }
+    let wait = t.reconnect.get().min(t.freshness.get());
+    if wait >= t.gap.get() {
+        warnings.push(format!(
+ "the reconnect wait, the smaller of repl_reconnect_wait and freshness_timeout ({}), is not less than handoff_gap_timeout ({}): a rejoining node that is behind no longer refuses writes with EBUSY, so it can accept writes before it has caught up (#67), which can cause conflict copies or overwrite a peer's newer change",
+ HumanDuration(wait),
+ t.gap
+ ));
+    }
+    if t.reconnect.get() > t.freshness.get() {
+        warnings.push(format!(
+ "repl_reconnect_wait ({}) is longer than freshness_timeout ({}): the extra is ignored, because the wait is capped at freshness_timeout",
+ t.reconnect, t.freshness
+ ));
+    }
+    if t.rpc.get() > t.freshness.get() {
+        warnings.push(format!(
+ "repl_rpc_timeout ({}) is longer than freshness_timeout ({}): one unresponsive peer can stall a freshness check or lock wait for up to repl_rpc_timeout, past freshness_timeout",
+ t.rpc, t.freshness
+ ));
+    }
+    if t.handshake.get() < t.heartbeat.get() {
+        warnings.push(format!(
+ "net_handshake_timeout ({}) is shorter than heartbeat_interval ({}): connections to slow peers may keep failing during setup and flap",
+ t.handshake, t.heartbeat
+ ));
+    }
+    if t.flush.get() >= t.lease.get() {
+        warnings.push(format!(
+ "store_flush_interval ({}) is not less than lock_lease_timeout ({}): the lock can pass to another node before local changes are flushed, so a crash in that window loses changes that looked written",
+ t.flush, t.lease
+ ));
+    }
 }
 
 fn check_peers(

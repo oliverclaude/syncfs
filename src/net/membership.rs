@@ -50,8 +50,6 @@ pub const DOWN_AFTER_HEARTBEATS: u32 = 3;
 /// Stack size of network threads: they only shuffle frames, and a 99-node
 /// mesh runs about 250 of them.
 const NET_THREAD_STACK: usize = 256 << 10;
-/// Time allowed for connecting and for the handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -310,6 +308,8 @@ struct Shared {
     /// `heartbeat_interval`; a reload can change it
     /// ([`Network::set_heartbeat`]).
     heartbeat: LiveDuration,
+    /// `net_handshake_timeout`, fixed at start (issue #70).
+    handshake_timeout: Duration,
     quorum: usize,
     cluster_size: usize,
     /// Other members, sorted by id.
@@ -442,6 +442,7 @@ impl Network {
             me,
             self_address,
             heartbeat: LiveDuration::new(heartbeat),
+            handshake_timeout: cfg.net_handshake_timeout.get(),
             quorum: cfg.quorum(),
             cluster_size: cfg.cluster_size(),
             slots,
@@ -1090,8 +1091,8 @@ fn accept_one(sh: Arc<Shared>, mut stream: TcpStream) {
         .peer_addr()
         .map_or_else(|_| "?".into(), |a| a.to_string());
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(sh.handshake_timeout));
+    let _ = stream.set_write_timeout(Some(sh.handshake_timeout));
     let own = sh.advertised();
     match handshake::accept(&mut stream, &sh.me, own) {
         Ok((hello, peer)) => {
@@ -1178,11 +1179,11 @@ fn connect_as(
     let addrs: Vec<SocketAddr> = slot.address.to_socket_addrs()?.collect();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "address resolved to nothing");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, sh.handshake_timeout) {
             Ok(mut s) => {
                 let _ = s.set_nodelay(true);
-                s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-                s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+                s.set_read_timeout(Some(sh.handshake_timeout))?;
+                s.set_write_timeout(Some(sh.handshake_timeout))?;
                 let (w, p) = handshake::dial_lane(&mut s, &sh.me, slot.id, lane, offer)?;
                 let start = offer.map_or(PLAIN_PREAMBLE, |o| p.start(o));
                 return Ok((s, w, p, start));
@@ -1408,7 +1409,7 @@ fn accept_lane(
     peer: PeerProtocol,
     start: u16,
 ) {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let deadline = Instant::now() + sh.handshake_timeout;
     loop {
         let session = {
             let i = lock(&slot.info);

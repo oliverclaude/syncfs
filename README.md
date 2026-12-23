@@ -148,6 +148,11 @@ syncfs --mode daemon --node-id 3 --print-config
 | `lock_wait`          | `lock_wait=10s`               | `--lock-wait`            | `10s` (`0` = fail at once)      |
 | `freshness_timeout`  | `freshness_timeout=30s`       | `--freshness-timeout`    | `30s`                           |
 | `heartbeat_interval` | `heartbeat_interval=1s`       | `--heartbeat-interval`   | `1s`                            |
+| `repl_reconnect_wait` | `repl_reconnect_wait=2s`    | `--repl-reconnect-wait`  | `2s` (10ms..10m)                |
+| `repl_late_version_wait` | `repl_late_version_wait=2s` | `--repl-late-version-wait` | `2s` (0..10m)                |
+| `repl_rpc_timeout`   | `repl_rpc_timeout=10s`        | `--repl-rpc-timeout`     | `10s` (200ms..10m)              |
+| `net_handshake_timeout` | `net_handshake_timeout=5s` | `--net-handshake-timeout` | `5s` (100ms..5m)              |
+| `store_flush_interval` | `store_flush_interval=100ms` | `--store-flush-interval` | `100ms` (1ms..60s)            |
 | `block_size`         | `block_size=64K`              | `--block-size`           | `64KiB`                         |
 | `debug`              | `debug`                       | `-d`, `--debug`          | `false`                         |
 | `allow_other`        | `allow_other`                 | `--allow-other`          | `false`                         |
@@ -157,6 +162,27 @@ syncfs --mode daemon --node-id 3 --print-config
 | `max_protocol`       | `max_protocol=N`              | `--max-protocol N`       | none (the newest this build speaks) |
 | `protocol_downgrade_to` | `protocol_downgrade_to=N`  | none                     | none (no downgrade) |
 | `protocol_unpin`     | `protocol_unpin[=BOOL]`       | none                     | `false` |
+
+The five timeouts `repl_reconnect_wait` ... `store_flush_interval` are fixed at
+start: a reload that changes one is refused. A value outside its range is an
+error. Combinations that may behave badly are accepted with a warning at start
+(and on reload):
+
+- The reconnect wait, the smaller of `repl_reconnect_wait` and
+  `freshness_timeout`, is not less than `handoff_gap_timeout`: a rejoining node
+  that is behind no longer refuses writes with `EBUSY`, so it can accept writes
+  before it has caught up (#67), which can cause conflict copies or overwrite a
+  peer's newer change.
+- `repl_reconnect_wait` is longer than `freshness_timeout`: the extra is
+  ignored, because the wait is capped at `freshness_timeout`.
+- `repl_rpc_timeout` is longer than `freshness_timeout`: one unresponsive peer
+  can stall a freshness check or lock wait for up to `repl_rpc_timeout`, past
+  `freshness_timeout`.
+- `net_handshake_timeout` is shorter than `heartbeat_interval`: connections to
+  slow peers may keep failing during setup and flap.
+- `store_flush_interval` is not less than `lock_lease_timeout`: the lock can
+  pass to another node before local changes are flushed, so a crash in that
+  window loses changes that looked written.
 
 Booleans in `-o` accept `flag`, `flag=true|false|yes|no|on|off|1|0`, and
 `noflag` to turn a flag off. A `peers` list given via `-o` or the CLI
@@ -259,7 +285,7 @@ the config file with the options in effect.
 |----------|-----------|
 | `log_level`, `lock_wait`, `freshness_timeout` | applied at once |
 | `lock_lease_timeout`, `heartbeat_interval` | applied at once, with a warning: every node relies on them, so change them to the same value on all nodes (and in the config file or fstab, or a restart brings the old value back). Until all agree, a voter refuses lock requests and renewals asking for a longer lease than its own, and nodes with different heartbeats may call each other down. Lowering the lease is safe in any order |
-| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`, `protocol_downgrade_to`, `protocol_unpin`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
+| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`, `protocol_downgrade_to`, `protocol_unpin`, `repl_reconnect_wait`, `repl_late_version_wait`, `repl_rpc_timeout`, `net_handshake_timeout`, `store_flush_interval`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
 
 All or nothing: if any refused setting differs, the daemon logs an error
 naming each one and changes nothing; otherwise it logs every change (`old
@@ -1279,7 +1305,7 @@ recorded, so peers never get it: a bug, logged as a warning)), and
   tombstones, that a restarted, reconnected or paused node catches up
   before it changes the namespace (and that those waits stay short), that
   a new member rebuilds from peers, that namespace changes lost with an unflushed store are
-  reconciled (`SYNCFS_TEST_FLUSH_INTERVAL_MS` widens the crash window),
+  reconciled (`store_flush_interval` widens the crash window),
   and that a lost disk and a daemon upgraded to a mount are
   rebuilt from peers (`SYNCFS_TEST_REBUILD_DELAY_MS` slows the background
   copies so the test sees the rebuild running); an

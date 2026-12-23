@@ -154,6 +154,19 @@ pub fn parse_mount_options<'a>(
                 l.handoff_gap_timeout = Some(need()?.parse().map_err(invalid)?)
             }
             "heartbeat_interval" => l.heartbeat_interval = Some(need()?.parse().map_err(invalid)?),
+            "repl_reconnect_wait" => {
+                l.repl_reconnect_wait = Some(need()?.parse().map_err(invalid)?)
+            }
+            "repl_late_version_wait" => {
+                l.repl_late_version_wait = Some(need()?.parse().map_err(invalid)?)
+            }
+            "repl_rpc_timeout" => l.repl_rpc_timeout = Some(need()?.parse().map_err(invalid)?),
+            "net_handshake_timeout" => {
+                l.net_handshake_timeout = Some(need()?.parse().map_err(invalid)?)
+            }
+            "store_flush_interval" => {
+                l.store_flush_interval = Some(need()?.parse().map_err(invalid)?)
+            }
             "block_size" => l.block_size = Some(need()?.parse().map_err(invalid)?),
             "max_protocol" => {
                 l.max_protocol = Some(

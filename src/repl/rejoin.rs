@@ -7,8 +7,8 @@
 //! - after a new connection to a peer, and after this process was not
 //!   scheduled for longer than the peers' down timeout (stopped, or the
 //!   machine was suspended: the peers dropped it), for at most
-//!   [`RECONNECT_WAIT`] (or `freshness_timeout` if shorter). After such a
-//!   pause the positions must be newer than the pause.
+//!   `repl_reconnect_wait` (2 s by default, or `freshness_timeout` if
+//!   shorter). After such a pause the positions must be newer than the pause.
 //!
 //! When a wait ends without catching up, changes fail with `EBUSY` while
 //! a connected data peer has changes this node has not applied (or has
@@ -26,9 +26,6 @@ use std::time::{Duration, Instant};
 use crate::config::NodeId;
 
 use super::core::{lock, Repl};
-
-/// The longest a change waits after a reconnect or a pause.
-pub const RECONNECT_WAIT: Duration = Duration::from_secs(2);
 
 const TICK: Duration = Duration::from_millis(20);
 
@@ -182,7 +179,7 @@ impl Repl {
             let noticed = *g.noticed.get_or_insert_with(Instant::now);
             (
                 noticed,
-                noticed + RECONNECT_WAIT.min(self.freshness_timeout.get()),
+                noticed + self.reconnect_wait.min(self.freshness_timeout.get()),
             )
         };
         let mut waited = false;
@@ -289,7 +286,7 @@ impl Repl {
         let deadline = if lock(&self.gate).start_refused {
             Instant::now()
         } else {
-            (self.started + ft).max(Instant::now() + RECONNECT_WAIT.min(ft))
+            (self.started + ft).max(Instant::now() + self.reconnect_wait.min(ft))
         };
         let mut waited = false;
         loop {

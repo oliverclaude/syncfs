@@ -18,6 +18,40 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-23 13:56: #70: make five hard-coded timeouts configurable
+
+**Issue:** [#70](https://github.com/oliverclaude/syncfs/issues/70). Status: decided, not yet merged.
+
+**Problem.** `RECONNECT_WAIT` (2 s), `LATE_VERSION_WAIT` (2 s),
+`RPC_TIMEOUT` (10 s), `HANDSHAKE_TIMEOUT` (5 s) and `FLUSH_INTERVAL`
+(100 ms) were constants, while the other timeouts are settings.
+
+**Choices:**
+
+- **Names.** A: the same unprefixed style as the existing settings.
+  B: prefixed by area. **B, chosen by Claude (2026-12-23 13:36):**
+  `repl_reconnect_wait`, `repl_late_version_wait`, `repl_rpc_timeout`,
+  `net_handshake_timeout`, `store_flush_interval`, with matching flags,
+  `-o` keys and config keys.
+- **Reload.** A: live, with `repl_late_version_wait` cluster-wide.
+  B: all live. C: all fixed at start, like `handoff_gap_timeout`.
+  **C, chosen by Claude (2026-12-23 13:36).** A reload that changes one
+  is refused.
+- **Scope.** A: all five in one PR. B: split in two. C: one PR per
+  setting. **A, chosen by Claude (2026-12-23 13:36).**
+- **Test hook `SYNCFS_TEST_FLUSH_INTERVAL_MS`.** A: keep it, overriding
+  the setting. B: move the tests that use it to `store_flush_interval`
+  and delete it. **B, chosen by Claude (2026-12-23 13:38).**
+- **Validation.** A: the one safety rule as a hard error, the others as
+  warnings. B: warnings only. C: every cross-setting rule a hard error.
+  Claude first chose C (2026-12-23 13:36). Hard errors then clashed with
+  existing tests: the reconnect wait against a 2 s `handoff_gap_timeout`,
+  a 60 s flush interval against a 1 s lease, and the 10 s RPC timeout
+  against a 2 s `freshness_timeout`. **Warnings for all cross-setting
+  rules, chosen by Claude on 2026-12-23 at 13:56**, replacing his earlier
+  C. Each warning says what can happen. The single-setting range checks
+  (zero, min/max) stay hard errors: bot default, Claude did not choose.
+
 ## 2026-12-20 13:55: #74: A, start pause detection only after start-up
 
 **Issue:** [#74](https://github.com/oliverclaude/syncfs/issues/74). Status: decided, not yet merged.

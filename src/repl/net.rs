@@ -23,8 +23,6 @@ use super::relay::Queued;
 const SEND_WINDOW: u64 = 256;
 /// Resend from the last acknowledged entry after this long without one.
 const RESEND_AFTER: Duration = Duration::from_secs(10);
-/// How long to wait for one answer from a peer.
-pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a waiting request checks that its connection is still there.
 const RPC_POLL: Duration = Duration::from_millis(100);
 /// Data per block pull and per hash reply.
@@ -818,7 +816,7 @@ pub(crate) struct Rpc<'a> {
 
 impl Rpc<'_> {
     pub fn recv(&self) -> io::Result<Message> {
-        let deadline = Instant::now() + RPC_TIMEOUT;
+        let deadline = Instant::now() + self.repl.rpc_timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left.min(RPC_POLL)) {

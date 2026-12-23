@@ -193,11 +193,19 @@ pub struct Flusher {
     stop: AtomicBool,
     wake: (Mutex<()>, Condvar),
     failures: AtomicU64,
+    /// `store_flush_interval`, fixed at start (issue #70).
+    interval: Duration,
 }
 
 impl Flusher {
     pub fn new(store: Arc<Store>) -> Arc<Flusher> {
+        Self::with_interval(store, FLUSH_INTERVAL)
+    }
+
+    /// A flusher that commits every `interval`.
+    pub fn with_interval(store: Arc<Store>, interval: Duration) -> Arc<Flusher> {
         Arc::new(Flusher {
+            interval,
             store,
             sources: Mutex::new(Vec::new()),
             flushing: Mutex::new(Instant::now()),
@@ -253,11 +261,7 @@ impl Flusher {
         std::thread::Builder::new()
             .name("syncfs-flush".into())
             .spawn(move || {
-                // Tests widen the crash window to lose unflushed changes.
-                let every = std::env::var("SYNCFS_TEST_FLUSH_INTERVAL_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .map_or(FLUSH_INTERVAL, Duration::from_millis);
+                let every = me.interval;
                 while !me.stop.load(Ordering::SeqCst) {
                     let g = me.wake.0.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = me

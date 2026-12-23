@@ -77,6 +77,27 @@ handoff_gap_timeout: 30s
 # How often nodes ping each other.                        Default: 1s
 heartbeat_interval: 1s
 
+# After a reconnect or a pause: how long a local change waits to catch up
+# with the connected data peers before it is refused with EBUSY. At most
+# freshness_timeout; the effective wait must be less than
+# handoff_gap_timeout. 10ms..10m.                  Default: 2s
+repl_reconnect_wait: 2s
+
+# How long a late create waits for its file's version before the conflict
+# is decided without it. 0 decides at once. 0..10m.       Default: 2s
+repl_late_version_wait: 2s
+
+# How long to wait for one answer from a peer. 200ms..10m. Default: 10s
+repl_rpc_timeout: 10s
+
+# Time allowed for connecting to a peer and for the handshake. At least
+# heartbeat_interval. 100ms..5m.                          Default: 5s
+net_handshake_timeout: 5s
+
+# How often batched store changes are committed. Less than
+# lock_lease_timeout. 1ms..60s.                           Default: 100ms
+store_flush_interval: 100ms
+
 # Granularity of the dirty-block bitmap used for async replication: a write
 # marks whole blocks dirty. Power of two from 4K to 16M.  Default: 64K
 block_size: 64K
