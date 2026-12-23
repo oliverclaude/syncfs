@@ -231,34 +231,6 @@ pub enum ValidationError {
         min: HumanDuration,
         max: HumanDuration,
     },
-    #[error(
-        "the reconnect wait, the smaller of repl_reconnect_wait and freshness_timeout ({wait}), \
-         must be less than handoff_gap_timeout ({gap}): otherwise a change is never refused \
-         while this node has not caught up"
-    )]
-    ReconnectWaitNotBelowGap {
-        wait: HumanDuration,
-        gap: HumanDuration,
-    },
-    #[error(
-        "repl_reconnect_wait ({reconnect}) must not be longer than freshness_timeout ({freshness})"
-    )]
-    ReconnectWaitAboveFreshness {
-        reconnect: HumanDuration,
-        freshness: HumanDuration,
-    },
-    #[error(
-        "net_handshake_timeout ({handshake}) must be at least heartbeat_interval ({heartbeat})"
-    )]
-    HandshakeBelowHeartbeat {
-        handshake: HumanDuration,
-        heartbeat: HumanDuration,
-    },
-    #[error("store_flush_interval ({flush}) must be less than lock_lease_timeout ({lease})")]
-    FlushNotBelowLease {
-        flush: HumanDuration,
-        lease: HumanDuration,
-    },
     #[error("block_size {0} must be a power of two between {MIN_BLOCK_SIZE} and {MAX_BLOCK_SIZE}")]
     BadBlockSize(ByteSize),
     #[error("allow_other and allow_root cannot both be set")]
@@ -409,6 +381,7 @@ pub fn resolve(p: PartialConfig, env: &Environment) -> Result<Resolved, Validati
             lease: lock_lease_timeout,
         },
         &mut errors,
+        &mut warnings,
     );
 
     let b = block_size.bytes();
@@ -490,9 +463,10 @@ struct Timeouts {
     lease: HumanDuration,
 }
 
-/// Range and cross-setting rules of the issue #70 timeouts. Every broken
-/// rule is an error.
-fn check_timeouts(t: &Timeouts, errors: &mut Vec<ValidationError>) {
+/// Range and cross-setting rules of the issue #70 timeouts. A value out of
+/// range is an error; a combination that may behave badly is a warning that
+/// says what can happen (Claude, 2026-12-23: all cross-setting rules warn).
+fn check_timeouts(t: &Timeouts, errors: &mut Vec<ValidationError>, warnings: &mut Vec<String>) {
     let ms = |n: u64| HumanDuration(std::time::Duration::from_millis(n));
     let secs = HumanDuration::from_secs;
     for (name, value, min, max) in [
@@ -513,28 +487,35 @@ fn check_timeouts(t: &Timeouts, errors: &mut Vec<ValidationError>) {
     }
     let wait = t.reconnect.get().min(t.freshness.get());
     if wait >= t.gap.get() {
-        errors.push(ValidationError::ReconnectWaitNotBelowGap {
-            wait: HumanDuration(wait),
-            gap: t.gap,
-        });
+        warnings.push(format!(
+ "the reconnect wait, the smaller of repl_reconnect_wait and freshness_timeout ({}), is not less than handoff_gap_timeout ({}): a rejoining node that is behind no longer refuses writes with EBUSY, so it can accept writes before it has caught up (#67), which can cause conflict copies or overwrite a peer's newer change",
+ HumanDuration(wait),
+ t.gap
+ ));
     }
     if t.reconnect.get() > t.freshness.get() {
-        errors.push(ValidationError::ReconnectWaitAboveFreshness {
-            reconnect: t.reconnect,
-            freshness: t.freshness,
-        });
+        warnings.push(format!(
+ "repl_reconnect_wait ({}) is longer than freshness_timeout ({}): the extra is ignored, because the wait is capped at freshness_timeout",
+ t.reconnect, t.freshness
+ ));
+    }
+    if t.rpc.get() > t.freshness.get() {
+        warnings.push(format!(
+ "repl_rpc_timeout ({}) is longer than freshness_timeout ({}): one unresponsive peer can stall a freshness check or lock wait for up to repl_rpc_timeout, past freshness_timeout",
+ t.rpc, t.freshness
+ ));
     }
     if t.handshake.get() < t.heartbeat.get() {
-        errors.push(ValidationError::HandshakeBelowHeartbeat {
-            handshake: t.handshake,
-            heartbeat: t.heartbeat,
-        });
+        warnings.push(format!(
+ "net_handshake_timeout ({}) is shorter than heartbeat_interval ({}): connections to slow peers may keep failing during setup and flap",
+ t.handshake, t.heartbeat
+ ));
     }
     if t.flush.get() >= t.lease.get() {
-        errors.push(ValidationError::FlushNotBelowLease {
-            flush: t.flush,
-            lease: t.lease,
-        });
+        warnings.push(format!(
+ "store_flush_interval ({}) is not less than lock_lease_timeout ({}): the lock can pass to another node before local changes are flushed, so a crash in that window loses changes that looked written",
+ t.flush, t.lease
+ ));
     }
 }
 

@@ -264,61 +264,82 @@ fn timeouts70_ranges_are_checked() {
 }
 
 #[test]
-fn timeouts70_cross_rules_are_errors() {
+fn timeouts70_cross_rules_are_warnings_and_accepted() {
     let d = ["--mode", "daemon", "--print-config"];
-    let case = |extra: &[&'static str]| -> Vec<&'static str> {
+    let warns = |extra: &[&str]| -> String {
         let mut a = d.to_vec();
         a.extend_from_slice(extra);
-        a
+        let o = syncfs(&a);
+        assert!(o.status.success(), "{extra:?}: {}", stderr(&o));
+        stderr(&o)
     };
-    // The effective reconnect wait (at most freshness_timeout) must end
-    // before handoff_gap_timeout, or the rejoin refusal never happens.
-    fails70(
-        &case(&["--repl-reconnect-wait", "5s", "--handoff-gap-timeout", "5s"]),
-        "handoff_gap_timeout",
-    );
-    // Capped by freshness_timeout: min(10s, 4s) = 4s >= 4s.
-    fails70(
-        &case(&[
+    // Defaults: no warning.
+    let err = warns(&[]);
+    assert!(!err.contains("warning:"), "{err}");
+
+    // The effective reconnect wait (at most freshness_timeout) is not
+    // below handoff_gap_timeout.
+    for extra in [
+        vec!["--repl-reconnect-wait", "5s", "--handoff-gap-timeout", "5s"],
+        vec![
             "--repl-reconnect-wait",
             "10s",
             "--freshness-timeout",
             "4s",
             "--handoff-gap-timeout",
             "4s",
-        ]),
-        "handoff_gap_timeout",
-    );
+        ],
+    ] {
+        let err = warns(&extra);
+        assert!(
+            err.contains("is not less than handoff_gap_timeout")
+                && err.contains("no longer refuses writes with EBUSY")
+                && err.contains("conflict copies"),
+            "{extra:?}: {err}"
+        );
+    }
     // reconnect_wait > freshness_timeout
-    fails70(
-        &case(&[
-            "--repl-reconnect-wait",
-            "3s",
-            "--freshness-timeout",
-            "2s",
-            "--repl-rpc-timeout",
-            "2s",
-        ]),
-        "repl_reconnect_wait",
+    let err = warns(&[
+        "--repl-reconnect-wait",
+        "3s",
+        "--freshness-timeout",
+        "2s",
+        "--repl-rpc-timeout",
+        "2s",
+    ]);
+    assert!(
+        err.contains("repl_reconnect_wait (3s) is longer than freshness_timeout (2s)")
+            && err.contains("the extra is ignored"),
+        "{err}"
+    );
+    // rpc_timeout > freshness_timeout
+    let err = warns(&["--freshness-timeout", "5s"]);
+    assert!(
+        err.contains("repl_rpc_timeout (10s) is longer than freshness_timeout (5s)")
+            && err.contains("stall a freshness check or lock wait"),
+        "{err}"
     );
     // handshake_timeout < heartbeat_interval
-    fails70(
-        &case(&["--net-handshake-timeout", "500ms"]),
-        "net_handshake_timeout",
+    let err = warns(&["--net-handshake-timeout", "500ms"]);
+    assert!(
+        err.contains("net_handshake_timeout (500ms) is shorter than heartbeat_interval (1s)")
+            && err.contains("flap"),
+        "{err}"
     );
     // flush_interval >= lock_lease_timeout
-    fails70(
-        &case(&["--store-flush-interval", "30s"]),
-        "store_flush_interval",
+    let err = warns(&["--store-flush-interval", "30s"]);
+    assert!(
+        err.contains("store_flush_interval (30s) is not less than lock_lease_timeout (30s)")
+            && err.contains("loses changes that looked written"),
+        "{err}"
     );
-    // Every reason is reported together.
-    let o = syncfs(&case(&[
+    // Every warning is reported together.
+    let err = warns(&[
         "--net-handshake-timeout",
         "500ms",
         "--store-flush-interval",
         "30s",
-    ]));
-    let err = stderr(&o);
+    ]);
     assert!(
         err.contains("net_handshake_timeout") && err.contains("store_flush_interval"),
         "{err}"
