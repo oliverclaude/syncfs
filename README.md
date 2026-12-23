@@ -163,6 +163,27 @@ syncfs --mode daemon --node-id 3 --print-config
 | `protocol_downgrade_to` | `protocol_downgrade_to=N`  | none                     | none (no downgrade) |
 | `protocol_unpin`     | `protocol_unpin[=BOOL]`       | none                     | `false` |
 
+The five timeouts `repl_reconnect_wait` ... `store_flush_interval` are fixed at
+start: a reload that changes one is refused. A value outside its range is an
+error. Combinations that may behave badly are accepted with a warning at start
+(and on reload):
+
+- The reconnect wait, the smaller of `repl_reconnect_wait` and
+  `freshness_timeout`, is not less than `handoff_gap_timeout`: a rejoining node
+  that is behind no longer refuses writes with `EBUSY`, so it can accept writes
+  before it has caught up (#67), which can cause conflict copies or overwrite a
+  peer's newer change.
+- `repl_reconnect_wait` is longer than `freshness_timeout`: the extra is
+  ignored, because the wait is capped at `freshness_timeout`.
+- `repl_rpc_timeout` is longer than `freshness_timeout`: one unresponsive peer
+  can stall a freshness check or lock wait for up to `repl_rpc_timeout`, past
+  `freshness_timeout`.
+- `net_handshake_timeout` is shorter than `heartbeat_interval`: connections to
+  slow peers may keep failing during setup and flap.
+- `store_flush_interval` is not less than `lock_lease_timeout`: the lock can
+  pass to another node before local changes are flushed, so a crash in that
+  window loses changes that looked written.
+
 Booleans in `-o` accept `flag`, `flag=true|false|yes|no|on|off|1|0`, and
 `noflag` to turn a flag off. A `peers` list given via `-o` or the CLI
 replaces the YAML list rather than being merged into it. Generic mount
