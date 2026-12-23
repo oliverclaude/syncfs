@@ -837,4 +837,160 @@ mod tests {
             );
         }
     }
+
+    /// Issue #69, narrowed: while a create for writing holds its reserved
+    /// lock, with the lease lapsed and the voters gone, a normal write open
+    /// (`open_write`) and a change to the file while it is not open
+    /// (`content_change`) must not join the lapsed hold: they ask the
+    /// voters and fail with EROFS. Only the create's own open
+    /// (`open_created`) may join it.
+    ///
+    /// A unit test, not a cluster test: while the create is held, the
+    /// kernel makes another open or change of the same new name wait for
+    /// the create to finish, so a cluster test would deadlock.
+    #[test]
+    fn other_opens_and_changes_do_not_join_the_lapsed_reserved_hold() {
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        use crate::fs::hooks::WriteHooks;
+        use crate::fs::inode::Inode;
+        use fuser::FileType;
+
+        let ports: Vec<u16> = (0..3)
+            .map(|_| {
+                let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                s.local_addr().unwrap().port()
+            })
+            .collect();
+        let peers = |port_of: &[u16]| -> Vec<Peer> {
+            port_of
+                .iter()
+                .enumerate()
+                .map(|(i, &port)| Peer {
+                    id: i as u16 + 1,
+                    address: format!("127.0.0.1:{port}"),
+                })
+                .collect()
+        };
+        let state: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let cfgs: Vec<Config> = (0..3)
+            .map(|i| {
+                let mut p = PartialConfig {
+                    node_id: Some(i as u16 + 1),
+                    mode: Some(Mode::Daemon),
+                    listen: Some(format!("127.0.0.1:{}", ports[i]).parse().unwrap()),
+                    peers: Some(peers(&ports)),
+                    state_dir: Some(state[i].path().to_path_buf()),
+                    heartbeat_interval: Some("100ms".parse().unwrap()),
+                    lock_lease_timeout: Some("1s".parse().unwrap()),
+                    lock_wait: Some("2s".parse().unwrap()),
+                    ..Default::default()
+                };
+                resolve(
+                    p,
+                    &Environment {
+                        is_root: false,
+                        home: Some("/tmp".into()),
+                        xdg_state_home: None,
+                        cwd: "/".into(),
+                    },
+                )
+                .unwrap()
+                .config
+            })
+            .collect();
+        let nets: Vec<Network> = cfgs.iter().map(|c| Network::start(c).unwrap()).collect();
+        let managers: Vec<LockManager> = cfgs
+            .iter()
+            .zip(&nets)
+            .map(|(c, n)| LockManager::start(Settings::from_config(c), n.clone()))
+            .collect();
+        for n in &nets {
+            assert!(n.wait_until(Duration::from_secs(10), |s| s.reachable == 3));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while managers
+            .iter()
+            .any(|m| m.provider().render()["grants_after_ms"] != 0)
+        {
+            assert!(Instant::now() < deadline, "grace not over");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let backing = tempfile::tempdir().unwrap();
+        let store = Store::open(state[0].path()).unwrap();
+        let flusher = Flusher::new(Arc::new(store));
+        let repl = Repl::start(
+            &cfgs[0],
+            backing.path(),
+            1,
+            Arc::clone(&flusher),
+            nets[0].clone(),
+            managers[0].clone(),
+            None,
+        )
+        .unwrap();
+        let hooks = ClusterHooks::new(managers[0].clone(), Arc::clone(&repl));
+
+        // The file the create has just journaled.
+        std::fs::write(backing.path().join("n69b"), b"").unwrap();
+        let open_dir = |p: &std::path::Path| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let parent = Inode {
+            ino: 1,
+            fd: open_dir(backing.path()),
+            kind: FileType::Directory,
+            key: Default::default(),
+        };
+        let file = std::fs::File::open(backing.path().join("n69b")).unwrap();
+        let node = Inode {
+            ino: 2,
+            fd: file.as_fd().try_clone_to_owned().unwrap(),
+            kind: FileType::RegularFile,
+            key: Default::default(),
+        };
+        let root = backing.path();
+        let pref = || crate::fs::hooks::NodeRef::new(&parent, root);
+        let nref = || crate::fs::hooks::NodeRef::new(&node, root);
+
+        // The create reserves the lock, then is journaled.
+        let reserved = hooks
+            .reserve_create(pref(), std::ffi::OsStr::from_bytes(b"n69b"))
+            .unwrap();
+
+        // The voters go away and the 1 s lease lapses.
+        managers[1].shutdown();
+        nets[1].shutdown();
+        managers[2].shutdown();
+        nets[2].shutdown();
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let change = hooks.content_change(nref()).map(|_| ());
+        let other = hooks.open_write(nref());
+        let own = hooks.open_created(nref());
+        eprintln!("open_write {other:?}, content_change {change:?}, open_created {own:?}");
+        drop(reserved);
+        repl.shutdown();
+        managers[0].shutdown();
+        nets[0].shutdown();
+
+        assert_eq!(
+            other,
+            Err(Errno::EROFS),
+            "a separate write open must not join the lapsed reserved hold"
+        );
+        assert_eq!(
+            change,
+            Err(Errno::EROFS),
+            "a change to the file while it is not open must not join the lapsed reserved hold"
+        );
+        assert_eq!(own, Ok(()), "the create's own open joins it");
+    }
 }
