@@ -41,6 +41,11 @@ leaving an empty file.
 **Chosen by Claude (2026-12-23 14:30):** A, keep the reserved hold until
 the create finishes.
 
+**Narrowed by Claude (2026-12-23 14:53):** only the create's own open
+(`open_created`) may join a reserved hold whose lease lapsed. Normal write
+opens and changes to a file that is not open keep the old rule: they join
+only while the lease is valid, otherwise they ask the voters.
+
 ## 2026-12-23 13:56: #70: make five hard-coded timeouts configurable
 
 **Issue:** [#70](https://github.com/oliverclaude/syncfs/issues/70). Status: decided, not yet merged.

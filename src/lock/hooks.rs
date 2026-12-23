@@ -184,15 +184,37 @@ impl ClusterHooks {
         Some(self.repl.id_for(&crate::repl::core::path_bytes(&path)))
     }
 
+    /// Takes the write lock on `node` and records it for the handle.
+    /// `created`: the create's own open, which may join its reserved hold
+    /// even if the lease lapsed (issue #69); a normal write open may not.
+    fn open_for_writing(&self, node: NodeRef<'_>, created: bool) -> Result<(), Errno> {
+        let Some(key) = key_of(node)? else {
+            // The inode has no name any more: removed (by a peer's entry,
+            // after the kernel looked it up). Opening it would write to a
+            // file nobody else sees.
+            return Err(Errno::ENOENT);
+        };
+        self.acquire_content(&key, node, created)?;
+        self.by_ino().entry(node.ino()).or_default().push(key);
+        Ok(())
+    }
+
     /// Takes a reference to the lock on `key` for `node`'s content; a new
     /// session first makes the local copy fresh.
-    fn acquire_content(&self, key: &Key, node: NodeRef<'_>) -> Result<(), Errno> {
+    /// `created`: this is the create's own open (`open_created`), the only
+    /// one that may join a reserved hold whose lease lapsed (issue #69).
+    fn acquire_content(&self, key: &Key, node: NodeRef<'_>, created: bool) -> Result<(), Errno> {
         let file = self.file_of(node);
         let ctx = file.map(|f| FileCtx {
             file: f,
             local: self.repl.local_version(&f),
         });
-        let acquired = self.locks.acquire_created(key, ctx).map_err(|e| {
+        let acquired = if created {
+            self.locks.acquire_created(key, ctx)
+        } else {
+            self.locks.acquire_file(key, ctx, false)
+        }
+        .map_err(|e| {
             log::debug!("locks: {key}: {e}");
             e.errno()
         })?;
@@ -260,7 +282,7 @@ impl ClusterHooks {
                 let Some(key) = key_of(node)? else {
                     return Ok(OpGuard::none());
                 };
-                self.acquire_content(&key, node)?;
+                self.acquire_content(&key, node, false)?;
                 let guard = self.guard(vec![key.clone()]);
                 self.begin(&key)?;
                 Ok(guard)
@@ -541,7 +563,7 @@ impl WriteHooks for ClusterHooks {
             return Err(Errno::EROFS);
         }
         self.repl.rejoin_gate().map_err(|_| Errno::EBUSY)?;
-        self.open_created(node)
+        self.open_for_writing(node, false)
     }
 
     fn reserve_create(&self, parent: NodeRef<'_>, name: &OsStr) -> Result<OpGuard, Errno> {
@@ -574,15 +596,7 @@ impl WriteHooks for ClusterHooks {
     /// checks, which a create made before it journaled anything
     /// (`reserve_create`).
     fn open_created(&self, node: NodeRef<'_>) -> Result<(), Errno> {
-        let Some(key) = key_of(node)? else {
-            // The inode has no name any more: removed (by a peer's entry,
-            // after the kernel looked it up). Opening it would write to a
-            // file nobody else sees.
-            return Err(Errno::ENOENT);
-        };
-        self.acquire_content(&key, node)?;
-        self.by_ino().entry(node.ino()).or_default().push(key);
-        Ok(())
+        self.open_for_writing(node, true)
     }
 
     fn open_read(&self, node: NodeRef<'_>) -> Result<(), Errno> {
@@ -876,7 +890,7 @@ mod tests {
         let state: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let cfgs: Vec<Config> = (0..3)
             .map(|i| {
-                let mut p = PartialConfig {
+                let p = PartialConfig {
                     node_id: Some(i as u16 + 1),
                     mode: Some(Mode::Daemon),
                     listen: Some(format!("127.0.0.1:{}", ports[i]).parse().unwrap()),
