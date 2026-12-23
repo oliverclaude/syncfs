@@ -1788,14 +1788,14 @@ fn soak(kinds: &[Kind]) {
 }
 
 #[test]
-#[ignore = "finds divergence under concurrent writes; fixed in the next commits"]
+#[ignore = "long randomized fault run; run explicitly with --ignored (the CI soak job does)"]
 fn soak_three_mounts() {
     require_fuse!();
     soak(&[Kind::Mount, Kind::Mount, Kind::Mount]);
 }
 
 #[test]
-#[ignore = "finds divergence under concurrent writes; fixed in the next commits"]
+#[ignore = "long randomized fault run; run explicitly with --ignored (the CI soak job does)"]
 fn soak_five_nodes_with_daemons() {
     require_fuse!();
     soak(&[
