@@ -192,7 +192,7 @@ impl ClusterHooks {
             file: f,
             local: self.repl.local_version(&f),
         });
-        let acquired = self.locks.acquire_file(key, ctx, false).map_err(|e| {
+        let acquired = self.locks.acquire_created(key, ctx).map_err(|e| {
             log::debug!("locks: {key}: {e}");
             e.errno()
         })?;
@@ -554,7 +554,20 @@ impl WriteHooks for ClusterHooks {
         // voters again, so neither can fail for want of a quorum after
         // the create is journaled. The handoff-gap check (#42) is made
         // here, while the lock is new.
-        self.op_lock_with(vec![child(parent, name)?], false, true)
+        let key = child(parent, name)?;
+        let guard = self.op_lock_with(vec![key.clone()], false, true)?;
+        let Some(key) = key else {
+            return Ok(guard);
+        };
+        self.locks.mark_reserved(&key);
+        // Dropping the guard ends the reservation and releases the
+        // reference, on every path out of the create.
+        let inner = std::cell::Cell::new(Some(guard));
+        let locks = self.locks.clone();
+        Ok(OpGuard::new(move || {
+            locks.unreserve(&key);
+            drop(inner.take());
+        }))
     }
 
     /// The lock checks of `open_write`, without the rebuild and rejoin

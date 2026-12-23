@@ -4456,13 +4456,11 @@ fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
 
     let m = mnt.join("n69");
     let creator = std::thread::spawn(move || {
-        errno(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&m),
-        )
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&m)
     });
     // The create is journaled while it waits at the hold.
     eventually("create journaled", || {
@@ -4477,21 +4475,30 @@ fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
     c.node(3).signal(libc::SIGSTOP);
     std::thread::sleep(LEASE + Duration::from_millis(500));
     let locks = c.node(1).status("locks").unwrap();
-    eprintln!("locks while held: {locks:#}");
+    eprintln!("locks while held: {}", locks["held"]);
     std::fs::remove_file(&hold).unwrap();
-    let r = creator.join().unwrap();
+    let opened = creator.join().unwrap();
+    let r = opened.as_ref().err().and_then(|e| e.raw_os_error());
     eprintln!("create for writing returned {r:?}");
-    let left = backing.join("n69").exists();
-    eprintln!("empty file left on node 1: {left}");
-    c.node(2).signal(libc::SIGCONT);
-    c.node(3).signal(libc::SIGCONT);
-    c.converge("healed");
-    std::thread::sleep(Duration::from_secs(2));
-    let left2 = c.node(2).backing().join("n69").exists();
-    eprintln!("file on node 2 after heal: {left2}");
     assert_eq!(
         r, None,
         "create should succeed (bug: EROFS after journaling)"
     );
-    assert!(!left || r.is_none(), "empty file left");
+    // The lease is still lapsed: the first write must fail with EROFS.
+    use std::io::Write;
+    let mut f = opened.unwrap();
+    let w = errno(f.write_all(b"first\n"));
+    eprintln!("first write while voters stopped: {w:?}");
+    assert_eq!(w, Some(libc::EROFS), "write while the lease is lapsed");
+    c.node(2).signal(libc::SIGCONT);
+    c.node(3).signal(libc::SIGCONT);
+    c.converge("healed");
+    // Once the quorum is back, the lease is taken again and writes work.
+    eventually("write after the heal", || f.write_all(b"after heal\n"));
+    f.sync_all().unwrap();
+    drop(f);
+    std::thread::sleep(LEASE + Duration::from_millis(500));
+    let locks = c.node(1).status("locks").unwrap();
+    eprintln!("locks after close: {}", locks["held"]);
+    assert_eq!(locks["held"], 0, "leaked hold: {locks:#}");
 }

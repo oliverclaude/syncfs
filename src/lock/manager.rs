@@ -180,6 +180,10 @@ struct Held {
     since: Instant,
     renewal: Option<Renewal>,
     lapsed_logged: bool,
+    /// References that reserved this lock for a create (`reserve_create`,
+    /// issue #69). While one is held, a renewal round does not drop the
+    /// hold when its lease lapses, so the create's open can still join it.
+    reserved: u32,
     /// The session is set up (the journal handoff applied and, for a new
     /// file session, the caller's freshness check done; see
     /// [`LockManager::ready`]). Other references wait for it, so that
@@ -429,7 +433,36 @@ impl LockManager {
     /// Takes (another reference to) the write lock on `key`, waiting up to
     /// `lock_wait` while another node holds a conflicting lock.
     pub fn acquire(&self, key: &Key) -> Result<(), LockError> {
-        self.inner.acquire(key, true, false, None).map(|_| ())
+        self.inner
+            .acquire(key, true, false, None, false)
+            .map(|_| ())
+    }
+
+    /// [`acquire`](Self::acquire) for the lock a create for writing
+    /// reserves before it is journaled (issue #69). The hold is kept even
+    /// if its lease lapses before the create finishes, and
+    /// [`acquire_created`](Self::acquire_created) can join it then.
+    /// Marks the reference `reserve_create` took on `key` as reserved.
+    pub fn mark_reserved(&self, key: &Key) {
+        if let Some(h) = lock(&self.inner.st).held.get_mut(key) {
+            h.reserved += 1;
+        }
+    }
+
+    /// The create that reserved `key` is done with it: it no longer keeps
+    /// a lapsed hold alive.
+    pub fn unreserve(&self, key: &Key) {
+        let mut st = lock(&self.inner.st);
+        if let Some(h) = st.held.get_mut(key) {
+            h.reserved = h.reserved.saturating_sub(1);
+        }
+    }
+
+    /// [`acquire_file`](Self::acquire_file) for the open of a file this
+    /// node just created (issue #69): joins the reserved hold even if its
+    /// lease lapsed meanwhile, and sets the session up as usual.
+    pub fn acquire_created(&self, key: &Key, file: Option<FileCtx>) -> Result<Acquired, LockError> {
+        self.inner.acquire(key, true, false, file, true)
     }
 
     /// [`acquire`](Self::acquire) for a file that takes part in versioning:
@@ -440,7 +473,7 @@ impl LockManager {
         file: Option<FileCtx>,
         fail_on_held: bool,
     ) -> Result<Acquired, LockError> {
-        self.inner.acquire(key, true, fail_on_held, file)
+        self.inner.acquire(key, true, fail_on_held, file, false)
     }
 
     /// The new session on `key` is set up (its freshness check is done):
@@ -556,13 +589,15 @@ impl LockManager {
     /// rename). Transient conflicts (competing attempts) are still retried
     /// within `lock_wait`.
     pub fn acquire_unless_held(&self, key: &Key) -> Result<(), LockError> {
-        self.inner.acquire(key, true, true, None).map(|_| ())
+        self.inner.acquire(key, true, true, None, false).map(|_| ())
     }
 
     /// Ok if this node holds `key` with a valid lease, re-acquiring it
     /// (without taking a reference) if it lapsed or is not held.
     pub fn ensure(&self, key: &Key) -> Result<(), LockError> {
-        self.inner.acquire(key, false, false, None).map(|_| ())
+        self.inner
+            .acquire(key, false, false, None, false)
+            .map(|_| ())
     }
 
     /// Drops one reference; the last one releases the lock everywhere.
@@ -989,6 +1024,7 @@ impl Inner {
         add_ref: bool,
         fail_on_held: bool,
         mut file: Option<FileCtx>,
+        reserved: bool,
     ) -> Result<Acquired, LockError> {
         let deadline = Instant::now() + self.s.wait();
         let mut st = lock(&self.st);
@@ -1009,9 +1045,12 @@ impl Inner {
                     st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                if h.valid_until > Instant::now() {
+                if h.valid_until > Instant::now() || (reserved && h.reserved > 0) {
                     if add_ref {
                         h.refs += 1;
+                    }
+                    if reserved && file.is_none() {
+                        h.reserved += 1;
                     }
                     let mut new_session = false;
                     if let (None, Some(ctx)) = (h.file, file) {
@@ -1074,6 +1113,7 @@ impl Inner {
                     since: Instant::now(),
                     renewal: None,
                     lapsed_logged: false,
+                    reserved: 0,
                     ready: false,
                 });
                 // Replaces a lapsed lock's ballot (its voters dropped it
@@ -1086,6 +1126,9 @@ impl Inner {
                 h.lapsed_logged = false;
                 if add_ref {
                     h.refs += 1;
+                }
+                if reserved && file.is_none() {
+                    h.reserved += 1;
                 }
                 if h.refs == 0 {
                     // ensure() on a key nobody references: don't keep it.
@@ -1379,6 +1422,21 @@ impl Inner {
                 if st.acquiring.contains(&key) {
                     // A re-acquire is already trying to refresh this
                     // lease: leave the hold and the write session.
+                    continue;
+                }
+                if st.held.get(&key).is_some_and(|h| h.reserved > 0) {
+                    // Reserved for a create that is not finished: keep
+                    // the hold, so its open can join it even though the
+                    // lease lapsed (issue #69). Writes still check the
+                    // lease.
+                    let h = st.held.get_mut(&key).expect("held");
+                    if !h.lapsed_logged {
+                        h.lapsed_logged = true;
+                        log::warn!(
+                            "locks: lease on {key} lapsed (no quorum renewed it); kept while a create reserves it"
+                        );
+                        st.counters.lapsed += 1;
+                    }
                     continue;
                 }
                 let (file, version, already) = {
