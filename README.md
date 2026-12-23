@@ -148,6 +148,11 @@ syncfs --mode daemon --node-id 3 --print-config
 | `lock_wait`          | `lock_wait=10s`               | `--lock-wait`            | `10s` (`0` = fail at once)      |
 | `freshness_timeout`  | `freshness_timeout=30s`       | `--freshness-timeout`    | `30s`                           |
 | `heartbeat_interval` | `heartbeat_interval=1s`       | `--heartbeat-interval`   | `1s`                            |
+| `repl_reconnect_wait` | `repl_reconnect_wait=2s`    | `--repl-reconnect-wait`  | `2s` (10ms..10m)                |
+| `repl_late_version_wait` | `repl_late_version_wait=2s` | `--repl-late-version-wait` | `2s` (0..10m)                |
+| `repl_rpc_timeout`   | `repl_rpc_timeout=10s`        | `--repl-rpc-timeout`     | `10s` (200ms..10m)              |
+| `net_handshake_timeout` | `net_handshake_timeout=5s` | `--net-handshake-timeout` | `5s` (100ms..5m)              |
+| `store_flush_interval` | `store_flush_interval=100ms` | `--store-flush-interval` | `100ms` (1ms..60s)            |
 | `block_size`         | `block_size=64K`              | `--block-size`           | `64KiB`                         |
 | `debug`              | `debug`                       | `-d`, `--debug`          | `false`                         |
 | `allow_other`        | `allow_other`                 | `--allow-other`          | `false`                         |
@@ -259,7 +264,7 @@ the config file with the options in effect.
 |----------|-----------|
 | `log_level`, `lock_wait`, `freshness_timeout` | applied at once |
 | `lock_lease_timeout`, `heartbeat_interval` | applied at once, with a warning: every node relies on them, so change them to the same value on all nodes (and in the config file or fstab, or a restart brings the old value back). Until all agree, a voter refuses lock requests and renewals asking for a longer lease than its own, and nodes with different heartbeats may call each other down. Lowering the lease is safe in any order |
-| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`, `protocol_downgrade_to`, `protocol_unpin`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
+| everything else (`cluster_name`, `node_id`, `mode`, `listen`, `peers`, `backing_dir`, `mountpoint`, `state_dir`, `block_size`, `allow_other`, `allow_root`, `debug`, `foreground`, `max_protocol`, `protocol_downgrade_to`, `protocol_unpin`, `repl_reconnect_wait`, `repl_late_version_wait`, `repl_rpc_timeout`, `net_handshake_timeout`, `store_flush_interval`) | refused: these are the node's identity or fixed when the kernel mount is made (`debug` also turns on the FUSE request log and the foreground; `foreground` is whether the process daemonized). Unmount and mount again to change them |
 
 All or nothing: if any refused setting differs, the daemon logs an error
 naming each one and changes nothing; otherwise it logs every change (`old
