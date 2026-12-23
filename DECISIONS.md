@@ -18,6 +18,34 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-23 14:30: #69: A, keep a create's reserved lock until the create finishes
+
+**Issue:** [#69](https://github.com/oliverclaude/syncfs/issues/69). Status: decided, not yet merged.
+
+**Problem.** A create for writing reserves the write lock before the
+create is journaled. The open after the create joins that hold only while
+its lease is valid. If the lease lapsed in between, the open asked the
+voters again and could fail with EROFS after the create was journaled,
+leaving an empty file.
+
+**Options considered:**
+
+- **A:** keep the reserved hold until the create finishes, so the open
+  can join it even after the lease lapsed. Later writes still check the
+  lease and fail with EROFS while it is lapsed.
+- **B:** renew the lease, or check its remaining time, before journaling,
+  and fail the create cleanly if that fails. It only narrows the window.
+- **C:** undo or remove the journaled create if the open fails.
+- **A+B:** both.
+
+**Chosen by Claude (2026-12-23 14:30):** A, keep the reserved hold until
+the create finishes.
+
+**Narrowed by Claude (2026-12-23 14:53):** only the create's own open
+(`open_created`) may join a reserved hold whose lease lapsed. Normal write
+opens and changes to a file that is not open keep the old rule: they join
+only while the lease is valid, otherwise they ask the voters.
+
 ## 2026-12-23 13:56: #70: make five hard-coded timeouts configurable
 
 **Issue:** [#70](https://github.com/oliverclaude/syncfs/issues/70). Status: decided, not yet merged.

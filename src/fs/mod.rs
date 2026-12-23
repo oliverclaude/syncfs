@@ -112,6 +112,17 @@ pub struct SyncFs<H: WriteHooks = LocalOnly> {
 /// the window in which the index already names the new path (#73). Unset,
 /// this does nothing. The variable is read once, so it has to be set
 /// before the daemon starts.
+/// PROBE #69: while the file named by SYNCFS_TEST_HOLD_CREATED exists, a
+/// create for writing waits after it is journaled and before open_created.
+fn hold69() {
+    let Some(path) = std::env::var_os("SYNCFS_TEST_HOLD_CREATED") else {
+        return;
+    };
+    while std::path::Path::new(&path).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn wait_test_rename() {
     static HOLD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     let hold = HOLD.get_or_init(|| {
@@ -1406,6 +1417,7 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
                 let (inode, attr) = self.do_lookup(&p, name)?;
                 Ok((inode, attr, File::from(fd)))
             });
+            hold69();
             let (inode, attr, file) = match created {
                 Err(e) if e == Errno::EEXIST && flags & libc::O_EXCL == 0 => {
                     // Someone else's file: its write lock is taken anew,

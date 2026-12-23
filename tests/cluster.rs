@@ -4431,3 +4431,74 @@ fn reload_refuses_changes_to_the_timeouts_fixed_at_start() {
     assert_eq!(cfg["repl_reconnect_wait"], "2s", "{cfg:#}");
     assert_eq!(cfg["store_flush_interval"], "100ms", "{cfg:#}");
 }
+
+/// Issue #69: the lease on the lock reserved for a create for writing
+/// lapses after the create is journaled and before `open_created`. The
+/// open then asks the voters again, fails with EROFS, and the empty file
+/// is left. SYNCFS_TEST_HOLD_CREATED holds that window open.
+#[test]
+fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Daemon, Daemon], "2s", &[]);
+    let hold = c.node(1).dir.join("hold-created");
+    c.node(1).stop();
+    c.node(1).env.push((
+        "SYNCFS_TEST_HOLD_CREATED".into(),
+        hold.display().to_string(),
+    ));
+    c.node(1).start();
+    c.converge("node 1 back");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+    let mnt = c.node(1).mnt();
+    let backing = c.node(1).backing();
+    std::fs::write(&hold, b"").unwrap();
+
+    let m = mnt.join("n69");
+    let creator = std::thread::spawn(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&m)
+    });
+    // The create is journaled while it waits at the hold.
+    eventually("create journaled", || {
+        backing
+            .join("n69")
+            .exists()
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("not yet"))
+    });
+    // Lose the quorum, then let the 1 s lease lapse.
+    c.node(2).signal(libc::SIGSTOP);
+    c.node(3).signal(libc::SIGSTOP);
+    std::thread::sleep(LEASE + Duration::from_millis(500));
+    let locks = c.node(1).status("locks").unwrap();
+    eprintln!("locks while held: {}", locks["held"]);
+    std::fs::remove_file(&hold).unwrap();
+    let opened = creator.join().unwrap();
+    let r = opened.as_ref().err().and_then(|e| e.raw_os_error());
+    eprintln!("create for writing returned {r:?}");
+    assert_eq!(
+        r, None,
+        "create should succeed (bug: EROFS after journaling)"
+    );
+    // The lease is still lapsed: the first write must fail with EROFS.
+    use std::io::Write;
+    let mut f = opened.unwrap();
+    let w = errno(f.write_all(b"first\n"));
+    eprintln!("first write while voters stopped: {w:?}");
+    assert_eq!(w, Some(libc::EROFS), "write while the lease is lapsed");
+    c.node(2).signal(libc::SIGCONT);
+    c.node(3).signal(libc::SIGCONT);
+    c.converge("healed");
+    // Once the quorum is back, the lease is taken again and writes work.
+    eventually("write after the heal", || f.write_all(b"after heal\n"));
+    f.sync_all().unwrap();
+    drop(f);
+    std::thread::sleep(LEASE + Duration::from_millis(500));
+    let locks = c.node(1).status("locks").unwrap();
+    eprintln!("locks after close: {}", locks["held"]);
+    assert_eq!(locks["held"], 0, "leaked hold: {locks:#}");
+}
