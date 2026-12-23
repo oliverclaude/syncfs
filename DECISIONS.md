@@ -18,6 +18,30 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #65: A, new soak ignore reason
+
+**Issue:** [#65](https://github.com/oliverclaude/syncfs/issues/65). Status: decided, not yet merged.
+
+**Problem.** Both soak tests (`soak_three_mounts` and
+`soak_five_nodes_with_daemons`) had the `#[ignore]` reason "finds
+divergence under concurrent writes; fixed in the next commits", from
+2026-11-17. The issue also said the #14 entry in this file still said
+"#2 is still open"; that was already fixed in 4e72258 (2026-12-15).
+
+**Options considered:**
+
+- **A:** "long randomized fault run; run explicitly with --ignored (the
+  CI soak job does)". Factual, and does not depend on which bugs are
+  open.
+- **B:** "run by the soak workflow on pushes to main and nightly (#14)".
+  Rejected: accurate today, but goes stale if the workflow changes, for
+  example when it moves to pull requests.
+- **C:** "soak not reliable yet; run with --ignored". Rejected: ties the
+  text to open bugs again, which is how the old text went stale.
+
+**Chosen by Claude:** A, the same text on both tests. The tests stay
+ignored; only the reason text changes.
+
 ## 2026-12-23 16:52: #89: A, chosen by Claude, 2026-12-23 16:52
 
 **Issue:** [#89](https://github.com/oliverclaude/syncfs/issues/89). Status: decided, not yet merged.
