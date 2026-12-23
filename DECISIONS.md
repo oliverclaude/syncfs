@@ -18,6 +18,29 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-23 16:13: #66: A, shutdown deadline after the first stop signal
+
+**Issue:** [#66](https://github.com/oliverclaude/syncfs/issues/66). Status: decided, not yet merged.
+
+**Problem.** After SIGINT or SIGTERM, a mount that is still busy (open
+files, a working directory, held directory descriptors) keeps its daemon
+running: as root the first signal fails with EBUSY, and after a lazy
+detach the kernel keeps the FUSE connection until the last user is gone.
+The daemon waited without a limit.
+
+**Options considered:**
+
+- **A:** a shutdown deadline. If the daemon has not exited N seconds
+  after the first stop signal, it logs a warning and exits.
+- **B:** after a lazy detach, abort the daemon's own FUSE connection.
+- **C:** keep lazy-unmount semantics and fix the test harnesses.
+- **D:** stop replication and other threads at the first stop signal
+  (does not end the FUSE session by itself).
+
+**Chosen by Claude (2026-12-23 16:13):** A, a shutdown deadline.
+N = 10 s fixed (bot default, Claude did not choose). No abort and no new
+setting.
+
 ## 2026-12-23 14:30: #69: A, keep a create's reserved lock until the create finishes
 
 **Issue:** [#69](https://github.com/oliverclaude/syncfs/issues/69). Status: decided, not yet merged.

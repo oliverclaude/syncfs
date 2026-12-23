@@ -651,6 +651,13 @@ fn fusermount_lazy(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// How long after the first SIGINT or SIGTERM a mount daemon may keep
+/// running because its mount is still busy, before it exits anyway
+/// (issue #66).
+const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the shutdown deadline waits for the cluster to stop.
+const SHUTDOWN_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Runs the session until unmounted; SIGINT and SIGTERM unmount cleanly,
 /// SIGHUP reloads the configuration.
 fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
@@ -680,6 +687,14 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
     let unmounting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&unmounting);
     let mp = mountpoint.clone();
+    // The cluster services, stopped once the session has ended, or by the
+    // shutdown deadline if the session does not end (issue #66). Whoever
+    // takes it first stops it.
+    let cluster = std::sync::Arc::new(std::sync::Mutex::new(cluster));
+    let deadline_cluster = std::sync::Arc::clone(&cluster);
+    // Set once the session has ended: the deadline then does nothing.
+    let deadline_armed = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let arm = std::sync::Arc::clone(&deadline_armed);
     std::thread::spawn(move || {
         // The first signal unmounts; if the mount is busy, it keeps serving
         // and a later signal detaches it lazily (it then goes away when the
@@ -692,6 +707,39 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
             true
         });
         for (i, sig) in stops.enumerate() {
+            if i == 0 {
+                // Shutdown deadline (issue #66): a busy mount stays
+                // served, lazily detached or not, until its last user is
+                // gone. If the session has not ended by then, stop the
+                // cluster and exit anyway.
+                let armed = std::sync::Arc::clone(&arm);
+                let cluster = std::sync::Arc::clone(&deadline_cluster);
+                std::thread::spawn(move || {
+                    std::thread::sleep(SHUTDOWN_DEADLINE);
+                    // Held until the exit, so the session cannot end and
+                    // start its own stop meanwhile.
+                    let ended = armed.lock().unwrap_or_else(|e| e.into_inner());
+                    if *ended {
+                        return;
+                    }
+                    log::warn!(
+                        "still running {} s after the first stop signal: exiting with the mount still busy; processes still using the mount will get I/O errors",
+                        SHUTDOWN_DEADLINE.as_secs()
+                    );
+                    let taken = cluster.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(c) = taken {
+                        // Stopping may itself wait (a replication thread
+                        // busy with the mount): exit after a few seconds.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            c.stop();
+                            let _ = tx.send(());
+                        });
+                        let _ = rx.recv_timeout(SHUTDOWN_STOP_LIMIT);
+                    }
+                    std::process::exit(0);
+                });
+            }
             if !fuse_connection_is_live(&fuse_fd_signals) {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
@@ -729,6 +777,7 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
     // The connection has ended and its number may soon name another
     // mount: the watchdog must not abort it any more.
     drop(watchdog);
+    *deadline_armed.lock().unwrap_or_else(|e| e.into_inner()) = true;
     let res = match session_res {
         // After a lazy detach some kernels abort the connection when the
         // last file is closed instead of ending it: that is the unmount.
@@ -741,6 +790,7 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
         Ok(r) => r.context("serving filesystem"),
         Err(_) => bail!("FUSE session thread panicked"),
     };
+    let cluster = cluster.lock().unwrap_or_else(|e| e.into_inner()).take();
     match cluster {
         Some(c) => c.stop(),
         None => {
