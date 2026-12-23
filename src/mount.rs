@@ -631,13 +631,31 @@ fn fuse_connection_is_live(fd: impl AsFd) -> bool {
     }
 }
 
+/// Whether `p` is a mount point in this process's mount namespace.
+fn is_mountpoint(p: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|l| l.split(' ').nth(4).map(Path::new) == Some(p)))
+}
+
+/// Detaches `p` lazily, as the second stop signal does: `umount2` with
+/// `MNT_DETACH` for a root mount, fusermount3 otherwise. Does nothing if
+/// `p` is already detached.
+fn detach_lazily(p: &Path, direct: bool) -> std::io::Result<()> {
+    if !is_mountpoint(p)? {
+        return Ok(());
+    }
+    if direct {
+        umount(p, libc::MNT_DETACH)
+    } else {
+        fusermount_lazy(p)
+    }
+}
+
 /// A lazy unmount for a non-root mount, through fusermount3.
 fn fusermount_lazy(p: &Path) -> std::io::Result<()> {
     // fuser's unmount may have detached it already.
-    let mounted = std::fs::read_to_string("/proc/self/mountinfo")?
-        .lines()
-        .any(|l| l.split(' ').nth(4).map(Path::new) == Some(p));
-    if !mounted {
+    if !is_mountpoint(p)? {
         return Ok(());
     }
     let st = std::process::Command::new("fusermount3")
@@ -714,6 +732,8 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
                 // cluster and exit anyway.
                 let armed = std::sync::Arc::clone(&arm);
                 let cluster = std::sync::Arc::clone(&deadline_cluster);
+                let mp = mp.clone();
+                let direct = direct.is_some();
                 std::thread::spawn(move || {
                     std::thread::sleep(SHUTDOWN_DEADLINE);
                     // Held until the exit, so the session cannot end and
@@ -726,6 +746,26 @@ fn serve(served: Served, mut signals: Signals) -> anyhow::Result<()> {
                         "still running {} s after the first stop signal: exiting with the mount still busy; processes still using the mount will get I/O errors",
                         SHUTDOWN_DEADLINE.as_secs()
                     );
+                    // Issue #89: don't leave a disconnected mount point
+                    // behind. Same lazy detach as the second signal.
+                    match is_mountpoint(&mp) {
+                        Ok(false) => {
+                            log::info!("shutdown deadline: {} is already detached", mp.display())
+                        }
+                        Ok(true) => match detach_lazily(&mp, direct) {
+                            Ok(()) => {
+                                log::info!("shutdown deadline: detached {} lazily", mp.display())
+                            }
+                            Err(e) => log::warn!(
+                                "shutdown deadline: lazy detach of {} failed: {e}",
+                                mp.display()
+                            ),
+                        },
+                        Err(e) => log::warn!(
+                            "shutdown deadline: cannot tell whether {} is still mounted: {e}",
+                            mp.display()
+                        ),
+                    }
                     let taken = cluster.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some(c) = taken {
                         // Stopping may itself wait (a replication thread
