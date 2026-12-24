@@ -71,10 +71,16 @@ fn conflict_dir_id(id: FileId, version: Version) -> FileId {
 }
 
 impl Repl {
-    /// Where `id` lives locally: its indexed path, or `hint` if that path
-    /// is not taken by another file.
+    /// Where `id` lives locally: `hint` if it still names `id` (a file
+    /// with several hard links has several names, issue #58), else its
+    /// indexed path, or `hint` if that path is not taken by another file.
     fn local_path(&self, id: Option<FileId>, hint: &[u8]) -> Option<Vec<u8>> {
         let st = self.state();
+        if let Some(i) = id {
+            if st.index.get(hint) == Some(i) {
+                return Some(hint.to_vec());
+            }
+        }
         if let Some(p) = id.and_then(|i| st.index.path_of(&i)) {
             return Some(p.to_vec());
         }
@@ -629,7 +635,17 @@ impl Repl {
                 if src.as_slice() == to.as_slice() {
                     return Ok(false);
                 }
-                if src.as_slice() == from.as_slice() {
+                if src.as_slice() == from.as_slice()
+                    && self
+                        .state()
+                        .index
+                        .rec(id)
+                        .is_none_or(|r| r.paths.len() <= 1)
+                {
+                    // Won here. Only when `from` is the file's only name
+                    // (issue #58, sideline option 2): with other links,
+                    // move `from` to `to`, as the node that made the
+                    // sideline did.
                     return Ok(false);
                 }
                 if self.state().index.get(to).is_some_and(|d| d != *id) {
