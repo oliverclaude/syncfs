@@ -471,7 +471,8 @@ is the first that is negotiated). Protocol 8 adds a version and, for a
 directory, its mode and owner to `Xattr` journal entries, and a
 directory's set of extended attributes to `Attr` entries (issue #54); on a
 connection running 7 both go in their protocol 7 shape (without these).
-A new node does not apply an `Xattr` entry that has no version (issue #59). Journal records written
+A new node does not apply an `Xattr` entry that has no version (issue #59).
+Journal records written
 before these fields existed are read without them and written again in
 the new layout. Until the cluster's target is 8, xattr changes
 fail with `ENOTSUP`. The cluster runs at one target
