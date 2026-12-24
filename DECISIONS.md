@@ -18,6 +18,53 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #62: A, a bad SYNCFS_SOAK_* value fails the soak run
+
+**Issue:** [#62](https://github.com/oliverclaude/syncfs/issues/62). Status: decided, not yet merged.
+
+**Problem.** A mistyped `SYNCFS_SOAK_SEED`, `SYNCFS_SOAK_SECS`,
+`SYNCFS_SOAK_WORKERS` or `SYNCFS_SOAK_PATHS` was silently ignored and
+the run fell back to the default. An unknown name in
+`SYNCFS_SOAK_FAULTS` or `SYNCFS_SOAK_OPS` was silently ignored; if no
+fault name matched, the run injected no faults and passed without
+testing any.
+
+**Chosen by Claude:**
+
+- **Behavior A:** any bad value fails the run with a clear message,
+  before the cluster starts. The message names the variable, the value
+  and what is accepted.
+- **Scope:** all six settings, `SYNCFS_SOAK_SEED`, `SECS`, `FAULTS`,
+  `WORKERS`, `PATHS` and `OPS`.
+
+**Rejected:**
+
+- **B:** warn about a bad value and carry on with the default.
+  Rejected: the run still goes ahead and can pass without testing what
+  was asked for.
+- **C:** fail only on the settings named in the issue (`SEED`, `SECS`,
+  `FAULTS`). Rejected: the same silent fallback exists in `WORKERS`,
+  `PATHS` and `OPS`.
+
+**Bot defaults implied by A** (Claude did not choose these separately):
+
+- An unknown name in `FAULTS` or `OPS` fails the run.
+- `none` is allowed only on its own in `FAULTS`. `none` is not a known
+  op, so in `OPS` it fails like any unknown name.
+- Case handling is unchanged: `FAULTS` is case-sensitive and `OPS` is
+  case-insensitive. The messages list the names in lower case.
+- An empty value, or an empty item in a list, is a bad value. An unset
+  variable still gives the default.
+- `SECS=0` (the run does nothing for 0 s, then checks and passes),
+  `WORKERS=0` (no worker does any operation) and `PATHS=0` (no paths,
+  so a worker panics later when it picks one) are rejected: each must
+  be at least 1.
+- `SYNCFS_SOAK_KEEP` is unchanged.
+
+Implemented as small pure functions in `tests/soak.rs` that take the
+value as `Option<&str>` and return `Result`, checked at the start of the
+run before the cluster starts.
+
 ## 2026-12-24: #63: A, keep the soak temp dir when the soak panics
 
 **Issue:** [#63](https://github.com/oliverclaude/syncfs/issues/63). Status: decided, not yet merged.
