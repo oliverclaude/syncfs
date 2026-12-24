@@ -18,6 +18,33 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #95: A, stop the harness background threads before the test's placement pass
+
+**Issue:** [#95](https://github.com/oliverclaude/syncfs/issues/95). Status: decided, not yet merged.
+
+**Problem.** `placement_leaves_unknown_and_equal_versions_alone` failed
+once in CI with `(deferred, waiting)` = (1, 2) instead of (0, 3). The
+harness's background placement loop can be looking at one of the pairs
+at the same moment as the test's own pass. `place_one` then cannot mark
+the pair as being written and counts it as deferred, before it gets to
+the unknown or equal version check that would count it as waiting.
+
+**Options considered:**
+
+- **A:** stop the harness's background threads before the test's own
+  placement pass. Test-only change.
+- **B:** repeat the pass until no pair is deferred, with a time limit,
+  then check the counts. Rejected: still relies on timing, and weakens
+  the check if a pair is deferred for a real reason.
+- **C:** make placement passes take turns in the product, so a pass
+  waits instead of seeing another pass's hold. Rejected: a product
+  behavior change for a test problem.
+
+**Chosen by Claude:** A, 2026-12-24. Implemented as the test helper
+`stop_background`, which stops and joins the harness's replication
+threads and then lets replication run on, so a pass still does its
+work. Used in the four placement tests that check pass counts.
+
 ## 2026-12-24: #62: A, a bad SYNCFS_SOAK_* value fails the soak run
 
 **Issue:** [#62](https://github.com/oliverclaude/syncfs/issues/62). Status: decided, not yet merged.
