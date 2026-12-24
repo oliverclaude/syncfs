@@ -470,8 +470,8 @@ Each build speaks a range of protocol versions (today 7 to 8; protocol 8
 is the first that is negotiated). Protocol 8 adds a version and, for a
 directory, its mode and owner to `Xattr` journal entries, and a
 directory's set of extended attributes to `Attr` entries (issue #54); on a
-connection running 7 both go in their protocol 7 shape (without these,
-applied as before). Journal records written
+connection running 7 both go in their protocol 7 shape (without these).
+A new node does not apply an `Xattr` entry that has no version (issue #59). Journal records written
 before these fields existed are read without them and written again in
 the new layout. Until the cluster's target is 8, xattr changes
 fail with `ENOTSUP`. The cluster runs at one target
@@ -667,6 +667,8 @@ Consequences of path keys, by design:
   every other node's writes for the duration.
 - Hard links are locked per path: two nodes writing the same inode through
   different names are not serialized. This is a known limitation.
+- During a rolling upgrade, xattr changes made on old (protocol-7) nodes
+  are not replicated to new nodes (issue #59).
 
 ### Errors
 
