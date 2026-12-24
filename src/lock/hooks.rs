@@ -734,9 +734,9 @@ mod tests {
     fn start() -> Harness {
         let state = tempfile::tempdir().unwrap();
         let backing = tempfile::tempdir().unwrap();
-        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = sock.local_addr().unwrap().port();
-        drop(sock);
+        // Single node: its only peer is itself, so the network never
+        // binds a listen port (#97). The config still needs a valid one.
+        let port = 1;
         let cfg = cfg(port, state.path());
         let store = Store::open(state.path()).unwrap();
         let flusher = Flusher::new(Arc::new(store));
@@ -871,11 +871,13 @@ mod tests {
         use crate::fs::inode::Inode;
         use fuser::FileType;
 
-        let ports: Vec<u16> = (0..3)
-            .map(|_| {
-                let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                s.local_addr().unwrap().port()
-            })
+        // Kept bound until each node listens on it (#97).
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| crate::net::membership::test_listener())
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(crate::net::membership::test_port)
             .collect();
         let peers = |port_of: &[u16]| -> Vec<Peer> {
             port_of
@@ -914,7 +916,11 @@ mod tests {
                 .config
             })
             .collect();
-        let nets: Vec<Network> = cfgs.iter().map(|c| Network::start(c).unwrap()).collect();
+        let nets: Vec<Network> = cfgs
+            .iter()
+            .zip(listeners)
+            .map(|(c, l)| crate::net::membership::start_on(c, l))
+            .collect();
         let managers: Vec<LockManager> = cfgs
             .iter()
             .zip(&nets)

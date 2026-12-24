@@ -1284,9 +1284,9 @@ mod tests {
     fn start() -> Harness {
         let state = tempfile::tempdir().unwrap();
         let backing = tempfile::tempdir().unwrap();
-        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = sock.local_addr().unwrap().port();
-        drop(sock);
+        // Single node: its only peer is itself, so the network never
+        // binds a listen port (#97). The config still needs a valid one.
+        let port = 1;
         let cfg = cfg(port, state.path());
         let store = Store::open(state.path()).unwrap();
         let flusher = Flusher::new(Arc::new(store));
@@ -2898,9 +2898,9 @@ mod tests {
         for (wait, decides_at_once) in [("0s", true), ("2s", false)] {
             let state = tempfile::tempdir().unwrap();
             let backing = tempfile::tempdir().unwrap();
-            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = sock.local_addr().unwrap().port();
-            drop(sock);
+            // Single node: its only peer is itself, so the network never
+            // binds a listen port (#97). The config still needs a valid one.
+            let port = 1;
             let mut cfg = cfg(port, state.path());
             cfg.repl_late_version_wait = wait.parse().unwrap();
             let store = Store::open(state.path()).unwrap();
