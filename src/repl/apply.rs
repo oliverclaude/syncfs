@@ -3006,4 +3006,52 @@ mod tests {
         assert_eq!(get("f"), vec![(b"user.old".to_vec(), b"3".to_vec())]);
         assert_eq!(get("d"), vec![(b"user.old".to_vec(), b"4".to_vec())]);
     }
+
+    /// Issue #58: a peer's rename of one hard link (h -> h2 of the
+    /// file also named a) must move h, not the file's other link.
+    #[test]
+    fn rename_of_one_hard_link_moves_that_link() {
+        let h = start();
+        let id = FileId([0x58; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"one\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Rename {
+                id: Some(id),
+                from: b"h".to_vec(),
+                to: b"h2".to_vec(),
+                flags: 0,
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        let mut names: Vec<String> = std::fs::read_dir(b)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".syncfs")
+            .collect();
+        names.sort();
+        let indexed: Vec<Vec<u8>> = [b"a".as_slice(), b"h", b"h2"]
+            .iter()
+            .filter(|p| h.repl.state().index.get(p) == Some(id))
+            .map(|p| p.to_vec())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["a".to_string(), "h2".to_string()],
+            "backing names"
+        );
+        assert_eq!(
+            indexed,
+            vec![b"a".to_vec(), b"h2".to_vec()],
+            "indexed names"
+        );
+    }
 }
