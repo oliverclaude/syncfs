@@ -42,7 +42,10 @@ testing any.
 - **B:** warn about a bad value and carry on with the default.
   Rejected: the run still goes ahead and can pass without testing what
   was asked for.
-- **C:** fail only on the settings named in the issue (`SEED`, `SECS`,
+- **C:** fail on a bad value, but treat an empty value as unset (use
+  the default). Rejected: an accidentally empty `FAULTS` would quietly
+  change which faults run.
+- **Scope, only the three settings named in the issue** (`SEED`, `SECS`,
   `FAULTS`). Rejected: the same silent fallback exists in `WORKERS`,
   `PATHS` and `OPS`.
 
