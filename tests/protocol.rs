@@ -88,7 +88,9 @@ fn the_fake_9_framing_differs_from_7() {
 }
 
 fn members(n: usize) -> Vec<(NodeId, u16)> {
-    let ports = common::listen_ports(n);
+    let listeners = common::listen_ports(n);
+    let ports = common::ports_of(&listeners);
+    common::hold(listeners);
     (1..=n as NodeId).zip(ports).collect()
 }
 
@@ -102,7 +104,7 @@ fn start(cfg: &Config, own: Range, target: u16, flusher: Option<Arc<Flusher>>) -
     fake_9();
     let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
     let agreement = Arc::new(Mutex::new(Agreement::new(cfg.node_id, &ids, own, target)));
-    Network::start_with(cfg, 0, Some(ProtocolStore { agreement, flusher })).unwrap()
+    common::start_network_with(cfg, 0, Some(ProtocolStore { agreement, flusher })).unwrap()
 }
 
 fn handshake_of(net: &Network, peer: NodeId) -> Option<&'static str> {
@@ -152,8 +154,8 @@ fn plain_hello(node_id: NodeId) -> Hello {
 #[test]
 fn new_nodes_use_the_extended_handshake() {
     let m = members(2);
-    let a = Network::start(&config(1, &m, m[0].1)).unwrap();
-    let b = Network::start(&config(2, &m, m[1].1)).unwrap();
+    let a = common::start_network(&config(1, &m, m[0].1)).unwrap();
+    let b = common::start_network(&config(2, &m, m[1].1)).unwrap();
     assert!(a.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Up)));
     assert!(b.wait_until(WAIT, |s| s.state_of(1) == Some(PeerState::Up)));
     assert_eq!(handshake_of(&a, 2), Some("extended"));
@@ -175,7 +177,7 @@ fn new_nodes_use_the_extended_handshake() {
 #[test]
 fn a_plain_7_dialer_is_accepted_with_the_plain_handshake() {
     let m = members(2);
-    let node2 = Network::start(&config(2, &m, m[1].1)).unwrap();
+    let node2 = common::start_network(&config(2, &m, m[1].1)).unwrap();
     let mut s = TcpStream::connect(("127.0.0.1", m[1].1)).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     s.write_all(&preamble(PLAIN_PREAMBLE)).unwrap();
@@ -234,10 +236,10 @@ fn plain_7_acceptor(listener: TcpListener, attempts: Arc<Mutex<Vec<u16>>>) {
 #[test]
 fn a_new_dialer_falls_back_to_the_plain_handshake_for_a_plain_7_acceptor() {
     let m = members(2);
-    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let listener = common::take_listener(m[1].1);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     plain_7_acceptor(listener, Arc::clone(&attempts));
-    let node1 = Network::start(&config(1, &m, m[0].1)).unwrap();
+    let node1 = common::start_network(&config(1, &m, m[0].1)).unwrap();
     assert!(node1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Up)));
     assert_eq!(handshake_of(&node1, 2), Some("plain"));
     let seen = attempts.lock().unwrap().clone();
@@ -276,7 +278,7 @@ fn a_plain_7_dialer_is_turned_away_once_the_target_is_past_7() {
 #[test]
 fn a_node_past_7_does_not_fall_back_to_a_plain_7_acceptor() {
     let m = members(2);
-    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let listener = common::take_listener(m[1].1);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     plain_7_acceptor(listener, Arc::clone(&attempts));
     let node1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
@@ -317,7 +319,7 @@ fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
             // Pretend this build speaks 7..=9.
             *a.lock().unwrap() = Agreement::new(m[i].0, &ids, range(7, 9, 7), 7);
             flushers.push(Arc::clone(&f));
-            Network::start_with(
+            common::start_network_with(
                 &config(m[i].0, &m, m[i].1),
                 0,
                 Some(ProtocolStore {
@@ -485,7 +487,7 @@ fn the_reject_names_the_dialers_target() {
 #[test]
 fn a_dialer_refuses_an_acceptor_that_answers_below_its_target() {
     let m = members(2);
-    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let listener = common::take_listener(m[1].1);
     let n1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
     let _raw = RawLane::accept(&listener, range(7, 7, 7), Arc::new(AtomicU16::new(7)));
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
@@ -773,7 +775,7 @@ fn raw_pair() -> (Network, TcpListener, Arc<AtomicU16>, RawLane, RawLane) {
 /// Like [`raw_pair`], with the raw peer advertising `active` as its target.
 fn raw_pair_at(active: u16) -> (Network, TcpListener, Arc<AtomicU16>, RawLane, RawLane) {
     let m = members(3);
-    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let listener = common::take_listener(m[1].1);
     let mut c1 = config(1, &m, m[0].1);
     c1.mode = Mode::Mount;
     c1.heartbeat_interval = "200ms".parse().unwrap();
@@ -1065,7 +1067,7 @@ fn start_pinned(cfg: &Config, own: Range, target: u16, pin: u16) -> Network {
     let mut a = Agreement::new(cfg.node_id, &ids, own, target);
     a.restore_pin(pin);
     let agreement = Arc::new(Mutex::new(a));
-    Network::start_with(
+    common::start_network_with(
         cfg,
         0,
         Some(ProtocolStore {
@@ -1348,7 +1350,7 @@ fn a_protocol_7_peer_gets_and_sends_the_old_attr_and_xattr_shapes() {
     use old7::*;
     use syncfs::net::wire::{Attrs, Entry, FileId, Version};
     let m = members(3);
-    let listener = TcpListener::bind(("127.0.0.1", m[1].1)).unwrap();
+    let listener = common::take_listener(m[1].1);
     let mut c1 = config(1, &m, m[0].1);
     c1.mode = Mode::Mount;
     c1.heartbeat_interval = "200ms".parse().unwrap();
@@ -1492,4 +1494,24 @@ fn a_protocol_7_peer_gets_and_sends_the_old_attr_and_xattr_shapes() {
     stop.store(true, Ordering::SeqCst);
     n1.shutdown();
     let _ = hbt.join();
+}
+
+/// #61: another listener tries to take each node's port before the node
+/// starts, where the old helper had already released it. The ports stay
+/// held by the listeners `members` picked, so the attempt fails and the
+/// nodes start.
+#[test]
+fn nodes_start_even_if_another_listener_tries_the_port_first() {
+    let m = members(2);
+    for &(_, port) in &m {
+        let taken = TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            taken.is_err(),
+            "port {port} was free before the node started (#61)"
+        );
+    }
+    let a = common::start_network(&config(1, &m, m[0].1));
+    let b = common::start_network(&config(2, &m, m[1].1));
+    assert!(a.is_ok(), "node 1: {:?}", a.err());
+    assert!(b.is_ok(), "node 2: {:?}", b.err());
 }

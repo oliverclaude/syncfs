@@ -49,14 +49,16 @@ struct Node {
 }
 
 fn start(cfg: &Config) -> Node {
-    let net = Network::start(cfg).unwrap();
+    let net = common::start_network(cfg).unwrap();
     let locks = LockManager::start(Settings::from_config(cfg), net.clone());
     Node { net, locks }
 }
 
 /// Nodes 1..=n, started together, connected.
 fn fresh_cluster(n: usize, lock_wait: &str) -> (Vec<Node>, Vec<Config>) {
-    let ports = common::listen_ports(n);
+    let listeners = common::listen_ports(n);
+    let ports = common::ports_of(&listeners);
+    common::hold(listeners);
     let members: Vec<(NodeId, u16)> = (1..=n as NodeId).zip(ports.iter().copied()).collect();
     let cfgs: Vec<Config> = members
         .iter()

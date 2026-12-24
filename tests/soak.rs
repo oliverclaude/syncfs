@@ -54,6 +54,9 @@ use common::{is_mounted, BIN};
 /// killed or timed-out harness must not leave nodes behind). The parent
 /// death signal fires when the spawning *thread* exits, so every node is
 /// spawned by one thread that lives as long as the process.
+/// Listener fd to hand to the node being spawned (#61).
+static SOAK_LISTEN_FD: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
 fn spawn_tied(cmd: Command) -> std::io::Result<Child> {
     type Req = (Command, std::sync::mpsc::Sender<std::io::Result<Child>>);
     static SPAWNER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Req>>> =
@@ -69,7 +72,7 @@ fn spawn_tied(cmd: Command) -> std::io::Result<Child> {
                         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                             return Err(std::io::Error::last_os_error());
                         }
-                        Ok(())
+                        common::let_listen_fd_through(*SOAK_LISTEN_FD.lock().unwrap())
                     });
                 }
                 let _ = reply.send(cmd.spawn());
@@ -330,6 +333,8 @@ struct Node {
     child: Option<Child>,
     root: Root,
     paused: bool,
+    /// Held until the first start, which hands it to the node (#61).
+    listener: Option<TcpListener>,
 }
 
 const HEARTBEAT: &str = "100ms";
@@ -372,8 +377,15 @@ impl Node {
             .env("SYNCFS_TEST_LOCK_LOG", self.dir.join("locks.log"))
             .stdin(Stdio::null())
             .stderr(log);
+        if let Some(l) = &self.listener {
+            use std::os::fd::AsRawFd;
+            common::pass_listener(&mut cmd, l);
+            *SOAK_LISTEN_FD.lock().unwrap() = Some(l.as_raw_fd());
+        }
         let child = spawn_tied(cmd).unwrap();
         self.child = Some(child);
+        // The node has the listener now; a restart binds the port itself.
+        self.listener = None;
         let t = Instant::now();
         loop {
             if let Some(st) = self.child.as_mut().unwrap().try_wait().unwrap() {
@@ -812,10 +824,11 @@ impl Soak {
             .prefix("syncfs-soak-")
             .tempdir()
             .unwrap();
-        let listen = common::listen_ports(kinds.len());
+        let listeners = common::listen_ports(kinds.len());
+        let listen = common::ports_of(&listeners);
         let proxy = Proxy::start(&listen);
         let n = kinds.len() as u16;
-        let nodes = kinds
+        let nodes: Vec<Node> = kinds
             .iter()
             .enumerate()
             .map(|(i, &kind)| {
@@ -866,9 +879,14 @@ impl Soak {
                     child: None,
                     root: Arc::new(RwLock::new(None)),
                     paused: false,
+                    listener: None,
                 }
             })
             .collect();
+        let mut nodes = nodes;
+        for (n, l) in nodes.iter_mut().zip(listeners) {
+            n.listener = Some(l);
+        }
         Soak {
             nodes,
             proxy,

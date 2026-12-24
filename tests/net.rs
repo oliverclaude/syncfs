@@ -15,7 +15,10 @@ use syncfs::net::{Network, PeerState, Snapshot};
 const WAIT: Duration = Duration::from_secs(10);
 
 fn free_ports(n: usize) -> Vec<u16> {
-    common::listen_ports(n)
+    let listeners = common::listen_ports(n);
+    let ports = common::ports_of(&listeners);
+    common::hold(listeners);
+    ports
 }
 
 fn config(id: NodeId, ports: &[(NodeId, u16)], listen: u16, cluster: &str) -> Config {
@@ -63,7 +66,10 @@ fn all_up(n: usize) -> impl Fn(&Snapshot) -> bool {
 #[test]
 fn three_nodes_converge_leave_and_rejoin() {
     let cfgs = cluster(3);
-    let nets: Vec<Network> = cfgs.iter().map(|c| Network::start(c).unwrap()).collect();
+    let nets: Vec<Network> = cfgs
+        .iter()
+        .map(|c| common::start_network(c).unwrap())
+        .collect();
     for n in &nets {
         assert!(n.wait_until(WAIT, all_up(3)), "{:#?}", n.snapshot());
     }
@@ -89,7 +95,7 @@ fn three_nodes_converge_leave_and_rejoin() {
     );
 
     // Node 2 comes back as a new process (new incarnation) on the same port.
-    let back = Network::start(&cfgs[1]).unwrap();
+    let back = common::start_network(&cfgs[1]).unwrap();
     for n in [&nets[0], &nets[2], &back] {
         assert!(n.wait_until(WAIT, all_up(3)), "{:#?}", n.snapshot());
     }
@@ -109,7 +115,7 @@ fn three_nodes_converge_leave_and_rejoin() {
 fn standalone_node_has_quorum_without_network() {
     let mut c = cluster(1).remove(0);
     c.peers.clear();
-    let n = Network::start(&c).unwrap();
+    let n = common::start_network(&c).unwrap();
     assert!(n.listen_addr().is_none());
     let s = n.snapshot();
     assert_eq!((s.cluster_size, s.quorum, s.reachable), (1, 1, 1));
@@ -120,8 +126,8 @@ fn standalone_node_has_quorum_without_network() {
 fn mismatched_cluster_name_is_rejected() {
     let ports = free_ports(2);
     let members = [(1, ports[0]), (2, ports[1])];
-    let a = Network::start(&config(1, &members, ports[0], "alpha")).unwrap();
-    let b = Network::start(&config(2, &members, ports[1], "beta")).unwrap();
+    let a = common::start_network(&config(1, &members, ports[0], "alpha")).unwrap();
+    let b = common::start_network(&config(2, &members, ports[1], "beta")).unwrap();
     assert!(a.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let p = a.snapshot().peers[1].clone();
     let err = p.last_error.unwrap();
@@ -136,8 +142,8 @@ fn mismatched_cluster_name_is_rejected() {
 fn mismatched_membership_is_accepted_with_a_warning() {
     let ports = free_ports(3);
     let three = [(1, ports[0]), (2, ports[1]), (3, ports[2])];
-    let a = Network::start(&config(1, &three[..2], ports[0], "c")).unwrap();
-    let b = Network::start(&config(2, &three, ports[1], "c")).unwrap();
+    let a = common::start_network(&config(1, &three[..2], ports[0], "c")).unwrap();
+    let b = common::start_network(&config(2, &three, ports[1], "c")).unwrap();
     assert!(a.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Up)));
     assert!(b.wait_until(WAIT, |s| s.state_of(1) == Some(PeerState::Up)));
     // Both sides see the difference: the dialer from Welcome, the
@@ -167,8 +173,8 @@ fn wrong_node_at_address_is_rejected() {
     let ports = free_ports(3);
     let n1 = [(1, ports[0]), (2, ports[1]), (3, ports[2])];
     let n3 = [(1, ports[0]), (2, ports[2]), (3, ports[1])];
-    let a = Network::start(&config(1, &n1, ports[0], "c")).unwrap();
-    let c = Network::start(&config(3, &n3, ports[1], "c")).unwrap();
+    let a = common::start_network(&config(1, &n1, ports[0], "c")).unwrap();
+    let c = common::start_network(&config(3, &n3, ports[1], "c")).unwrap();
     assert!(a.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = a.snapshot().peers[1].last_error.clone().unwrap();
     assert!(
@@ -237,7 +243,7 @@ fn hello(node_id: NodeId) -> Hello {
 fn handshake_rejection_cases() {
     let cfgs = cluster(3);
     let port = cfgs[1].listen.port();
-    let node2 = Network::start(&cfgs[1]).unwrap();
+    let node2 = common::start_network(&cfgs[1]).unwrap();
 
     let reject = |h: Hello| match Raw::connect(port).hello(h) {
         Message::Reject(r) => r.reason,
@@ -325,7 +331,10 @@ fn full_mesh(n: usize) {
     raise_nofile();
     let cfgs = cluster(n);
     let t = Instant::now();
-    let nets: Vec<Network> = cfgs.iter().map(|c| Network::start(c).unwrap()).collect();
+    let nets: Vec<Network> = cfgs
+        .iter()
+        .map(|c| common::start_network(c).unwrap())
+        .collect();
     for net in &nets {
         assert!(
             net.wait_until(Duration::from_secs(60), all_up(n)),
@@ -359,7 +368,10 @@ fn data_nodes_open_a_bulk_lane() {
     let mut cfgs = cluster(3);
     cfgs[0].mode = Mode::Mount;
     cfgs[1].mode = Mode::Mount;
-    let nets: Vec<Network> = cfgs.iter().map(|c| Network::start(c).unwrap()).collect();
+    let nets: Vec<Network> = cfgs
+        .iter()
+        .map(|c| common::start_network(c).unwrap())
+        .collect();
     let lane = |n: &Network, peer: NodeId| {
         n.snapshot()
             .peers
@@ -420,7 +432,7 @@ fn handshake_timeout_setting_closes_a_silent_connection() {
     let mut cfgs = cluster(3);
     cfgs[1].net_handshake_timeout = "1s".parse().unwrap();
     let port = cfgs[1].listen.port();
-    let _node2 = Network::start(&cfgs[1]).unwrap();
+    let _node2 = common::start_network(&cfgs[1]).unwrap();
     let mut r = Raw::connect(port);
     let t = Instant::now();
     r.0.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
