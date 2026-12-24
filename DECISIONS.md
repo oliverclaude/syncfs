@@ -18,6 +18,46 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #59: B, new nodes ignore xattr entries that have no version
+
+**Issue:** [#59](https://github.com/oliverclaude/syncfs/issues/59). Status: decided, not yet merged.
+
+**Problem.** Nodes on an older build (protocol 7 only) do not refuse
+xattr changes while the cluster is at protocol 7. Their xattr entries
+carry no version, and new nodes applied them without checks, so the
+#54 late-xattr winner rule and directory conflict copies could not
+apply to them.
+
+**Chosen by Claude:** B, 2026-12-24. New nodes ignore xattr entries
+that have no version (from protocol-7 old builds, or old journal
+entries reread after an upgrade). Old-node xattr changes are then lost
+on new nodes, which can differ from the old node.
+
+**Options considered:**
+
+- **A:** accept them, but treat a missing version as the lowest version
+  when the change is late, so a late one loses to any versioned change.
+- **B:** ignore xattr entries that have no version.
+- **C:** accept them as before and document the rolling-upgrade limit.
+
+**Bot defaults (bot default, Claude did not choose):**
+
+- In `src/repl/apply.rs`, an xattr entry for a file or directory with
+  version `None` is not applied and returns "not applied". A warning
+  with the path, the xattr name and the origin node is logged once per
+  entry.
+- The entry is still marked applied and acknowledged, so it is not
+  retried or resent. It is still kept for forwarding (the relay log),
+  as before: entries are applied strictly in sequence order, so a
+  missing sequence number would stall later entries from that origin
+  on a node that gets them through a relay. Forwarding it only passes
+  on an entry that every new node ignores the same way.
+- Mode, owner and other non-xattr parts are unchanged: an entry with
+  no version never carried them.
+- README: a known-limits line says that during a rolling upgrade,
+  xattr changes made on old (protocol-7) nodes are not replicated to
+  new nodes.
+
 ## 2026-12-24: #97: A plus remove unused port pick, chosen by Claude
 
 **Issue:** [#97](https://github.com/oliverclaude/syncfs/issues/97). Status: decided, not yet merged.

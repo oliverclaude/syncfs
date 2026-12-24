@@ -853,6 +853,19 @@ impl Repl {
                 let Some(p) = self.local_path(Some(*id), path) else {
                     return Ok(false);
                 };
+                if version.is_none() {
+                    // Issue #59: an xattr entry with no version comes from a
+                    // protocol-7 old build, or from an old journal record
+                    // reread after an upgrade. It is not applied (chosen by
+                    // Claude, B). The entry is still marked applied and
+                    // acknowledged by the caller.
+                    log::warn!(
+                        "replication: xattr change of {} ({}) from node {origin} carries no version (made on a protocol-7 node); not applied",
+                        String::from_utf8_lossy(&p),
+                        String::from_utf8_lossy(name)
+                    );
+                    return Ok(false);
+                }
                 let kind = self
                     .backing
                     .stat(&p)
@@ -2950,5 +2963,47 @@ mod tests {
                 );
             }
         }
+    }
+    /// Issue #59: an xattr entry with no version (from a protocol-7 old
+    /// build, or an old journal record reread after an upgrade) is not
+    /// applied to a file or a directory. A versioned one still is.
+    #[test]
+    fn unversioned_xattr_entries_are_not_applied() {
+        let h = start();
+        let f = FileId([0x71; 16]);
+        let d = FileId([0x72; 16]);
+        std::fs::write(h.backing.path().join("f"), b"f\n").unwrap();
+        std::fs::create_dir(h.backing.path().join("d")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", f);
+            st.index.insert(b"d", d);
+        }
+        let xattr = |id, path: &[u8], value: &[u8], version| Entry::Xattr {
+            id,
+            path: path.to_vec(),
+            name: b"user.old".to_vec(),
+            value: Some(value.to_vec()),
+            version,
+            mode_owner: None,
+        };
+        let get = |p: &str| h.repl.backing.xattrs(p.as_bytes()).unwrap();
+        let rf = h.repl.apply(2, 2, &xattr(f, b"f", b"1", None));
+        let rd = h.repl.apply(2, 2, &xattr(d, b"d", b"2", None));
+        assert!(rf.is_ok(), "{}", show(&rf));
+        assert!(rd.is_ok(), "{}", show(&rd));
+        assert_eq!(get("f"), vec![], "unversioned file xattr applied");
+        assert_eq!(get("d"), vec![], "unversioned directory xattr applied");
+        // Versioned xattr entries (protocol 8) still apply.
+        assert!(matches!(
+            h.repl.apply(2, 2, &xattr(f, b"f", b"3", Some(ver(1)))),
+            Ok(true)
+        ));
+        assert!(matches!(
+            h.repl.apply(2, 2, &xattr(d, b"d", b"4", Some(ver(1)))),
+            Ok(true)
+        ));
+        assert_eq!(get("f"), vec![(b"user.old".to_vec(), b"3".to_vec())]);
+        assert_eq!(get("d"), vec![(b"user.old".to_vec(), b"4".to_vec())]);
     }
 }
