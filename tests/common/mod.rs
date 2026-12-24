@@ -199,10 +199,10 @@ impl Drop for Mounted {
     }
 }
 
-/// `n` free TCP ports on 127.0.0.1 for node listeners, chosen below the
+/// `n` free TCP listeners on 127.0.0.1 for node listeners, on ports chosen below the
 /// kernel's ephemeral range so that outgoing connections (of this or a
 /// concurrent test) cannot take them before or between node restarts.
-pub fn listen_ports(n: usize) -> Vec<u16> {
+pub fn listen_ports(n: usize) -> Vec<std::net::TcpListener> {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
@@ -221,8 +221,8 @@ pub fn listen_ports(n: usize) -> Vec<u16> {
     while out.len() < n {
         let off = NEXT.fetch_add(1, Ordering::SeqCst) % span;
         let port = base + off;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            out.push(port);
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            out.push(l);
         }
     }
     out
@@ -243,3 +243,126 @@ pub fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// The port `l` is bound to.
+#[allow(dead_code)]
+pub fn port_of(l: &std::net::TcpListener) -> u16 {
+    l.local_addr().unwrap().port()
+}
+
+/// The ports of `listeners`.
+#[allow(dead_code)]
+pub fn ports_of(listeners: &[std::net::TcpListener]) -> Vec<u16> {
+    listeners.iter().map(port_of).collect()
+}
+
+use syncfs::net::Network;
+
+type StartFn = fn(&syncfs::config::Config) -> std::io::Result<syncfs::net::Network>;
+
+thread_local! {
+    /// Listeners from [`listen_ports`] on this thread, by port, until the
+    /// node that listens on the port takes it (issue #61).
+    static HELD: std::cell::RefCell<std::collections::HashMap<u16, std::net::TcpListener>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Keeps `listeners` for the nodes started on this thread.
+#[allow(dead_code)]
+pub fn hold(listeners: Vec<std::net::TcpListener>) {
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        for l in listeners {
+            h.insert(port_of(&l), l);
+        }
+    });
+}
+
+fn take_held(port: u16) -> Option<std::net::TcpListener> {
+    HELD.with(|h| h.borrow_mut().remove(&port))
+}
+
+fn port_in(cfg: &syncfs::config::Config) -> Option<u16> {
+    cfg.listen
+        .to_string()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+}
+
+/// `Network::start(cfg)`, on the listener [`listen_ports`] bound for its
+/// port if this thread still holds it.
+#[allow(dead_code)]
+pub fn start_network(cfg: &syncfs::config::Config) -> std::io::Result<syncfs::net::Network> {
+    start_on(cfg, Network::start as StartFn)
+}
+
+#[allow(dead_code)]
+pub fn start_network_with(
+    cfg: &syncfs::config::Config,
+    disk: u64,
+    store: Option<syncfs::net::ProtocolStore>,
+) -> std::io::Result<syncfs::net::Network> {
+    let held = port_in(cfg).and_then(take_held);
+    match held {
+        None => Network::start_with(cfg, disk, store),
+        Some(l) => {
+            let net = Network::deferred(cfg, disk, store)?;
+            net.listen_on(l);
+            net.listen()?;
+            Ok(net)
+        }
+    }
+}
+
+fn start_on(cfg: &syncfs::config::Config, plain: StartFn) -> std::io::Result<syncfs::net::Network> {
+    let held = port_in(cfg).and_then(take_held);
+    match held {
+        None => plain(cfg),
+        Some(l) => {
+            let net = Network::deferred(cfg, 0, None)?;
+            net.listen_on(l);
+            net.listen()?;
+            Ok(net)
+        }
+    }
+}
+
+/// The listener [`listen_ports`] bound for `port`, for a test that
+/// listens on it itself (a fake peer).
+#[allow(dead_code)]
+pub fn take_listener(port: u16) -> std::net::TcpListener {
+    HELD.with(|h| h.borrow_mut().remove(&port))
+        .unwrap_or_else(|| panic!("no held listener for port {port}"))
+}
+
+/// Environment variable naming the listener handed to a node (#61).
+#[allow(dead_code)]
+pub const LISTEN_FD_ENV: &str = "SYNCFS_TEST_LISTEN_FD";
+
+/// Names `listener` in `cmd`'s environment, so the node takes it over
+/// instead of binding its port (issue #61). The descriptor stays
+/// close-on-exec here; [`let_listen_fd_through`] copies it into the
+/// child before exec. The caller drops its own copy after the spawn.
+#[allow(dead_code)]
+pub fn pass_listener(cmd: &mut Command, _listener: &std::net::TcpListener) {
+    cmd.env(LISTEN_FD_ENV, CHILD_LISTEN_FD.to_string());
+}
+
+/// In a child before exec: if a listener was passed (#61), duplicate it
+/// onto [`CHILD_LISTEN_FD`], which survives the exec. The environment
+/// names that descriptor. Call from the spawn's `pre_exec`.
+#[allow(dead_code)]
+pub fn let_listen_fd_through(fd: Option<i32>) -> std::io::Result<()> {
+    let Some(fd) = fd else {
+        return Ok(());
+    };
+    // dup2 clears close-on-exec on the new descriptor.
+    if unsafe { libc::dup2(fd, CHILD_LISTEN_FD) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Descriptor number the passed listener gets in the child (#61).
+#[allow(dead_code)]
+pub const CHILD_LISTEN_FD: i32 = 200;

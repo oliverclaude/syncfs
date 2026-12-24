@@ -34,6 +34,8 @@ struct Node {
     args: Vec<String>,
     env: Vec<(String, String)>,
     child: Option<Child>,
+    /// Held until the first start, which hands it to the node (#61).
+    listener: Option<std::net::TcpListener>,
 }
 
 impl Node {
@@ -64,6 +66,15 @@ impl Node {
         } else {
             cmd.args(["--mode", "daemon"]);
         }
+        if let Some(l) = &self.listener {
+            common::pass_listener(&mut cmd, l);
+        }
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe calls.
+        unsafe {
+            let fd = self.listener.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+            cmd.pre_exec(move || common::let_listen_fd_through(fd));
+        }
         let child = cmd
             .args(&self.args)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
@@ -73,6 +84,8 @@ impl Node {
             .spawn()
             .unwrap();
         self.child = Some(child);
+        // The node has the listener now; a restart binds the port itself.
+        self.listener = None;
         let f = self.status_file();
         wait_until_for(&format!("node {} start", self.id), MOUNT_WAIT, || {
             if let Some(st) = self.child.as_mut().unwrap().try_wait().unwrap() {
@@ -179,7 +192,8 @@ impl Cluster {
             .prefix("syncfs-cluster-")
             .tempdir()
             .unwrap();
-        let ports = common::listen_ports(kinds.len());
+        let listeners = common::listen_ports(kinds.len());
+        let ports = common::ports_of(&listeners);
         let peers: Vec<String> = ports
             .iter()
             .enumerate()
@@ -220,10 +234,15 @@ impl Cluster {
                     args,
                     env: Vec::new(),
                     child: None,
+                    listener: None,
                 }
             })
             .collect();
-        Cluster { _tmp: tmp, nodes }
+        let mut c = Cluster { _tmp: tmp, nodes };
+        for (n, l) in c.nodes.iter_mut().zip(listeners) {
+            n.listener = Some(l);
+        }
+        c
     }
 
     fn start_all(&mut self) {

@@ -324,6 +324,8 @@ struct Shared {
     acceptor: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Where to listen, until [`Network::listen`] binds it (issue #72).
     pending_listen: Mutex<Option<SocketAddr>>,
+    /// A listener handed over with [`Network::listen_on`] (issue #61).
+    given_listener: Mutex<Option<TcpListener>>,
     /// The bound listen address (`None` before listening, and for a
     /// standalone node). Shared by clones, which may listen.
     listen: Mutex<Option<SocketAddr>>,
@@ -453,6 +455,7 @@ impl Network {
             logged: Mutex::new(HashMap::new()),
             acceptor: Mutex::new(None),
             pending_listen: Mutex::new(None),
+            given_listener: Mutex::new(None),
             listen: Mutex::new(None),
             handlers: std::sync::RwLock::new(Vec::new()),
             protocol,
@@ -467,6 +470,38 @@ impl Network {
         Ok(Network { shared })
     }
 
+    /// Uses the listener a test passed to this process as an inherited
+    /// file descriptor in `SYNCFS_TEST_LISTEN_FD`, if set (issue #61).
+    /// The variable is removed once read, so a node started again later
+    /// binds its port as usual. Unset outside tests.
+    fn test_inherited_listener() -> io::Result<Option<TcpListener>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let Some(v) = std::env::var_os("SYNCFS_TEST_LISTEN_FD") else {
+            return Ok(None);
+        };
+        std::env::remove_var("SYNCFS_TEST_LISTEN_FD");
+        let fd: i32 = v
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| io::Error::other("SYNCFS_TEST_LISTEN_FD is not a file descriptor"))?;
+        // SAFETY: the test passed this process its bound listener as `fd`,
+        // and nothing else in this process uses it.
+        let listener = unsafe { TcpListener::from_raw_fd(fd) };
+        // Don't pass it on to processes this node starts.
+        unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        Ok(Some(listener))
+    }
+
+    /// Uses `listener`, already bound by the caller, instead of binding
+    /// `cfg.listen` when [`listen`](Self::listen) runs (issue #61). For
+    /// tests, which can then hold the port from the moment it is picked
+    /// until the node listens on it. The listener must be bound to
+    /// `cfg.listen`.
+    #[doc(hidden)]
+    pub fn listen_on(&self, listener: TcpListener) {
+        *lock(&self.shared.given_listener) = Some(listener);
+    }
+
     /// Binds the listen address and starts accepting and dialing. Does
     /// nothing if already listening, or for a standalone node.
     pub fn listen(&self) -> io::Result<()> {
@@ -475,7 +510,13 @@ impl Network {
             return Ok(());
         };
         let cfg_listen = addr;
-        let listener = TcpListener::bind(cfg_listen)?;
+        let listener = match lock(&shared.given_listener).take() {
+            Some(given) => given,
+            None => match Self::test_inherited_listener()? {
+                Some(inherited) => inherited,
+                None => TcpListener::bind(cfg_listen)?,
+            },
+        };
         let listen = listener.local_addr()?;
         *lock(&shared.listen) = Some(listen);
         log::info!(
