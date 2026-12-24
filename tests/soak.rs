@@ -2062,3 +2062,147 @@ fn temp_dir_is_removed_when_the_soak_is_dropped_normally() {
     drop(s);
     assert!(!path.exists(), "soak temp dir left after a normal drop");
 }
+
+const FAULT_NAMES: [&str; 7] = [
+    "partition",
+    "link",
+    "kill",
+    "stop",
+    "pause",
+    "disk",
+    "upgrade",
+];
+const OP_NAMES: [&str; 7] = ["write", "rmw", "read", "unlink", "rename", "mkdir", "rmdir"];
+
+/// Parses a numeric `SYNCFS_SOAK_*` value: decimal, or hex with `0x`.
+/// Before #62 a bad value silently fell back to the default.
+fn parse_number(value: &str) -> Option<u64> {
+    let v = value.trim();
+    match v.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+// Current (pre-#62) behaviour: bad values fall back silently.
+fn soak_seed(value: Option<&str>) -> Result<Option<u64>, String> {
+    Ok(value.and_then(parse_number))
+}
+fn soak_secs(value: Option<&str>) -> Result<u64, String> {
+    Ok(value.and_then(parse_number).unwrap_or(30))
+}
+fn soak_workers(value: Option<&str>) -> Result<u64, String> {
+    Ok(value.and_then(parse_number).unwrap_or(2))
+}
+fn soak_paths(value: Option<&str>) -> Result<Option<usize>, String> {
+    Ok(value.and_then(parse_number).map(|n| n as usize))
+}
+fn soak_faults(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    Ok(match value {
+        None => FAULT_NAMES.to_vec(),
+        Some(v) => FAULT_NAMES
+            .iter()
+            .copied()
+            .filter(|f| v.split(',').any(|c| c.trim() == *f))
+            .collect(),
+    })
+}
+fn soak_ops(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    Ok(match value {
+        None => OP_NAMES.to_vec(),
+        Some(v) => OP_NAMES
+            .iter()
+            .copied()
+            .filter(|f| v.split(',').any(|c| c.trim().eq_ignore_ascii_case(f)))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn bad_seed_is_rejected() {
+        assert!(soak_seed(Some("xyz")).is_err());
+        assert!(soak_seed(Some("")).is_err());
+        assert!(soak_seed(Some("0x")).is_err());
+    }
+
+    #[test]
+    fn bad_secs_is_rejected() {
+        assert!(soak_secs(Some("ten")).is_err());
+        assert!(soak_secs(Some("")).is_err());
+        assert!(soak_secs(Some("0")).is_err());
+    }
+
+    #[test]
+    fn unknown_fault_is_rejected() {
+        assert!(soak_faults(Some("partition,stops")).is_err());
+        assert!(soak_faults(Some("Partition")).is_err());
+    }
+
+    #[test]
+    fn empty_fault_list_is_rejected() {
+        assert!(soak_faults(Some("")).is_err());
+        assert!(soak_faults(Some(" , ")).is_err());
+    }
+
+    #[test]
+    fn none_mixed_with_faults_is_rejected() {
+        assert!(soak_faults(Some("none,kill")).is_err());
+    }
+
+    #[test]
+    fn unknown_op_is_rejected() {
+        assert!(soak_ops(Some("write,wrte")).is_err());
+        assert!(soak_ops(Some("")).is_err());
+        assert!(soak_ops(Some("none")).is_err());
+    }
+
+    #[test]
+    fn bad_workers_is_rejected() {
+        assert!(soak_workers(Some("two")).is_err());
+        assert!(soak_workers(Some("0")).is_err());
+        assert!(soak_workers(Some("")).is_err());
+    }
+
+    #[test]
+    fn bad_paths_is_rejected() {
+        assert!(soak_paths(Some("all")).is_err());
+        assert!(soak_paths(Some("0")).is_err());
+        assert!(soak_paths(Some("")).is_err());
+    }
+
+    #[test]
+    fn error_message_names_variable_value_and_accepted_forms() {
+        let e = soak_secs(Some("ten")).unwrap_err();
+        assert!(e.contains("SYNCFS_SOAK_SECS"), "{e}");
+        assert!(e.contains("\"ten\""), "{e}");
+    }
+
+    #[test]
+    fn valid_settings_still_work() {
+        assert_eq!(soak_seed(None), Ok(None));
+        assert_eq!(soak_seed(Some("123")), Ok(Some(123)));
+        assert_eq!(
+            soak_seed(Some(" 0x7626abe064df ")),
+            Ok(Some(0x7626abe064df))
+        );
+        assert_eq!(soak_secs(None), Ok(30));
+        assert_eq!(soak_secs(Some("30")), Ok(30));
+        assert_eq!(soak_secs(Some("0x1e")), Ok(30));
+        assert_eq!(soak_workers(None), Ok(2));
+        assert_eq!(soak_workers(Some("4")), Ok(4));
+        assert_eq!(soak_paths(None), Ok(None));
+        assert_eq!(soak_paths(Some("3")), Ok(Some(3)));
+        let all = soak_faults(None).unwrap();
+        assert!(FAULT_NAMES.iter().all(|f| all.contains(f)));
+        let some = soak_faults(Some("partition, kill")).unwrap();
+        assert!(some.contains(&"partition") && some.contains(&"kill") && !some.contains(&"stop"));
+        assert!(soak_faults(Some("none")).unwrap().is_empty());
+        let ops = soak_ops(Some("write,RMW")).unwrap();
+        assert!(ops.contains(&"write") && ops.contains(&"rmw") && !ops.contains(&"read"));
+        assert_eq!(soak_ops(None).unwrap().len(), OP_NAMES.len());
+    }
+}
