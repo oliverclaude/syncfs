@@ -18,6 +18,40 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #61: A, keep the picked listen socket open and hand it to the node
+
+**Issue:** [#61](https://github.com/oliverclaude/syncfs/issues/61). Status: decided, not yet merged.
+
+**Problem.** `listen_ports` in `tests/common/mod.rs` bound a port to
+check it was free, then closed it and returned the number. The node
+bound the port later, and another listener could take it in between,
+so the node failed with "Address already in use".
+
+**Chosen by Claude:** A, 2026-12-24. Keep the check socket open and
+pass it to the node, which uses it instead of binding the port again.
+The daemon's normal start path stays unchanged.
+
+**Rejected:**
+
+- **B:** bind port 0 inside the node and read the real port back.
+  Rejected: config rejects port 0, and tests write ports into peer
+  lists before starting, so startup order would change.
+- **C:** retry on "Address already in use" in the test helpers.
+  Rejected: a retry must rewrite the port in every peer list and
+  restart nodes already started, and it narrows the race instead of
+  removing it.
+
+**How it is done.** `listen_ports` returns the bound listeners.
+In-process tests (protocol, net, locks) keep them per thread and give
+each to the node through the new `Network::listen_on`, a hidden public
+method used only by tests; `Network::start` then listens on it instead
+of binding. Tests that spawn the `syncfs` binary (cluster, soak) cannot
+pass a socket directly, so the child gets a copy of the listener on
+descriptor 200 before exec, and `listen` uses it when
+`SYNCFS_TEST_LISTEN_FD` is set. The variable is removed once read, so a
+restart binds its port as usual. Without the variable, `listen` binds
+as before.
+
 ## 2026-12-24: #95: A, stop the harness background threads before the test's placement pass
 
 **Issue:** [#95](https://github.com/oliverclaude/syncfs/issues/95). Status: decided, not yet merged.
