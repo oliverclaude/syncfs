@@ -853,6 +853,19 @@ impl Repl {
                 let Some(p) = self.local_path(Some(*id), path) else {
                     return Ok(false);
                 };
+                if version.is_none() {
+                    // Issue #59: an xattr entry with no version comes from a
+                    // protocol-7 old build, or from an old journal record
+                    // reread after an upgrade. It is not applied (chosen by
+                    // Claude, B). The entry is still marked applied and
+                    // acknowledged by the caller.
+                    log::warn!(
+                        "replication: xattr change of {} ({}) from node {origin} carries no version (made on a protocol-7 node); not applied",
+                        String::from_utf8_lossy(&p),
+                        String::from_utf8_lossy(name)
+                    );
+                    return Ok(false);
+                }
                 let kind = self
                     .backing
                     .stat(&p)
