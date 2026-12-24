@@ -2990,8 +2990,8 @@ mod tests {
         let get = |p: &str| h.repl.backing.xattrs(p.as_bytes()).unwrap();
         let rf = h.repl.apply(2, 2, &xattr(f, b"f", b"1", None));
         let rd = h.repl.apply(2, 2, &xattr(d, b"d", b"2", None));
-        assert!(matches!(rf, Ok(_)), "{}", show(&rf));
-        assert!(matches!(rd, Ok(_)), "{}", show(&rd));
+        assert!(rf.is_ok(), "{}", show(&rf));
+        assert!(rd.is_ok(), "{}", show(&rd));
         assert_eq!(get("f"), vec![], "unversioned file xattr applied");
         assert_eq!(get("d"), vec![], "unversioned directory xattr applied");
         // Versioned xattr entries (protocol 8) still apply.
