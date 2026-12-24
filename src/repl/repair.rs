@@ -358,12 +358,9 @@ mod tests {
             self.net.shutdown();
         }
     }
-    fn port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// A listener kept bound until its node listens on it (#97).
+    fn listener() -> std::net::TcpListener {
+        crate::net::membership::test_listener()
     }
     fn cfg(me: u16, ports: &[u16], state: &std::path::Path) -> Config {
         let p = PartialConfig {
@@ -397,13 +394,13 @@ mod tests {
         };
         resolve(p, &env).unwrap().config
     }
-    fn start(me: u16, ports: &[u16]) -> Node {
+    fn start(me: u16, ports: &[u16], listener: std::net::TcpListener) -> Node {
         let state = tempfile::tempdir().unwrap();
         let backing = tempfile::tempdir().unwrap();
         let cfg = cfg(me, ports, state.path());
         let store = Store::open(state.path()).unwrap();
         let flusher = Flusher::new(Arc::new(store));
-        let net = Network::start(&cfg).unwrap();
+        let net = crate::net::membership::start_on(&cfg, listener);
         let locks = LockManager::start(Settings::from_config(&cfg), net.clone());
         let repl = Repl::start(
             &cfg,
@@ -434,9 +431,13 @@ mod tests {
 
     /// Two connected nodes: node 1 is n3 of 0x4 r1.
     fn two() -> (Node, Node) {
-        let ports = [port(), port()];
-        let a = start(1, &ports);
-        let b = start(2, &ports);
+        let (la, lb) = (listener(), listener());
+        let ports = [
+            crate::net::membership::test_port(&la),
+            crate::net::membership::test_port(&lb),
+        ];
+        let a = start(1, &ports, la);
+        let b = start(2, &ports, lb);
         let t = Instant::now();
         while a.repl.net.session_of(2) == 0 || b.repl.net.session_of(1) == 0 {
             assert!(t.elapsed() < Duration::from_secs(20), "not connected");

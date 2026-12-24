@@ -1055,13 +1055,13 @@ pub(crate) mod tests {
     }
 
     fn start_at(state: tempfile::TempDir, backing: tempfile::TempDir) -> Harness {
-        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = sock.local_addr().unwrap().port();
-        drop(sock);
+        // Kept bound until the node listens on it (#97).
+        let sock = crate::net::membership::test_listener();
+        let port = crate::net::membership::test_port(&sock);
         let cfg = cfg(port, state.path());
         let store = Store::open(state.path()).unwrap();
         let flusher = Flusher::new(Arc::new(store));
-        let net = Network::start(&cfg).unwrap();
+        let net = crate::net::membership::start_on(&cfg, sock);
         let locks = LockManager::start(Settings::from_config(&cfg), net.clone());
         let repl = Repl::start(
             &cfg,

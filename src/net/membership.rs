@@ -1759,3 +1759,27 @@ mod tests {
         assert_eq!(c, Duration::from_secs(30));
     }
 }
+
+/// Test harnesses (#97): a listener bound to a free port on 127.0.0.1,
+/// kept open until [`start_on`] hands it to the node, so nothing else can
+/// take the port in between.
+#[cfg(test)]
+pub(crate) fn test_listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+/// The port `l` is bound to.
+#[cfg(test)]
+pub(crate) fn test_port(l: &TcpListener) -> u16 {
+    l.local_addr().unwrap().port()
+}
+
+/// Like [`Network::start`], but listens on `listener`, which is already
+/// bound to `cfg.listen`, instead of binding the port again (#97).
+#[cfg(test)]
+pub(crate) fn start_on(cfg: &crate::config::Config, listener: TcpListener) -> Network {
+    let net = Network::deferred(cfg, 0, None).unwrap();
+    net.listen_on(listener);
+    net.listen().unwrap();
+    net
+}
