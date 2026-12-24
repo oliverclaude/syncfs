@@ -18,6 +18,28 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #97: A plus remove unused port pick, chosen by Claude
+
+**Issue:** [#97](https://github.com/oliverclaude/syncfs/issues/97). Status: decided, not yet merged.
+
+**Problem.** Lib unit test harnesses bound port 0 to pick a free port,
+closed it, and let the node bind the number later. Another listener
+could take the port in between, so the node failed with "Address
+already in use" (the same race as #61).
+
+**Chosen by Claude:** A plus remove unused port pick, 2026-12-24.
+
+- **A** at the 3 harnesses that bind (`src/lock/hooks.rs`,
+  `src/repl/prepare.rs`, `src/repl/repair.rs`): keep the bound listener
+  and hand it to the node with `Network::listen_on`, through one small
+  shared test-only helper in `src/net/membership.rs`.
+- Remove the unused port pick at the 4 single-node sites
+  (`src/lock/hooks.rs`, `src/repl/reconcile.rs`, `src/repl/apply.rs`
+  twice). Those nodes list only themselves as peers, so `Network`
+  starts with no peer slots and never binds the listen port. Config
+  still needs a nonzero listen port, so they use the fixed port 1,
+  which is never bound.
+
 ## 2026-12-24: #61: A, keep the picked listen socket open and hand it to the node
 
 **Issue:** [#61](https://github.com/oliverclaude/syncfs/issues/61). Status: decided, not yet merged.
