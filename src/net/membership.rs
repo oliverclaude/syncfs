@@ -1745,21 +1745,6 @@ fn test_redial_delay() -> Option<Duration> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_is_bounded() {
-        let (i, c) = backoff_bounds(Duration::from_secs(1));
-        assert_eq!((i, c), (Duration::from_millis(500), Duration::from_secs(5)));
-        let (i, c) = backoff_bounds(Duration::from_millis(100));
-        assert_eq!((i, c), (Duration::from_millis(50), Duration::from_secs(1)));
-        let (_, c) = backoff_bounds(Duration::from_secs(60));
-        assert_eq!(c, Duration::from_secs(30));
-    }
-}
-
 /// Test harnesses (#97): a listener bound to a free port on 127.0.0.1,
 /// kept open until [`start_on`] hands it to the node, so nothing else can
 /// take the port in between.
@@ -1782,4 +1767,19 @@ pub(crate) fn start_on(cfg: &crate::config::Config, listener: TcpListener) -> Ne
     net.listen_on(listener);
     net.listen().unwrap();
     net
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_is_bounded() {
+        let (i, c) = backoff_bounds(Duration::from_secs(1));
+        assert_eq!((i, c), (Duration::from_millis(500), Duration::from_secs(5)));
+        let (i, c) = backoff_bounds(Duration::from_millis(100));
+        assert_eq!((i, c), (Duration::from_millis(50), Duration::from_secs(1)));
+        let (_, c) = backoff_bounds(Duration::from_secs(60));
+        assert_eq!(c, Duration::from_secs(30));
+    }
 }
