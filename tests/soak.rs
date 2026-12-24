@@ -512,8 +512,8 @@ fn paths() -> Vec<String> {
     v.push("c/f0".into());
     v.push("c/f1".into());
     // `SYNCFS_SOAK_PATHS=N`: only the first N (to narrow a problem down).
-    if let Some(n) = env_u64("SYNCFS_SOAK_PATHS") {
-        v.truncate(n as usize);
+    if let Some(n) = setting("SYNCFS_SOAK_PATHS", soak_paths) {
+        v.truncate(n);
     }
     v
 }
@@ -1552,20 +1552,16 @@ fn fault_enabled(class: &str) -> bool {
     }
 }
 
-fn env_u64(name: &str) -> Option<u64> {
-    let v = std::env::var(name).ok()?;
-    let v = v.trim();
-    match v.strip_prefix("0x") {
-        Some(h) => u64::from_str_radix(h, 16).ok(),
-        None => v.parse().ok(),
-    }
-}
-
 fn soak(kinds: &[Kind]) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let seed =
-        env_u64("SYNCFS_SOAK_SEED").unwrap_or_else(|| now_ns() ^ u64::from(std::process::id()));
-    let secs = env_u64("SYNCFS_SOAK_SECS").unwrap_or(30);
+    // Check every SYNCFS_SOAK_* setting before the cluster starts (#62).
+    let seed = setting("SYNCFS_SOAK_SEED", soak_seed)
+        .unwrap_or_else(|| now_ns() ^ u64::from(std::process::id()));
+    let secs = setting("SYNCFS_SOAK_SECS", soak_secs);
+    let worker_count = setting("SYNCFS_SOAK_WORKERS", soak_workers);
+    setting("SYNCFS_SOAK_PATHS", soak_paths);
+    setting("SYNCFS_SOAK_FAULTS", soak_faults);
+    setting("SYNCFS_SOAK_OPS", soak_ops);
     eprintln!(
         "soak: {} nodes {kinds:?}, {secs} s, seed {seed:#x} (repeat with SYNCFS_SOAK_SEED={seed:#x})",
         kinds.len()
@@ -1591,7 +1587,7 @@ fn soak(kinds: &[Kind]) {
     let next = Arc::new(AtomicU64::new(1));
     let mut workers = Vec::new();
     for n in &s.nodes {
-        for w in 0..env_u64("SYNCFS_SOAK_WORKERS").unwrap_or(2) {
+        for w in 0..worker_count {
             let (root, stop, ops, next) = (
                 Arc::clone(&n.root),
                 Arc::clone(&stop),
@@ -2061,4 +2057,225 @@ fn temp_dir_is_removed_when_the_soak_is_dropped_normally() {
     let path = s.tmp.path().to_path_buf();
     drop(s);
     assert!(!path.exists(), "soak temp dir left after a normal drop");
+}
+
+const FAULT_NAMES: [&str; 7] = [
+    "partition",
+    "link",
+    "kill",
+    "stop",
+    "pause",
+    "disk",
+    "upgrade",
+];
+const OP_NAMES: [&str; 7] = ["write", "rmw", "read", "unlink", "rename", "mkdir", "rmdir"];
+
+/// Parses a numeric `SYNCFS_SOAK_*` value: decimal, or hex with `0x`.
+fn parse_number(value: &str) -> Option<u64> {
+    let v = value.trim();
+    match v.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// A numeric setting (#62): unset gives `None`; a set value must be a
+/// number, at least `min`.
+fn soak_number(name: &str, value: Option<&str>, min: u64) -> Result<Option<u64>, String> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    match parse_number(v) {
+        Some(n) if n >= min => Ok(Some(n)),
+        _ => Err(format!(
+            "{name}=\"{v}\" is not valid: expected a whole number{} decimal or hex with 0x",
+            if min > 0 {
+                format!(" of at least {min},")
+            } else {
+                ",".to_string()
+            }
+        )),
+    }
+}
+
+/// `SYNCFS_SOAK_SEED`: unset means a random seed.
+fn soak_seed(value: Option<&str>) -> Result<Option<u64>, String> {
+    soak_number("SYNCFS_SOAK_SEED", value, 0)
+}
+
+/// `SYNCFS_SOAK_SECS`: default 30.
+fn soak_secs(value: Option<&str>) -> Result<u64, String> {
+    Ok(soak_number("SYNCFS_SOAK_SECS", value, 1)?.unwrap_or(30))
+}
+
+/// `SYNCFS_SOAK_WORKERS`: default 2.
+fn soak_workers(value: Option<&str>) -> Result<u64, String> {
+    Ok(soak_number("SYNCFS_SOAK_WORKERS", value, 1)?.unwrap_or(2))
+}
+
+/// `SYNCFS_SOAK_PATHS`: unset means all paths.
+fn soak_paths(value: Option<&str>) -> Result<Option<usize>, String> {
+    Ok(soak_number("SYNCFS_SOAK_PATHS", value, 1)?.map(|n| n as usize))
+}
+
+/// A comma-separated list setting (#62). `none_alone`: `none` is allowed
+/// on its own and gives an empty list.
+fn soak_list(
+    name: &str,
+    value: Option<&str>,
+    known: &[&'static str],
+    ignore_case: bool,
+    none_alone: bool,
+) -> Result<Vec<&'static str>, String> {
+    let Some(v) = value else {
+        return Ok(known.to_vec());
+    };
+    let accepted = format!(
+        "a comma-separated list of {}{}",
+        known.join(", "),
+        if none_alone {
+            ", or none on its own"
+        } else {
+            ""
+        }
+    );
+    let items: Vec<&str> = v.split(',').map(str::trim).collect();
+    let bad = |why: &str| {
+        Err(format!(
+            "{name}=\"{v}\" is not valid: {why}; expected {accepted}"
+        ))
+    };
+    if items.iter().any(|i| i.is_empty()) {
+        return bad("empty name");
+    }
+    let same = |a: &str, b: &str| {
+        if ignore_case {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if items.iter().any(|i| same(i, "none")) {
+        if none_alone && items.len() == 1 {
+            return Ok(Vec::new());
+        }
+        return bad("none is only allowed on its own");
+    }
+    let mut out = Vec::new();
+    for item in &items {
+        match known.iter().copied().find(|k| same(item, k)) {
+            Some(k) => out.push(k),
+            None => return bad(&format!("unknown name \"{item}\"")),
+        }
+    }
+    Ok(out)
+}
+
+/// `SYNCFS_SOAK_FAULTS`: case-sensitive; `none` on its own means no faults.
+fn soak_faults(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    soak_list("SYNCFS_SOAK_FAULTS", value, &FAULT_NAMES, false, true)
+}
+
+/// `SYNCFS_SOAK_OPS`: case-insensitive.
+fn soak_ops(value: Option<&str>) -> Result<Vec<&'static str>, String> {
+    soak_list("SYNCFS_SOAK_OPS", value, &OP_NAMES, true, false)
+}
+
+/// Reads and checks a setting; a bad value fails the run (#62).
+fn setting<T>(name: &str, parse: impl Fn(Option<&str>) -> Result<T, String>) -> T {
+    let raw = match std::env::var(name) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => panic!("{name} is not valid: {e}"),
+    };
+    parse(raw.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn bad_seed_is_rejected() {
+        assert!(soak_seed(Some("xyz")).is_err());
+        assert!(soak_seed(Some("")).is_err());
+        assert!(soak_seed(Some("0x")).is_err());
+    }
+
+    #[test]
+    fn bad_secs_is_rejected() {
+        assert!(soak_secs(Some("ten")).is_err());
+        assert!(soak_secs(Some("")).is_err());
+        assert!(soak_secs(Some("0")).is_err());
+    }
+
+    #[test]
+    fn unknown_fault_is_rejected() {
+        assert!(soak_faults(Some("partition,stops")).is_err());
+        assert!(soak_faults(Some("Partition")).is_err());
+    }
+
+    #[test]
+    fn empty_fault_list_is_rejected() {
+        assert!(soak_faults(Some("")).is_err());
+        assert!(soak_faults(Some(" , ")).is_err());
+    }
+
+    #[test]
+    fn none_mixed_with_faults_is_rejected() {
+        assert!(soak_faults(Some("none,kill")).is_err());
+    }
+
+    #[test]
+    fn unknown_op_is_rejected() {
+        assert!(soak_ops(Some("write,wrte")).is_err());
+        assert!(soak_ops(Some("")).is_err());
+        assert!(soak_ops(Some("none")).is_err());
+    }
+
+    #[test]
+    fn bad_workers_is_rejected() {
+        assert!(soak_workers(Some("two")).is_err());
+        assert!(soak_workers(Some("0")).is_err());
+        assert!(soak_workers(Some("")).is_err());
+    }
+
+    #[test]
+    fn bad_paths_is_rejected() {
+        assert!(soak_paths(Some("all")).is_err());
+        assert!(soak_paths(Some("0")).is_err());
+        assert!(soak_paths(Some("")).is_err());
+    }
+
+    #[test]
+    fn error_message_names_variable_value_and_accepted_forms() {
+        let e = soak_secs(Some("ten")).unwrap_err();
+        assert!(e.contains("SYNCFS_SOAK_SECS"), "{e}");
+        assert!(e.contains("\"ten\""), "{e}");
+    }
+
+    #[test]
+    fn valid_settings_still_work() {
+        assert_eq!(soak_seed(None), Ok(None));
+        assert_eq!(soak_seed(Some("123")), Ok(Some(123)));
+        assert_eq!(
+            soak_seed(Some(" 0x7626abe064df ")),
+            Ok(Some(0x7626abe064df))
+        );
+        assert_eq!(soak_secs(None), Ok(30));
+        assert_eq!(soak_secs(Some("30")), Ok(30));
+        assert_eq!(soak_secs(Some("0x1e")), Ok(30));
+        assert_eq!(soak_workers(None), Ok(2));
+        assert_eq!(soak_workers(Some("4")), Ok(4));
+        assert_eq!(soak_paths(None), Ok(None));
+        assert_eq!(soak_paths(Some("3")), Ok(Some(3)));
+        let all = soak_faults(None).unwrap();
+        assert!(FAULT_NAMES.iter().all(|f| all.contains(f)));
+        let some = soak_faults(Some("partition, kill")).unwrap();
+        assert!(some.contains(&"partition") && some.contains(&"kill") && !some.contains(&"stop"));
+        assert!(soak_faults(Some("none")).unwrap().is_empty());
+        let ops = soak_ops(Some("write,RMW")).unwrap();
+        assert!(ops.contains(&"write") && ops.contains(&"rmw") && !ops.contains(&"read"));
+        assert_eq!(soak_ops(None).unwrap().len(), OP_NAMES.len());
+    }
 }
