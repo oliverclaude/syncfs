@@ -2007,3 +2007,31 @@ fn checker_still_rejects_a_utc_conflict_copy_that_names_the_wrong_node() {
         "{bad:?}"
     );
 }
+
+/// Issue #63: when the soak panics before its final check, its temp dir
+/// (with the node logs) must be kept. Builds the soak's dirs and proxy
+/// without starting nodes or running the soak, then panics.
+#[test]
+fn temp_dir_is_kept_when_the_soak_panics() {
+    let s = Soak::build(&[Kind::Mount]);
+    let path = s.tmp.path().to_path_buf();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _s = s;
+        panic!("simulated early soak panic (#63)");
+    }))
+    .is_err();
+    let kept = path.exists();
+    eprintln!("panicked: {panicked}; {} kept: {kept}", path.display());
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(panicked);
+    assert!(kept, "soak temp dir deleted after a panic (#63)");
+}
+
+/// A soak dropped normally, without a panic, still removes its temp dir.
+#[test]
+fn temp_dir_is_removed_when_the_soak_is_dropped_normally() {
+    let s = Soak::build(&[Kind::Mount]);
+    let path = s.tmp.path().to_path_buf();
+    drop(s);
+    assert!(!path.exists(), "soak temp dir left after a normal drop");
+}
