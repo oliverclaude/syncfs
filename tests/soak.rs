@@ -1779,16 +1779,16 @@ fn soak(kinds: &[Kind]) {
     }
     // `SYNCFS_SOAK_KEEP=1`: keep the directory of a passing run too.
     if !bad.is_empty() || std::env::var_os("SYNCFS_SOAK_KEEP").is_some() {
-        let keep = std::mem::replace(
-            &mut s.tmp.0,
-            Some(
+        let keep = s
+            .tmp
+            .0
+            .replace(
                 tempfile::Builder::new()
                     .prefix("syncfs-soak-x")
                     .tempdir()
                     .unwrap(),
-            ),
-        )
-        .expect("soak temp dir");
+            )
+            .expect("soak temp dir");
         let kept = keep.keep();
         let mut dump = String::new();
         for o in &ops {
