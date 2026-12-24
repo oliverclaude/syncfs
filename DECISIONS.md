@@ -18,6 +18,31 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #63: A, keep the soak temp dir when the soak panics
+
+**Issue:** [#63](https://github.com/oliverclaude/syncfs/issues/63). Status: decided, not yet merged.
+
+**Problem.** When the soak panics before its final check, for example
+"node N exited at start" or "cluster did not come up", its
+`/tmp/syncfs-soak-*` directory was removed, so the node logs were lost
+and the CI upload on failure found nothing.
+
+**Options considered:**
+
+- **A:** keep the directory whenever the soak ends in a panic, and print
+  its path. Passing runs and normal final-check failures keep their
+  current behavior.
+- **B:** always keep the directory and print its path. Rejected: `/tmp`
+  fills with soak directories from passing runs, including nightly CI
+  runs, unless something cleans them up.
+- **C:** keep the directory on a panic only in CI or when an env var is
+  set. Rejected: local early panics still lose their logs unless the
+  variable is set.
+
+**Chosen by Claude:** A. Implemented as a wrapper around the temp dir
+that is the last field of `Soak`, so the nodes are stopped before the
+directory is kept or removed.
+
 ## 2026-12-24: #65: A, new soak ignore reason
 
 **Issue:** [#65](https://github.com/oliverclaude/syncfs/issues/65). Status: decided, not yet merged.

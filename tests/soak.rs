@@ -770,6 +770,28 @@ struct Active {
     undo: Undo,
 }
 
+/// The soak's temp dir. Removed when dropped, unless the soak is
+/// panicking: then it is kept, with the node logs, and its path printed
+/// (issue #63).
+struct SoakDir(Option<tempfile::TempDir>);
+
+impl SoakDir {
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("soak temp dir").path()
+    }
+}
+
+impl Drop for SoakDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(tmp) = self.0.take() {
+                let kept = tmp.keep();
+                eprintln!("soak: kept {} after a panic", kept.display());
+            }
+        }
+    }
+}
+
 struct Soak {
     nodes: Vec<Node>,
     proxy: Arc<Proxy>,
@@ -779,7 +801,9 @@ struct Soak {
     disturbed: HashMap<u16, Instant>,
     upgraded: bool,
     start: Instant,
-    tmp: tempfile::TempDir,
+    // Last field: dropped after `nodes`, so the nodes are stopped and
+    // their logs flushed before the directory is kept or removed.
+    tmp: SoakDir,
 }
 
 impl Soak {
@@ -853,7 +877,7 @@ impl Soak {
             disturbed: HashMap::new(),
             upgraded: false,
             start: Instant::now(),
-            tmp,
+            tmp: SoakDir(Some(tmp)),
         }
     }
 
@@ -1755,13 +1779,16 @@ fn soak(kinds: &[Kind]) {
     }
     // `SYNCFS_SOAK_KEEP=1`: keep the directory of a passing run too.
     if !bad.is_empty() || std::env::var_os("SYNCFS_SOAK_KEEP").is_some() {
-        let keep = std::mem::replace(
-            &mut s.tmp,
-            tempfile::Builder::new()
-                .prefix("syncfs-soak-x")
-                .tempdir()
-                .unwrap(),
-        );
+        let keep = s
+            .tmp
+            .0
+            .replace(
+                tempfile::Builder::new()
+                    .prefix("syncfs-soak-x")
+                    .tempdir()
+                    .unwrap(),
+            )
+            .expect("soak temp dir");
         let kept = keep.keep();
         let mut dump = String::new();
         for o in &ops {
@@ -2006,4 +2033,32 @@ fn checker_still_rejects_a_utc_conflict_copy_that_names_the_wrong_node() {
             .any(|s| s.contains("names node 3 but holds a write by node 2")),
         "{bad:?}"
     );
+}
+
+/// Issue #63: when the soak panics before its final check, its temp dir
+/// (with the node logs) must be kept. Builds the soak's dirs and proxy
+/// without starting nodes or running the soak, then panics.
+#[test]
+fn temp_dir_is_kept_when_the_soak_panics() {
+    let s = Soak::build(&[Kind::Mount]);
+    let path = s.tmp.path().to_path_buf();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _s = s;
+        panic!("simulated early soak panic (#63)");
+    }))
+    .is_err();
+    let kept = path.exists();
+    eprintln!("panicked: {panicked}; {} kept: {kept}", path.display());
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(panicked);
+    assert!(kept, "soak temp dir deleted after a panic (#63)");
+}
+
+/// A soak dropped normally, without a panic, still removes its temp dir.
+#[test]
+fn temp_dir_is_removed_when_the_soak_is_dropped_normally() {
+    let s = Soak::build(&[Kind::Mount]);
+    let path = s.tmp.path().to_path_buf();
+    drop(s);
+    assert!(!path.exists(), "soak temp dir left after a normal drop");
 }
