@@ -3054,4 +3054,111 @@ mod tests {
             "indexed names"
         );
     }
+
+    fn names_in(b: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(b)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".syncfs")
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn s(p: &[u8]) -> String {
+        String::from_utf8_lossy(p).into_owned()
+    }
+
+    /// Issue #58 fallback: the rename's source no longer names the file
+    /// here (a sideline moved it to its conflict name). The rename still
+    /// follows the file id to where it is now.
+    #[test]
+    fn rename_follows_the_file_id_when_from_no_longer_names_it() {
+        let h = start();
+        let id = FileId([0x5a; 16]);
+        let b = h.backing.path();
+        let c = conflict(b"g", id);
+        std::fs::write(b.join(s(&c)), b"moved\n").unwrap();
+        h.repl.state().index.insert(&c, id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Rename {
+                id: Some(id),
+                from: b"g".to_vec(),
+                to: b"g2".to_vec(),
+                flags: 0,
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        assert_eq!(names_in(b), vec!["g2".to_string()]);
+        assert_eq!(std::fs::read(b.join("g2")).unwrap(), b"moved\n");
+        assert_eq!(h.repl.state().index.get(b"g2"), Some(id));
+    }
+
+    /// Issue #101: a sideline of one link (h) of a file that also has
+    /// the link a moves h to the conflict name and keeps a.
+    #[test]
+    fn sideline_of_one_hard_link_moves_that_link() {
+        let h = start();
+        let id = FileId([0x59; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"one\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        let mut want = vec!["a".to_string(), s(&name)];
+        want.sort();
+        assert_eq!(names_in(b), want, "h moved to the conflict name, a kept");
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"a"), Some(id));
+        assert_eq!(st.index.get(b"h"), None);
+        assert_eq!(st.index.get(&name), Some(id));
+    }
+
+    /// Issue #58, sideline option 2 (chosen by Claude): when the file has
+    /// another link besides its source, a sideline moves the source to the
+    /// conflict name even on a node where the file won the live path.
+    /// This records that accepted rare case.
+    #[test]
+    fn sideline_moves_from_when_the_winner_here_has_another_link() {
+        let h = start();
+        let id = FileId([0x5b; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"winner\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        assert!(b.join("a").exists());
+        assert!(!b.join("h").exists());
+        assert!(b.join(s(&name)).exists());
+    }
 }
