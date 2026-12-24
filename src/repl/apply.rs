@@ -2244,6 +2244,21 @@ mod tests {
         }
     }
 
+    /// Stops the harness's background threads (the placement loop among
+    /// them) and waits for them to exit, so only the test's own placement
+    /// pass touches the files (issue #95). Unlike `shutdown`, replication
+    /// is left running afterwards, so a pass still does its work.
+    fn stop_background(h: &Harness) {
+        use std::sync::atomic::Ordering;
+        h.repl.stop.store(true, Ordering::SeqCst);
+        h.repl.cv.notify_all();
+        let threads = std::mem::take(&mut *crate::repl::core::lock(&h.repl.threads));
+        for t in threads {
+            let _ = t.join();
+        }
+        h.repl.stop.store(false, Ordering::SeqCst);
+    }
+
     fn place(h: &Harness) -> crate::repl::place::Pass {
         h.repl.place_winners(&mut std::collections::HashSet::new())
     }
@@ -2281,6 +2296,7 @@ mod tests {
     #[test]
     fn placement_leaves_a_file_that_holds_its_live_path() {
         let h = start();
+        stop_background(&h);
         let x = FileId([0x57; 16]);
         put(&h, b"f0", x, Some(ver_at(1, 3, 3)), b"payload\n");
         let pass = place(&h);
@@ -2296,6 +2312,7 @@ mod tests {
     #[test]
     fn placement_swaps_a_newer_conflict_copy_onto_the_live_path() {
         let h = start();
+        stop_background(&h);
         let lesser = FileId([0x2b; 16]);
         let greater = FileId([0x33; 16]);
         let g_side = conflict(b"a/f3", greater);
@@ -2343,6 +2360,7 @@ mod tests {
     #[test]
     fn placement_leaves_unknown_and_equal_versions_alone() {
         let h = start();
+        stop_background(&h);
         let live = FileId([0x51; 16]);
         let copy = FileId([0x52; 16]);
         let side = conflict(b"u", copy);
@@ -2376,6 +2394,7 @@ mod tests {
     #[test]
     fn placement_skips_a_locked_pair_and_retries() {
         let h = start();
+        stop_background(&h);
         let lesser = FileId([0x81; 16]);
         let greater = FileId([0x82; 16]);
         let g_side = conflict(b"k", greater);
