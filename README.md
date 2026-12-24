@@ -670,6 +670,9 @@ Consequences of path keys, by design:
   different names are not serialized. This is a known limitation.
 - During a rolling upgrade, xattr changes made on old (protocol-7) nodes
   are not replicated to new nodes (issue #59).
+- A conflict-name move (sideline) of a file that has another hard link
+  moves the named link even on a node where the file won that path
+  (issue #58).
 
 ### Errors
 

@@ -18,6 +18,33 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-24: #58: B, chosen by Claude; sideline multi-link: option 2, chosen by Claude
+
+**Issues:** [#58](https://github.com/oliverclaude/syncfs/issues/58),
+[#101](https://github.com/oliverclaude/syncfs/issues/101). Status: decided, not yet merged.
+
+**Problem.** Renaming one hard link of a file left the peer with the
+wrong names, and both nodes still reported in_sync. When a peer applied
+the rename, it looked the file up by id and used the file's first name
+in sorted order, not the name the entry said was moved. The sideline
+(conflict-name move) used the same lookup (#101).
+
+**Chosen by Claude:** B, 2026-12-24. local_path (src/repl/apply.rs)
+prefers the name it was given when that name still belongs to the file
+id, and otherwise follows the id (index.path_of). This applies to every
+caller: rename, link, sideline, attribute and xattr lookups.
+
+**Chosen by Claude:** sideline multi-link: option 2, 2026-12-24. With B,
+a sideline whose source still names the file would find src == from and
+skip it as "won here". So in Sideline apply, that skip applies only when
+from is the file's only name. If the file also has other links, from is
+moved to the conflict name to, as the node that made the sideline did.
+
+**Accepted rare case (part of option 2):** on a node where a file with
+another link won the live path, a sideline now moves from to the
+conflict name, where before it skipped only if from was the first name
+in sorted order.
+
 ## 2026-12-24: #59: B, new nodes ignore xattr entries that have no version
 
 **Issue:** [#59](https://github.com/oliverclaude/syncfs/issues/59). Status: decided, not yet merged.

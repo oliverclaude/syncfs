@@ -71,10 +71,16 @@ fn conflict_dir_id(id: FileId, version: Version) -> FileId {
 }
 
 impl Repl {
-    /// Where `id` lives locally: its indexed path, or `hint` if that path
-    /// is not taken by another file.
+    /// Where `id` lives locally: `hint` if it still names `id` (a file
+    /// with several hard links has several names, issue #58), else its
+    /// indexed path, or `hint` if that path is not taken by another file.
     fn local_path(&self, id: Option<FileId>, hint: &[u8]) -> Option<Vec<u8>> {
         let st = self.state();
+        if let Some(i) = id {
+            if st.index.get(hint) == Some(i) {
+                return Some(hint.to_vec());
+            }
+        }
         if let Some(p) = id.and_then(|i| st.index.path_of(&i)) {
             return Some(p.to_vec());
         }
@@ -629,7 +635,17 @@ impl Repl {
                 if src.as_slice() == to.as_slice() {
                     return Ok(false);
                 }
-                if src.as_slice() == from.as_slice() {
+                if src.as_slice() == from.as_slice()
+                    && self
+                        .state()
+                        .index
+                        .rec(id)
+                        .is_none_or(|r| r.paths.len() <= 1)
+                {
+                    // Won here. Only when `from` is the file's only name
+                    // (issue #58, sideline option 2): with other links,
+                    // move `from` to `to`, as the node that made the
+                    // sideline did.
                     return Ok(false);
                 }
                 if self.state().index.get(to).is_some_and(|d| d != *id) {
@@ -3005,5 +3021,160 @@ mod tests {
         ));
         assert_eq!(get("f"), vec![(b"user.old".to_vec(), b"3".to_vec())]);
         assert_eq!(get("d"), vec![(b"user.old".to_vec(), b"4".to_vec())]);
+    }
+
+    /// Issue #58: a peer's rename of one hard link (h -> h2 of the
+    /// file also named a) must move h, not the file's other link.
+    #[test]
+    fn rename_of_one_hard_link_moves_that_link() {
+        let h = start();
+        let id = FileId([0x58; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"one\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Rename {
+                id: Some(id),
+                from: b"h".to_vec(),
+                to: b"h2".to_vec(),
+                flags: 0,
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        let mut names: Vec<String> = std::fs::read_dir(b)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".syncfs")
+            .collect();
+        names.sort();
+        let indexed: Vec<Vec<u8>> = [b"a".as_slice(), b"h", b"h2"]
+            .iter()
+            .filter(|p| h.repl.state().index.get(p) == Some(id))
+            .map(|p| p.to_vec())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["a".to_string(), "h2".to_string()],
+            "backing names"
+        );
+        assert_eq!(
+            indexed,
+            vec![b"a".to_vec(), b"h2".to_vec()],
+            "indexed names"
+        );
+    }
+
+    fn names_in(b: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(b)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".syncfs")
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn s(p: &[u8]) -> String {
+        String::from_utf8_lossy(p).into_owned()
+    }
+
+    /// Issue #58 fallback: the rename's source no longer names the file
+    /// here (a sideline moved it to its conflict name). The rename still
+    /// follows the file id to where it is now.
+    #[test]
+    fn rename_follows_the_file_id_when_from_no_longer_names_it() {
+        let h = start();
+        let id = FileId([0x5a; 16]);
+        let b = h.backing.path();
+        let c = conflict(b"g", id);
+        std::fs::write(b.join(s(&c)), b"moved\n").unwrap();
+        h.repl.state().index.insert(&c, id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Rename {
+                id: Some(id),
+                from: b"g".to_vec(),
+                to: b"g2".to_vec(),
+                flags: 0,
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        assert_eq!(names_in(b), vec!["g2".to_string()]);
+        assert_eq!(std::fs::read(b.join("g2")).unwrap(), b"moved\n");
+        assert_eq!(h.repl.state().index.get(b"g2"), Some(id));
+    }
+
+    /// Issue #101: a sideline of one link (h) of a file that also has
+    /// the link a moves h to the conflict name and keeps a.
+    #[test]
+    fn sideline_of_one_hard_link_moves_that_link() {
+        let h = start();
+        let id = FileId([0x59; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"one\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        let mut want = vec!["a".to_string(), s(&name)];
+        want.sort();
+        assert_eq!(names_in(b), want, "h moved to the conflict name, a kept");
+        let st = h.repl.state();
+        assert_eq!(st.index.get(b"a"), Some(id));
+        assert_eq!(st.index.get(b"h"), None);
+        assert_eq!(st.index.get(&name), Some(id));
+    }
+
+    /// Issue #58, sideline option 2 (chosen by Claude): when the file has
+    /// another link besides its source, a sideline moves the source to the
+    /// conflict name even on a node where the file won the live path.
+    /// This records that accepted rare case.
+    #[test]
+    fn sideline_moves_from_when_the_winner_here_has_another_link() {
+        let h = start();
+        let id = FileId([0x5b; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"winner\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        assert!(b.join("a").exists());
+        assert!(!b.join("h").exists());
+        assert!(b.join(s(&name)).exists());
     }
 }
