@@ -18,6 +18,39 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-25: #56: option 1, keep the directory and the new child: a late rmdir of a directory that gained a child the remover had not seen is skipped, and a missing parent is recreated for the child. Chosen by Claude (2026-12-25).
+
+**Issue:** [#56](https://github.com/oliverclaude/syncfs/issues/56). Status: decided, not yet merged.
+
+**Problem.** During a handoff gap, node 1 removed the empty directory
+`d` and stopped before node 2 applied it; node 2, after
+`handoff_gap_timeout`, created a file or subdirectory inside `d`.
+When node 1 returned, node 2 skipped the late rmdir ("Directory not
+empty"), and node 1 skipped the child's create ("No such file or
+directory"), so the nodes differed. The late-remove check looks only at
+the stamp of `d` itself, and a child does not stamp its directory. A
+killed node 1 hid this, because the compare after an unclean stop
+restored `d` and the child from node 2.
+
+**Options.**
+1. Keep the directory and the new child on every node.
+2. Let the rmdir win, and save the child under a conflict name.
+3. Keep `d` deleted, and keep the directory and its child in a conflict directory.
+
+**Chosen by Claude (2026-12-25):** option 1, keep the directory and the
+new child. A late rmdir of a directory with something under it that the
+remover had not seen is skipped. Each node remembers the directories it
+removed (persisted `removed_dirs`, with their ids). When a create
+fails because its parent is missing and that parent is a directory this
+node removed, the parent is made again with its old id, then the child
+is created.
+
+**Open follow-ups:** [#105](https://github.com/oliverclaude/syncfs/issues/105)
+(late rename of a directory that got a new child during the gap) and
+[#106](https://github.com/oliverclaude/syncfs/issues/106) (late rmdir of
+a directory a peer renamed a file into during the gap) are not fixed
+here.
+
 ## 2026-12-25: #57: closed as fixed by #54 (30488ab, prepare_rename adopts the id of an untouched pre-existing file); regression test added. Chosen by Claude (2026-12-25).
 
 **Issue:** [#57](https://github.com/oliverclaude/syncfs/issues/57). Status: decided, not yet merged.
