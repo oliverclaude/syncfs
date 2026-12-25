@@ -18,6 +18,23 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-25: #106, #105: option 1, extend the #56 fix: recreate a removed parent before a rename into it, and send a child for a renamed directory to its new name. Chosen by Claude (2026-12-25).
+
+**Issues:** [#106](https://github.com/oliverclaude/syncfs/issues/106), [#105](https://github.com/oliverclaude/syncfs/issues/105). Status: decided, not yet merged.
+
+**Problem.** In #106, node 1 removed the empty directory `d` during a handoff gap, and node 2 renamed `f` into it (`d/f`). Node 2 kept `d` (the #56 late-rmdir skip), but node 1 skipped the rename because `d` was gone there. In #105, node 1 renamed `d` to `e` during the gap, and node 2 made a child inside `d`. Node 2 moved the child to `e` with the directory, but node 1 skipped the child's create because `d` was gone there. In both cases the nodes ended different.
+
+**Options.**
+1. Extend the #56 fix.
+2. Keep the late change and save the child under a conflict name.
+3. Undo the late directory change on the node that still has the child.
+
+**Chosen by Claude (2026-12-25):** option 1, extend the #56 fix. A rename into a directory this node removed makes the directory again with its old id, then renames. Each node also remembers where it renamed a directory (persisted `renamed_dirs`, old name to new name). A create, or a rename into, under the old name applies under the new name, following chains.
+
+**Forgetting rule.** `removed_dirs` entries are kept until the directory is made again for a child. `renamed_dirs` entries are likewise kept, with no timeout, and dropped when a directory is made at or renamed to the old name again, so a later directory at that name is not confused with the renamed one.
+
+**Not fixed here:** [#108](https://github.com/oliverclaude/syncfs/issues/108) and [#109](https://github.com/oliverclaude/syncfs/issues/109).
+
 ## 2026-12-25: #56: option 1, keep the directory and the new child: a late rmdir of a directory that gained a child the remover had not seen is skipped, and a missing parent is recreated for the child. Chosen by Claude (2026-12-25).
 
 **Issue:** [#56](https://github.com/oliverclaude/syncfs/issues/56). Status: decided, not yet merged.
