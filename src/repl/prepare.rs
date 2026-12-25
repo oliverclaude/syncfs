@@ -309,6 +309,9 @@ impl Repl {
             self.displace_last_link(&mut st, &path);
         }
         let occupied = self.backing.exists(&path);
+        if kind == NodeKind::Dir {
+            super::core::note_dir_present(&mut st, &path);
+        }
         st.index.insert(&path, id);
         let seq = self.append(
             &mut st,
@@ -413,6 +416,15 @@ impl Repl {
                     st.sessions.remove(&d.id);
                 }
             }
+        }
+        // Issue #105: remember where a renamed directory went.
+        if !exchange
+            && self
+                .backing
+                .stat(&from)
+                .is_ok_and(|s| super::backing::kind_of(&s) == NodeKind::Dir)
+        {
+            super::core::note_dir_renamed(&mut st, &from, &to);
         }
         let seq = self.append(
             &mut st,

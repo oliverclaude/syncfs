@@ -267,6 +267,34 @@ impl Repl {
         under.into_iter().any(|k| self.unseen(origin, k))
     }
 
+    /// Where directory `dir` went if it was renamed away here (issue
+    /// #105), following a chain of renames (d to e to g). `None` if it
+    /// was not renamed away, or it is there again.
+    fn renamed_away_to(&self, dir: &[u8]) -> Option<Vec<u8>> {
+        if self.backing.exists(dir) {
+            return None;
+        }
+        let st = self.state();
+        let mut cur = st.renamed_dirs.get(dir)?.clone();
+        for _ in 0..st.renamed_dirs.len() {
+            if self.backing.exists(&cur) {
+                return Some(cur);
+            }
+            cur = st.renamed_dirs.get(&cur)?.clone();
+        }
+        None
+    }
+
+    /// `path` with its parent directory, if that was renamed away here
+    /// (issue #105), replaced by the directory's new path.
+    fn under_renamed_parent(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let i = path.iter().rposition(|b| *b == b'/')?;
+        let new_parent = self.renamed_away_to(&path[..i])?;
+        let mut n = new_parent;
+        n.extend_from_slice(&path[i..]);
+        Some(n)
+    }
+
     /// If `path`'s parent directory was removed here (issue #56), makes it
     /// again with the id it had. `Ok(false)`: the parent was not removed
     /// here, or `path` has no parent.
@@ -514,6 +542,31 @@ impl Repl {
         if let Some(e) = self.redirected(origin, entry) {
             return self.apply_here(origin, via, &e);
         }
+        // Issue #105: a child made under a directory that was renamed
+        // away here (during a handoff gap) applies under its new name.
+        let moved = match entry {
+            Entry::Create { path, .. } => self.under_renamed_parent(path).map(|p| {
+                let mut e = entry.clone();
+                if let Entry::Create { path, .. } = &mut e {
+                    *path = p;
+                }
+                e
+            }),
+            Entry::Rename { to, .. } => self.under_renamed_parent(to).map(|p| {
+                let mut e = entry.clone();
+                if let Entry::Rename { to, .. } = &mut e {
+                    *to = p;
+                }
+                e
+            }),
+            _ => None,
+        };
+        if let Some(e) = moved {
+            log::warn!(
+                "replication: entry from node {origin} names a child of a directory renamed away here; applying it under the new name"
+            );
+            return self.apply_here(origin, via, &e);
+        }
         self.apply_here(origin, via, entry)
     }
 
@@ -586,6 +639,9 @@ impl Repl {
                 }
                 {
                     let mut st = self.state();
+                    if *kind == crate::net::wire::NodeKind::Dir {
+                        super::core::note_dir_present(&mut st, path);
+                    }
                     self.displace_last_link(&mut st, path);
                     st.index.insert(path, *id);
                 }
@@ -820,7 +876,22 @@ impl Repl {
                 }
                 let to = lost_to.as_ref().unwrap_or(to);
                 let (moved, replaced) = (self.backing.stat(&src).ok(), self.backing.stat(to).ok());
-                if let Err(e) = self.backing.rename(&src, to, *flags) {
+                let moved_dir = moved
+                    .as_ref()
+                    .is_some_and(|s| super::backing::kind_of(s) == crate::net::wire::NodeKind::Dir);
+                let mut renamed = self.backing.rename(&src, to, *flags);
+                // Issue #106: the destination's parent directory was
+                // removed here, and this rename into it was made during a
+                // handoff gap: make the directory again, then rename.
+                if let Err(e) = &renamed {
+                    if e.kind() == io::ErrorKind::NotFound
+                        && self.backing.exists(&src)
+                        && self.restore_removed_parent(to)?
+                    {
+                        renamed = self.backing.rename(&src, to, *flags);
+                    }
+                }
+                if let Err(e) = renamed {
                     // The FileId is indexed here but its file is missing
                     // (a stale record): the move cannot happen, but the
                     // record can still be moved to `to`, so a later Data
@@ -864,6 +935,10 @@ impl Repl {
                 self.note_moved(&src, moved.as_ref());
                 self.note_moved(to, replaced.as_ref());
                 let mut st = self.state();
+                // Issue #105: remember where a renamed directory went.
+                if moved_dir && *flags & libc::RENAME_EXCHANGE == 0 {
+                    super::core::note_dir_renamed(&mut st, &src, to);
+                }
                 if *flags & libc::RENAME_EXCHANGE != 0 {
                     st.index.exchange(&src, to);
                 } else {
