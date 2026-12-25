@@ -3096,6 +3096,15 @@ fn too_slow(c: &mut Cluster, times: &[(&str, Duration)], check: &str, limit: Dur
     panic!("{report}");
 }
 
+/// One timed write of `name` to `f` on node 2, as `reconnect_waits_are_short`
+/// measures it: the wall-clock time of the write.
+fn timed_write(c: &mut Cluster, m2: &std::path::Path, name: &str) -> Duration {
+    let _ = c;
+    let t = Instant::now();
+    std::fs::write(m2.join("f"), name).unwrap();
+    t.elapsed()
+}
+
 /// The reconnect wait stays short: a peer leaving costs nothing, a peer
 /// coming back delays the next change by at most a moment.
 #[test]
@@ -3106,9 +3115,7 @@ fn reconnect_waits_are_short() {
     let m2 = c.node(2).mnt();
     let mut times: Vec<(&str, Duration)> = Vec::new();
     let mut timed = |c: &mut Cluster, name: &'static str, limit: Duration| {
-        let t = Instant::now();
-        std::fs::write(m2.join("f"), name).unwrap();
-        let took = t.elapsed();
+        let took = timed_write(c, &m2, name);
         times.push((name, took));
         if took >= limit {
             too_slow(c, &times, name, limit);
@@ -4722,4 +4729,44 @@ fn late_rename_of_a_dir_with_a_new_subdir_converges() {
 fn late_rename_of_a_dir_with_a_new_file_converges_after_a_kill() {
     require_fuse!();
     late_dir_rename_with_new_child("x", true);
+}
+
+/// Issue #46: a write that is slow only because node 2's process did not
+/// run (a scheduling stall, seen as a pause) must not fail the 500 ms
+/// check. Node 2 is stopped for about 800 ms while a timed write is in
+/// flight, as the CI failure's 816 ms write would be.
+#[test]
+fn reconnect_wait_check_ignores_a_pause_during_the_write() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m2 = c.node(2).mnt();
+    std::fs::write(m2.join("f"), b"warm").unwrap();
+    let short = Duration::from_millis(500);
+    for round in 0..3 {
+        let pid = c.node(2).child.as_ref().unwrap().id() as i32;
+        let path = m2.clone();
+        let h = std::thread::spawn(move || {
+            let t = Instant::now();
+            std::fs::write(path.join("f"), format!("stall{round}")).unwrap();
+            t.elapsed()
+        });
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(800));
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        let wall = h.join().unwrap();
+        // The same accounting reconnect_waits_are_short applies to a write.
+        let counted = counted_write_time(&c, wall);
+        eprintln!("stall round {round}: wall {wall:?}, counted {counted:?}");
+        assert!(
+            counted < short,
+            "round {round}: write counted {counted:?} (wall {wall:?}), over {short:?}"
+        );
+    }
+}
+
+/// The time a timed write counts against its limit. Before the #46 fix
+/// this is the wall-clock time.
+fn counted_write_time(_c: &Cluster, wall: Duration) -> Duration {
+    wall
 }
