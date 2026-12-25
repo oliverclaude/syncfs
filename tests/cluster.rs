@@ -4521,3 +4521,38 @@ fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
     eprintln!("locks after close: {}", locks["held"]);
     assert_eq!(locks["held"], 0, "leaked hold: {locks:#}");
 }
+
+/// Issue #57 (#42 test 2): node 1 renames f to g and dies before node 2
+/// applies it; node 2 writes f. After node 1 returns, the nodes must
+/// converge. Guards #57, fixed by #54 (commit 30488ab: prepare_rename
+/// adopts the id of an untouched pre-existing file).
+#[test]
+fn handoff_gap_write_to_a_peers_rename_source_converges() {
+    require_fuse!();
+    let (mut c, gate) = gap_cluster("30s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.node(1).kill();
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(m2.join("f"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"written after\n"));
+    std::thread::sleep(Duration::from_millis(500));
+    eprintln!(
+        "after write: n1 {:?} n2 {:?}",
+        contents(&c.node(1).backing()),
+        contents(&c.node(2).backing())
+    );
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    eprintln!(
+        "end: n1 {:?} n2 {:?}",
+        contents(&c.node(1).backing()),
+        contents(&c.node(2).backing())
+    );
+}
