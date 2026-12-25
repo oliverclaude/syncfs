@@ -18,6 +18,19 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-25: #46: option 2, keep the 500 ms limit and discount a logged pause. Chosen by Claude (2026-12-25). Subtracting rather than retrying: bot default, Claude did not choose.
+
+**Issue:** [#46](https://github.com/oliverclaude/syncfs/issues/46). Status: decided, not yet merged.
+
+**Problem.** `reconnect_waits_are_short` failed once in CI when a write took 816 ms, over its 500 ms limit. The original log was lost. Locally the writes take a few ms, and a pause of node 2 followed by a write does not slow that write (4-7 ms). Stopping node 2 for about 800 ms while a timed write is in flight makes that write take about 805 ms, which matches the failure: the stall itself is inside the measured time.
+
+**Options.**
+1. Raise the 500 ms limit.
+2. Keep the 500 ms limit, but do not fail a write that was slow because node 2 logged a pause.
+3. Change the product reconnect check.
+
+**Chosen by Claude (2026-12-25 20:54 SAST):** option 2. The 500 ms limit stays. A timed write counts its wall-clock time minus any "this process did not run for N ms" that node 2 logged while the write was in flight. Subtracting rather than retrying the write once was the bot default; Claude did not choose that detail. The node log has no timestamps, so a pause line that appears between the start and the end of the write is taken as a pause that ended during it. Test only; product behaviour is unchanged.
+
 ## 2026-12-25: #106, #105: option 1, extend the #56 fix: recreate a removed parent before a rename into it, and send a child for a renamed directory to its new name. Chosen by Claude (2026-12-25).
 
 **Issues:** [#106](https://github.com/oliverclaude/syncfs/issues/106), [#105](https://github.com/oliverclaude/syncfs/issues/105). Status: decided, not yet merged.
