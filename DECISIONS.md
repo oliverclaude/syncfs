@@ -18,6 +18,23 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-25: #57: closed as fixed by #54 (30488ab, prepare_rename adopts the id of an untouched pre-existing file); regression test added. Chosen by Claude (2026-12-25).
+
+**Issue:** [#57](https://github.com/oliverclaude/syncfs/issues/57). Status: decided, not yet merged.
+
+**Problem.** In #42 test 2, node 1 renamed `f` to `g` and died before
+node 2 applied it; node 2 wrote `f`. On builds before #54 the nodes
+never converged afterwards.
+
+**Finding.** The failure does not reproduce on main (9 of 9 runs
+converge). It diverges on builds from before 30488ab (d6dbf8c 3 of 3,
+b5f9d94 1 of 1). 30488ab (#54, PR #55) made `prepare_rename` adopt the
+id of an untouched pre-existing file, so the rename names the file and
+the new path is indexed under that id.
+
+**Chosen by Claude (2026-12-25):** option 1, close #57 as fixed by #54
+and add the convergence test as a regression test.
+
 ## 2026-12-24: #58: B, chosen by Claude; sideline multi-link: option 2, chosen by Claude
 
 **Issues:** [#58](https://github.com/oliverclaude/syncfs/issues/58),
