@@ -129,6 +129,13 @@ pub(crate) struct State {
     /// `redirects`.
     pub removed_dirs: BTreeMap<Vec<u8>, FileId>,
     pub removed_dirs_changed: bool,
+    /// Directories this node renamed away, old path -> new path (issue
+    /// #105): a child made under the old path during a handoff gap
+    /// arrives after the rename, and applies under the new path.
+    /// Persisted like removed_dirs; an entry is dropped when a
+    /// directory is made at or renamed to the old path again.
+    pub renamed_dirs: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub renamed_dirs_changed: bool,
 }
 
 /// A directory's last attribute or extended attribute change (issue #54).
@@ -143,6 +150,28 @@ pub(crate) const DIR_CHANGES_KEY: &[u8] = b"dir_changes";
 pub(crate) const REDIRECTS_KEY: &[u8] = b"redirects";
 
 pub(crate) const REMOVED_DIRS_KEY: &[u8] = b"removed_dirs";
+
+pub(crate) const RENAMED_DIRS_KEY: &[u8] = b"renamed_dirs";
+
+/// Records that directory from was renamed to to here (issue #105).
+/// A directory made at to again ends an earlier rename away from to.
+pub(crate) fn note_dir_renamed(st: &mut State, from: &[u8], to: &[u8]) {
+    if st.renamed_dirs.remove(to).is_some() {
+        st.renamed_dirs_changed = true;
+    }
+    if from != to {
+        st.renamed_dirs.insert(from.to_vec(), to.to_vec());
+        st.renamed_dirs_changed = true;
+    }
+}
+
+/// A directory is at path again: an earlier rename away from it no
+/// longer says where its children go (issue #105).
+pub(crate) fn note_dir_present(st: &mut State, path: &[u8]) {
+    if st.renamed_dirs.remove(path).is_some() {
+        st.renamed_dirs_changed = true;
+    }
+}
 
 const CLEAN_KEY: &[u8] = b"clean";
 pub(crate) const LINKS_SCANNED_KEY: &[u8] = b"links_scanned";
@@ -475,6 +504,11 @@ impl Repl {
                     None => BTreeMap::new(),
                 },
                 removed_dirs_changed: false,
+                renamed_dirs: match store.get(Table::Meta, RENAMED_DIRS_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                renamed_dirs_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -1416,6 +1450,13 @@ impl Repl {
                 Table::Meta,
                 REDIRECTS_KEY.to_vec(),
                 Some(encode(&st.redirects)),
+            ));
+        }
+        if std::mem::take(&mut st.renamed_dirs_changed) {
+            ops.push((
+                Table::Meta,
+                RENAMED_DIRS_KEY.to_vec(),
+                Some(encode(&st.renamed_dirs)),
             ));
         }
         if std::mem::take(&mut st.removed_dirs_changed) {

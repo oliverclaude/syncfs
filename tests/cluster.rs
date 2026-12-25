@@ -4623,3 +4623,103 @@ fn late_rmdir_of_a_dir_with_a_new_file_keeps_both_after_a_kill() {
     require_fuse!();
     late_rmdir_with_new_child("x", true);
 }
+
+/// Issue #106: node 1 removes the empty directory d and stops (or is
+/// killed) before node 2 applies it; node 2, after the gap timeout,
+/// renames f into d (d/f). Both nodes must end with the same tree.
+fn late_rmdir_with_renamed_in_child(kill: bool) {
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    wait_for("node 2 has d", || {
+        c.node(2).backing().join("d").is_dir().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::remove_dir(m1.join("d")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    if kill {
+        c.node(1).kill();
+    } else {
+        c.node(1).stop();
+    }
+    eventually("node 2 renames f into d after the gap", || {
+        std::fs::rename(m2.join("f"), m2.join("d/f"))
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        assert_eq!(kept(&c, n, "d/f"), ["initial\n"], "node {n}");
+    }
+}
+
+/// Issue #106: f renamed into d during the gap survives node 1's late
+/// rmdir of d, on both nodes (node 1 stopped cleanly).
+#[test]
+fn late_rmdir_of_a_dir_a_peer_renamed_a_file_into_keeps_both() {
+    require_fuse!();
+    late_rmdir_with_renamed_in_child(false);
+}
+
+/// Issue #106: the same with node 1 killed instead of stopped.
+#[test]
+fn late_rmdir_of_a_dir_a_peer_renamed_a_file_into_keeps_both_after_a_kill() {
+    require_fuse!();
+    late_rmdir_with_renamed_in_child(true);
+}
+
+/// Issue #105: node 1 renames the empty directory d to e and stops (or
+/// is killed) before node 2 applies it; node 2, after the gap timeout,
+/// makes `child` inside d. Both nodes must end with the same tree.
+fn late_dir_rename_with_new_child(child: &str, kill: bool) {
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    wait_for("node 2 has d", || {
+        c.node(2).backing().join("d").is_dir().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::rename(m1.join("d"), m1.join("e")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    if kill {
+        c.node(1).kill();
+    } else {
+        c.node(1).stop();
+    }
+    let at = m2.join("d").join(child);
+    eventually("node 2 makes the child after the gap", || {
+        if child == "s" {
+            std::fs::create_dir(&at)
+        } else {
+            std::fs::write(&at, b"child\n")
+        }
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+}
+
+/// Issue #105: a new file d/x made during the gap follows node 1's late
+/// rename of d to e, on both nodes (node 1 stopped cleanly).
+#[test]
+fn late_rename_of_a_dir_with_a_new_file_converges() {
+    require_fuse!();
+    late_dir_rename_with_new_child("x", false);
+}
+
+/// Issue #105: a new subdirectory d/s made during the gap follows node
+/// 1's late rename of d to e, on both nodes (node 1 stopped cleanly).
+#[test]
+fn late_rename_of_a_dir_with_a_new_subdir_converges() {
+    require_fuse!();
+    late_dir_rename_with_new_child("s", false);
+}
+
+/// Issue #105: the new-file case with node 1 killed instead of stopped.
+#[test]
+fn late_rename_of_a_dir_with_a_new_file_converges_after_a_kill() {
+    require_fuse!();
+    late_dir_rename_with_new_child("x", true);
+}
