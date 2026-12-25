@@ -252,6 +252,59 @@ impl Repl {
         })
     }
 
+    /// Whether something under directory `path` here was changed by an
+    /// entry that `origin`'s entry being applied was made without (a
+    /// child made during a handoff gap, issue #56).
+    fn unseen_child(&self, origin: NodeId, path: &[u8]) -> bool {
+        let under: Vec<FileId> = {
+            let st = self.state();
+            st.index
+                .paths()
+                .filter(|p| p.len() > path.len() && p.starts_with(path) && p[path.len()] == b'/')
+                .filter_map(|p| st.index.get(p))
+                .collect()
+        };
+        under.into_iter().any(|k| self.unseen(origin, k))
+    }
+
+    /// If `path`'s parent directory was removed here (issue #56), makes it
+    /// again with the id it had. `Ok(false)`: the parent was not removed
+    /// here, or `path` has no parent.
+    fn restore_removed_parent(&self, path: &[u8]) -> Result<bool, ApplyError> {
+        let Some(i) = path.iter().rposition(|b| *b == b'/') else {
+            return Ok(false);
+        };
+        let parent = &path[..i];
+        let Some(id) = self.state().removed_dirs.get(parent).copied() else {
+            return Ok(false);
+        };
+        if self.backing.exists(parent) {
+            return Ok(false);
+        }
+        let attrs = crate::net::wire::Attrs {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: (0, 0),
+            atime: (0, 0),
+        };
+        self.backing
+            .create(parent, crate::net::wire::NodeKind::Dir, &attrs, 0, &[])
+            .map_err(skip)?;
+        {
+            let mut st = self.state();
+            st.index.insert(parent, id);
+            st.removed_dirs.remove(parent);
+            st.removed_dirs_changed = true;
+        }
+        self.invalidate_entry(parent);
+        log::warn!(
+            "replication: {} was removed here before a child made inside it during a handoff gap arrived; making the directory again",
+            String::from_utf8_lossy(parent)
+        );
+        Ok(true)
+    }
+
     /// Whether the file at `path` here had a change `origin`'s entry
     /// being applied was made without (see [`Repl::unseen`]).
     fn late_at(&self, origin: NodeId, path: &[u8]) -> bool {
@@ -520,9 +573,17 @@ impl Repl {
                         "another file has this path here",
                     )));
                 }
-                self.backing
-                    .create(path, *kind, attrs, *rdev, target)
-                    .map_err(skip)?;
+                // Issue #56: the parent directory was removed here, and
+                // this child was made inside it during a handoff gap:
+                // make the directory again, then the child.
+                if let Err(e) = self.backing.create(path, *kind, attrs, *rdev, target) {
+                    if e.kind() != io::ErrorKind::NotFound || !self.restore_removed_parent(path)? {
+                        return Err(skip(e));
+                    }
+                    self.backing
+                        .create(path, *kind, attrs, *rdev, target)
+                        .map_err(skip)?;
+                }
                 {
                     let mut st = self.state();
                     self.displace_last_link(&mut st, path);
@@ -559,6 +620,18 @@ impl Repl {
                 }
                 self.cv.notify_all();
                 Ok(true)
+            }
+            Entry::Remove {
+                path, dir: true, ..
+            } if self.unseen_child(origin, path) => {
+                // Issue #56: the directory here gained a child the remover
+                // had not seen (made during a handoff gap): it stays, with
+                // the child.
+                log::warn!(
+                    "replication: remove of directory {} from node {origin} was made without a child made here; keeping the directory",
+                    String::from_utf8_lossy(path)
+                );
+                Ok(false)
             }
             Entry::Remove { path, .. } if self.late_at(origin, path) => {
                 // Issue #54: the file here was changed after what the
@@ -609,6 +682,7 @@ impl Repl {
                         return Ok(false);
                     }
                 }
+                let known_id = known;
                 let res = self.backing.remove(path, *dir);
                 self.invalidate_entry(path);
                 let mut st = self.state();
@@ -616,6 +690,13 @@ impl Repl {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(skip(e)),
+                }
+                if *dir {
+                    // Issue #56: remember the removed directory for a child
+                    // made inside it during a handoff gap.
+                    let did = id.or(known_id).unwrap_or_else(|| FileId::adopted(path));
+                    st.removed_dirs.insert(path.clone(), did);
+                    st.removed_dirs_changed = true;
                 }
                 if let Some(gone) = st.index.remove_path(path) {
                     if st.index.rec(&gone).is_none() {

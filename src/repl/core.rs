@@ -123,6 +123,12 @@ pub(crate) struct State {
     /// conflict directory carries it. Persisted like `redirects`.
     pub dir_changes: BTreeMap<FileId, DirChange>,
     pub dir_changes_changed: bool,
+    /// Directories this node removed, by path, with their id (issue #56):
+    /// a child created inside one during a handoff gap arrives after the
+    /// removal, and the directory is made again for it. Persisted like
+    /// `redirects`.
+    pub removed_dirs: BTreeMap<Vec<u8>, FileId>,
+    pub removed_dirs_changed: bool,
 }
 
 /// A directory's last attribute or extended attribute change (issue #54).
@@ -135,6 +141,8 @@ pub(crate) enum DirChange {
 pub(crate) const DIR_CHANGES_KEY: &[u8] = b"dir_changes";
 
 pub(crate) const REDIRECTS_KEY: &[u8] = b"redirects";
+
+pub(crate) const REMOVED_DIRS_KEY: &[u8] = b"removed_dirs";
 
 const CLEAN_KEY: &[u8] = b"clean";
 pub(crate) const LINKS_SCANNED_KEY: &[u8] = b"links_scanned";
@@ -462,6 +470,11 @@ impl Repl {
                     None => BTreeMap::new(),
                 },
                 dir_changes_changed: false,
+                removed_dirs: match store.get(Table::Meta, REMOVED_DIRS_KEY)? {
+                    Some(v) => decode(&v)?,
+                    None => BTreeMap::new(),
+                },
+                removed_dirs_changed: false,
             }),
             cv: Condvar::new(),
             flusher: Arc::clone(&flusher),
@@ -1010,6 +1023,13 @@ impl Repl {
                     return Ok(());
                 }
                 let id = s.index.remove_path(&path);
+                if is_dir {
+                    // Issue #56: remember the removed directory for a child
+                    // made inside it during a handoff gap.
+                    let did = id.unwrap_or_else(|| FileId::adopted(&path));
+                    s.removed_dirs.insert(path.clone(), did);
+                    s.removed_dirs_changed = true;
+                }
                 let last_link = !is_dir && id.is_some_and(|id| s.index.rec(&id).is_none());
                 if let Some(id) = id {
                     if s.index.rec(&id).is_none() {
@@ -1396,6 +1416,13 @@ impl Repl {
                 Table::Meta,
                 REDIRECTS_KEY.to_vec(),
                 Some(encode(&st.redirects)),
+            ));
+        }
+        if std::mem::take(&mut st.removed_dirs_changed) {
+            ops.push((
+                Table::Meta,
+                REMOVED_DIRS_KEY.to_vec(),
+                Some(encode(&st.removed_dirs)),
             ));
         }
         if std::mem::take(&mut st.dir_changes_changed) {

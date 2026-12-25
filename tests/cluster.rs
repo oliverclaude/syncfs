@@ -4556,3 +4556,70 @@ fn handoff_gap_write_to_a_peers_rename_source_converges() {
         contents(&c.node(2).backing())
     );
 }
+
+/// Issue #56: node 1 removes the empty directory d and stops cleanly
+/// before node 2 applies it; node 2, after the gap timeout, makes `child`
+/// inside d. When node 1 returns, its late rmdir meets a directory that
+/// is no longer empty: d and the new child stay on every node.
+fn late_rmdir_with_new_child(child: &str, kill: bool) {
+    let (mut c, gate) = gap_cluster("2s");
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    std::fs::create_dir(m1.join("d")).unwrap();
+    wait_for("node 2 has d", || {
+        c.node(2).backing().join("d").is_dir().then_some(())
+    });
+    std::fs::write(&gate, b"1").unwrap();
+    std::fs::remove_dir(m1.join("d")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    if kill {
+        c.node(1).kill();
+    } else {
+        c.node(1).stop();
+    }
+    let at = m2.join("d").join(child);
+    eventually("node 2 makes the child after the gap", || {
+        if child == "s" {
+            std::fs::create_dir(&at)
+        } else {
+            std::fs::write(&at, b"child\n")
+        }
+    });
+    std::fs::remove_file(&gate).unwrap();
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+    for n in [1, 2] {
+        let t = tree(&c.node(n).backing());
+        assert!(t.contains_key("d"), "node {n} lost d: {t:?}");
+        let p = format!("d/{child}");
+        assert!(t.contains_key(&p), "node {n} lost {p}: {t:?}");
+    }
+    if child == "x" {
+        for n in [1, 2] {
+            assert_eq!(kept(&c, n, "d/x"), ["child\n"], "node {n}");
+        }
+    }
+}
+
+/// Issue #56: a new file d/x made during the gap survives node 1's late
+/// rmdir of d, on both nodes (node 1 stopped cleanly).
+#[test]
+fn late_rmdir_of_a_dir_with_a_new_file_keeps_both() {
+    require_fuse!();
+    late_rmdir_with_new_child("x", false);
+}
+
+/// Issue #56: a new subdirectory d/s made during the gap survives node
+/// 1's late rmdir of d, on both nodes (node 1 stopped cleanly).
+#[test]
+fn late_rmdir_of_a_dir_with_a_new_subdir_keeps_both() {
+    require_fuse!();
+    late_rmdir_with_new_child("s", false);
+}
+
+/// Issue #56: the same with node 1 killed instead of stopped.
+#[test]
+fn late_rmdir_of_a_dir_with_a_new_file_keeps_both_after_a_kill() {
+    require_fuse!();
+    late_rmdir_with_new_child("x", true);
+}

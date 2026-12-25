@@ -475,6 +475,13 @@ impl Repl {
             (Some(id), Some(version), lineage, seq)
         } else {
             let id = st.index.remove_path(&path);
+            if dir {
+                // Issue #56: remember the removed directory for a child
+                // made inside it during a handoff gap.
+                let did = id.unwrap_or_else(|| FileId::adopted(&path));
+                st.removed_dirs.insert(path.clone(), did);
+                st.removed_dirs_changed = true;
+            }
             let last_link = !dir && id.is_some_and(|id| st.index.rec(&id).is_none());
             if let Some(id) = id {
                 if st.index.rec(&id).is_none() {
