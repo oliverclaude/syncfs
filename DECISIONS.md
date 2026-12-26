@@ -18,6 +18,23 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-26: #44: option 1, the soak checker accepts a conflict copy when any node had a fault at or after the saved write. Chosen by Claude (2026-12-26).
+
+**Issue:** [#44](https://github.com/oliverclaude/syncfs/issues/44). Status: decided, not yet merged.
+
+**Problem.** The partition,kill soak rejected conflict copies whose saved write was by a node that was not cut off or restarted after that write. A cluster test on main shows the copy can be legitimate: after a handoff gap, a node that was away comes back with a newer file that wins, and the file kept aside is the one written by the node that stayed up.
+
+**Options.**
+1. Accept a copy when any node had a fault at or after the saved write started.
+2. Accept a copy when the other node, the one whose file won or that was away, was cut off or restarted.
+3. Change the product so the staying node's file is not moved aside.
+
+**Chosen by Claude (2026-12-26 05:27 SAST):** option 1. The soak checker accepts a conflict copy when any node had a fault (cut off, killed, or restarted) at or after the saved write started, not only the node that wrote it. Checker only; no product change.
+
+**Known looseness.** An unrelated fault after the write also excuses the copy, so a truly spurious copy can pass if some node had a fault afterwards.
+
+**Remaining case.** Of the 4 kept copies, 3 now pass. 0x5 r1 still fails: its saved write started at 28.8 s, and the last fault event was a heal at 28.4 s, so no node had a fault at or after the write.
+
 ## 2026-12-25: #46: option 2, keep the 500 ms limit and discount a logged pause. Chosen by Claude (2026-12-25). Subtracting rather than retrying: bot default, Claude did not choose.
 
 **Issue:** [#46](https://github.com/oliverclaude/syncfs/issues/46). Status: decided, not yet merged.
