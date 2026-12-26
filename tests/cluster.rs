@@ -4803,5 +4803,28 @@ fn reconnect_wait_check_ignores_a_pause_during_the_write() {
             counted < short,
             "round {round}: write counted {counted:?} (wall {wall:?}), over {short:?}"
         );
+        // Issue #116, option 1: the pause drops node 2's peers. Before the
+        // next write is timed, wait until they are connected again, node 2
+        // has quorum, and it is no longer rejoining (caught up). Otherwise
+        // the next write can count the reconnect wait, or fail with EROFS
+        // while node 2 has no quorum.
+        if round < 2 {
+            c.converge("node 2's peers back after the pause");
+            let t = Instant::now();
+            loop {
+                let rejoining = c
+                    .node(2)
+                    .status("replication")
+                    .map(|r| r["rejoining"] == true);
+                if rejoining == Some(false) {
+                    break;
+                }
+                assert!(
+                    t.elapsed() < CONVERGE,
+                    "node 2 still rejoining {CONVERGE:?} after its peers came back (round {round})"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
