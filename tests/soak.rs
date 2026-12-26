@@ -1509,7 +1509,8 @@ impl<'a> Checker<'a> {
     }
 
     /// A conflict copy is expected when some node was cut off, paused
-    /// or restarted at or after the saved write started. The saved write
+    /// or restarted at or after the saved write started, or within the
+    /// reconnect wait (2 s) before it (issue #113). The saved write
     /// can be by a node that stayed up: when a node that was away comes
     /// back with a newer file that wins, the file kept aside is the one
     /// written by the node that stayed up (issue #44). This is loose: an
@@ -1538,7 +1539,14 @@ impl<'a> Checker<'a> {
             }
         }
         let node = named.unwrap_or(op.node);
-        let cut_off = self.events.iter().any(|e| e.t >= op.start);
+        // Issue #113: a divergence from an earlier fault can still be
+        // unresolved shortly after the heal, so a fault or heal within the
+        // reconnect wait before the write also excuses the copy.
+        let grace = syncfs::config::DEFAULT_REPL_RECONNECT_WAIT.get().as_nanos() as u64;
+        let cut_off = self
+            .events
+            .iter()
+            .any(|e| e.t >= op.start || op.start - e.t <= grace);
         if !cut_off {
             bad.push(format!(
                 "unexpected conflict copy {path}: no node was cut off or restarted after node \
