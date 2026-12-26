@@ -18,6 +18,21 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-26: #116: option 1, the test waits for node 2's peers to reconnect before the next timed write. Chosen by Claude (2026-12-26).
+
+**Issue:** [#116](https://github.com/oliverclaude/syncfs/issues/116). Status: decided, not yet merged.
+
+**Problem.** `reconnect_wait_check_ignores_a_pause_during_the_write` failed now and then. The logged "did not run" time covers the 800 ms stop. The extra counted time comes after node 2 resumes, while it waits for its peers to reconnect and to catch up, and that wait is not logged as a pause. Under CPU load the next write could also fail with EROFS while node 2 had no quorum.
+
+**Options.**
+1. Change only this test: after node 2 resumes, wait until its peers are connected again, it has quorum, and it has caught up, before the next write is timed.
+2. Change the accounting both timing tests share, so the catch-up wait after a pause is also subtracted. This needs timestamps or a recorded duration in the product log.
+3. Change the product so a write after a pause waits for quorum instead of failing with EROFS.
+
+**Chosen by Claude (2026-12-26 16:05 SAST):** option 1. Test only; no product change.
+
+**Trade-off.** The test no longer covers a write that lands while the peers are still reconnecting.
+
 ## 2026-12-26: #113: option 1, grace period of 2 s, chosen by Claude (2026-12-26).
 
 **Issue:** [#113](https://github.com/oliverclaude/syncfs/issues/113). Status: decided, not yet merged.
