@@ -2297,3 +2297,37 @@ mod settings_tests {
         assert_eq!(soak_ops(None).unwrap().len(), OP_NAMES.len());
     }
 }
+
+/// Issue #44: the saved write can be by a node that stayed up, when a
+/// node that was away comes back with a newer file that wins. The copy is
+/// expected if any node had a fault at or after the write started.
+#[test]
+fn checker_accepts_a_conflict_copy_when_another_node_had_a_later_fault() {
+    let ops = [write_for_conflict(0x0200_0000_0000_0001, 2, 100)];
+    let events = [event_at(200, 1)];
+    for path in [
+        "g.syncfs-conflict-23c8fb4e8c1253dbe4801f1ef065a3c7",
+        "a/f1.syncfs-conflict-2-20261207T135934Z",
+    ] {
+        let bad = check_conflict(path, "write 0200000000000001", &ops, &events);
+        assert!(bad.is_empty(), "{path}: {bad:?}");
+    }
+}
+
+/// Issue #44: a fault of another node before the write does not excuse
+/// the copy, and neither does no fault at all.
+#[test]
+fn checker_rejects_a_conflict_copy_when_no_node_had_a_later_fault() {
+    let ops = [write_for_conflict(0x0200_0000_0000_0001, 2, 100)];
+    let before = [event_at(50, 1)];
+    for events in [&before[..], &[]] {
+        let bad = check_conflict(
+            "g.syncfs-conflict-23c8fb4e8c1253dbe4801f1ef065a3c7",
+            "write 0200000000000001",
+            &ops,
+            events,
+        );
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("unexpected conflict copy"), "{bad:?}");
+    }
+}
