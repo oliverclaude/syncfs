@@ -1508,9 +1508,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// A conflict copy holds a write by a node that was cut off, paused
-    /// or restarted after the write. UTC and Version names encode that
-    /// node (`path.syncfs-conflict-<node>-…`); FileId names
+    /// A conflict copy is expected when some node was cut off, paused
+    /// or restarted at or after the saved write started. The saved write
+    /// can be by a node that stayed up: when a node that was away comes
+    /// back with a newer file that wins, the file kept aside is the one
+    /// written by the node that stayed up (issue #44). This is loose: an
+    /// unrelated fault after the write also excuses the copy. UTC and
+    /// Version names encode the node that kept the copy
+    /// (`path.syncfs-conflict-<node>-…`); FileId names
     /// (`path.syncfs-conflict-<32-hex>`) do not, so the write the copy
     /// holds names the node.
     fn conflict_copy(&self, path: &str, desc: &str, bad: &mut Vec<String>) {
@@ -1533,14 +1538,11 @@ impl<'a> Checker<'a> {
             }
         }
         let node = named.unwrap_or(op.node);
-        let cut_off = self
-            .events
-            .iter()
-            .any(|e| e.nodes.contains(&node) && e.t >= op.start);
+        let cut_off = self.events.iter().any(|e| e.t >= op.start);
         if !cut_off {
             bad.push(format!(
-                "unexpected conflict copy {path}: node {node} was not cut off or restarted after \
-                 writing it"
+                "unexpected conflict copy {path}: no node was cut off or restarted after node \
+                 {node} wrote it"
             ));
         }
     }
@@ -2027,7 +2029,7 @@ fn checker_rejects_a_fileid_conflict_copy_when_the_writer_was_not_cut_off() {
     assert_eq!(bad.len(), 1, "{bad:?}");
     assert!(
         bad[0].contains("syncfs-conflict-671201c3e5a3a994293bf91f959e1fea")
-            && bad[0].contains("node 2 was not cut off or restarted"),
+            && bad[0].contains("no node was cut off or restarted"),
         "{bad:?}"
     );
 }
