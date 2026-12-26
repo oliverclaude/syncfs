@@ -18,6 +18,19 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-26: #113: option 1, grace period of 2 s, chosen by Claude (2026-12-26).
+
+**Issue:** [#113](https://github.com/oliverclaude/syncfs/issues/113). Status: decided, not yet merged.
+
+**Problem.** After #44, the soak checker still rejected the kept conflict copy of 0x5 r1. Its saved write started at 28.804 s, and the last fault event was a heal at 28.412 s. The trace showed an earlier divergence, from lock fallbacks at 26.135 s, that was still unresolved after that heal: node 2 unlinked and created `a/f3` again, and node 3's other file survived and later met the new one. The copy is legitimate.
+
+**Options.**
+1. Give the checker a grace period after a heal: accept a copy if any fault or heal happened within 2 s before the saved write started.
+2. Let the checker look for an earlier unresolved divergence on that path in the recorded reads.
+3. Change the product so nodes settle earlier divergence before a later unlink or create.
+
+**Chosen by Claude (2026-12-26 08:43 SAST):** option 1. In addition to the #44 rule, the soak checker accepts a conflict copy if a fault or heal on any node happened within 2 s (the reconnect wait, `DEFAULT_REPL_RECONNECT_WAIT`) before the losing write started. Checker only; no product change.
+
 ## 2026-12-26: #44: option 1, the soak checker accepts a conflict copy when any node had a fault at or after the saved write. Chosen by Claude (2026-12-26).
 
 **Issue:** [#44](https://github.com/oliverclaude/syncfs/issues/44). Status: decided, not yet merged.

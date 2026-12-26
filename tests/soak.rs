@@ -1509,7 +1509,8 @@ impl<'a> Checker<'a> {
     }
 
     /// A conflict copy is expected when some node was cut off, paused
-    /// or restarted at or after the saved write started. The saved write
+    /// or restarted at or after the saved write started, or within the
+    /// reconnect wait (2 s) before it (issue #113). The saved write
     /// can be by a node that stayed up: when a node that was away comes
     /// back with a newer file that wins, the file kept aside is the one
     /// written by the node that stayed up (issue #44). This is loose: an
@@ -1538,7 +1539,14 @@ impl<'a> Checker<'a> {
             }
         }
         let node = named.unwrap_or(op.node);
-        let cut_off = self.events.iter().any(|e| e.t >= op.start);
+        // Issue #113: a divergence from an earlier fault can still be
+        // unresolved shortly after the heal, so a fault or heal within the
+        // reconnect wait before the write also excuses the copy.
+        let grace = syncfs::config::DEFAULT_REPL_RECONNECT_WAIT.get().as_nanos() as u64;
+        let cut_off = self
+            .events
+            .iter()
+            .any(|e| e.t >= op.start || op.start - e.t <= grace);
         if !cut_off {
             bad.push(format!(
                 "unexpected conflict copy {path}: no node was cut off or restarted after node \
@@ -2051,6 +2059,43 @@ fn checker_still_rejects_a_utc_conflict_copy_that_names_the_wrong_node() {
     );
 }
 
+/// Issue #113: 0x5 r1 shape. The losing write started 0.39 s after the
+/// last heal, while an earlier divergence was still unresolved. A fault
+/// or heal on any node within the 2 s reconnect wait before the write
+/// excuses the copy.
+#[test]
+fn checker_accepts_a_conflict_copy_when_a_heal_was_just_before_the_write() {
+    let write_start = 28_804_000_000;
+    let ops = [write_for_conflict(0x0201_0000_0000_2e2f, 2, write_start)];
+    let mut heal = event_at(28_412_000_000, 2);
+    heal.what = "healed 2 links".into();
+    let bad = check_conflict(
+        "a/f3.syncfs-conflict-a5f07979f22913ce93fcb9b034c46db4",
+        "write 0201000000002e2f",
+        &ops,
+        &[heal],
+    );
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Issue #113: a fault or heal more than 2 s before the write, with none
+/// at or after it, still does not excuse the copy.
+#[test]
+fn checker_rejects_a_conflict_copy_when_the_last_heal_was_over_2s_before_the_write() {
+    let write_start = 10_000_000_000;
+    let ops = [write_for_conflict(0x0201_0000_0000_2e2f, 2, write_start)];
+    let mut heal = event_at(write_start - 2_000_000_001, 2);
+    heal.what = "healed 2 links".into();
+    let bad = check_conflict(
+        "a/f3.syncfs-conflict-a5f07979f22913ce93fcb9b034c46db4",
+        "write 0201000000002e2f",
+        &ops,
+        &[heal],
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("unexpected conflict copy"), "{bad:?}");
+}
+
 /// Issue #63: when the soak panics before its final check, its temp dir
 /// (with the node logs) must be kept. Builds the soak's dirs and proxy
 /// without starting nodes or running the soak, then panics.
@@ -2320,8 +2365,13 @@ fn checker_accepts_a_conflict_copy_when_another_node_had_a_later_fault() {
 /// the copy, and neither does no fault at all.
 #[test]
 fn checker_rejects_a_conflict_copy_when_no_node_had_a_later_fault() {
-    let ops = [write_for_conflict(0x0200_0000_0000_0001, 2, 100)];
+    // More than the 2 s grace before the write (issue #113).
     let before = [event_at(50, 1)];
+    let ops = [write_for_conflict(
+        0x0200_0000_0000_0001,
+        2,
+        50 + 2_000_000_001,
+    )];
     for events in [&before[..], &[]] {
         let bad = check_conflict(
             "g.syncfs-conflict-23c8fb4e8c1253dbe4801f1ef065a3c7",
