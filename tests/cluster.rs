@@ -4811,54 +4811,132 @@ fn late_rename_of_a_dir_with_a_new_file_converges_after_a_kill() {
 /// flight, as the CI failure's 816 ms write would be.
 #[test]
 fn reconnect_wait_check_ignores_a_pause_during_the_write() {
+    reconnect_wait_check(false);
+}
+
+/// Continues nodes that a test stopped, even if the test panics, so a
+/// failure does not leave stopped processes behind.
+struct ContinueOnDrop(Vec<i32>);
+
+impl Drop for ContinueOnDrop {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+    }
+}
+
+/// As `reconnect_wait_check_ignores_a_pause_during_the_write`, but on the
+/// first attempt of each round node 1 and node 3 are stopped during node
+/// 2's pause (issue #119). Node 2 then resumes without quorum, and the
+/// write in flight is refused with EROFS, as in the CI failure. The peers
+/// are continued after that write returns, and also if the test panics.
+/// Later attempts of the same round leave the peers running, so the
+/// repeated pause can succeed.
+#[test]
+fn reconnect_wait_check_ignores_a_pause_during_the_write_with_peers_stopped() {
+    reconnect_wait_check(true);
+}
+
+/// Waits until node 2's peers are connected again, node 2 has quorum, and
+/// it is no longer rejoining. The same wait #116 uses between rounds.
+fn wait_node2_peers_back(c: &mut Cluster, round: usize) {
+    c.converge("node 2's peers back after the pause");
+    let t = Instant::now();
+    loop {
+        let rejoining = c
+            .node(2)
+            .status("replication")
+            .map(|r| r["rejoining"] == true);
+        if rejoining == Some(false) {
+            break;
+        }
+        assert!(
+            t.elapsed() < CONVERGE,
+            "node 2 still rejoining {CONVERGE:?} after its peers came back (round {round})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn reconnect_wait_check(stop_peers_once: bool) {
     require_fuse!();
     use Kind::{Daemon, Mount};
     let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
     let m2 = c.node(2).mnt();
     std::fs::write(m2.join("f"), b"warm").unwrap();
     let short = Duration::from_millis(500);
+    let peer_pids = [
+        c.node(1).child.as_ref().unwrap().id() as i32,
+        c.node(3).child.as_ref().unwrap().id() as i32,
+    ];
+    // Issue #119, option 1: the write in flight during the pause can be
+    // refused with EROFS when node 2 resumes before its peers are back
+    // and it has no quorum. That refusal is designed. Repeat the round
+    // with a fresh pause, up to 3 attempts, after the same wait #116
+    // uses. A round that keeps getting EROFS fails at that limit.
+    const ATTEMPTS: usize = 3;
     for round in 0..3 {
-        let pid = c.node(2).child.as_ref().unwrap().id() as i32;
-        let path = m2.clone();
-        let before = node2_log_lines(&c);
-        let h = std::thread::spawn(move || {
-            let t = Instant::now();
-            std::fs::write(path.join("f"), format!("stall{round}")).unwrap();
-            t.elapsed()
-        });
-        unsafe { libc::kill(pid, libc::SIGSTOP) };
-        std::thread::sleep(Duration::from_millis(800));
-        unsafe { libc::kill(pid, libc::SIGCONT) };
-        let wall = h.join().unwrap();
-        // The same accounting reconnect_waits_are_short applies to a write.
-        let counted = counted_write_time(&c, wall, before);
-        eprintln!("stall round {round}: wall {wall:?}, counted {counted:?}");
-        assert!(
-            counted < short,
-            "round {round}: write counted {counted:?} (wall {wall:?}), over {short:?}"
-        );
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let pid = c.node(2).child.as_ref().unwrap().id() as i32;
+            let path = m2.clone();
+            let before = node2_log_lines(&c);
+            let h = std::thread::spawn(move || {
+                let t = Instant::now();
+                let r = std::fs::write(path.join("f"), format!("stall{round}"));
+                (t.elapsed(), r)
+            });
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            let stop_peers = stop_peers_once && attempt == 1;
+            let _continue = if stop_peers {
+                for &peer in &peer_pids {
+                    unsafe { libc::kill(peer, libc::SIGSTOP) };
+                }
+                Some(ContinueOnDrop(peer_pids.to_vec()))
+            } else {
+                None
+            };
+            std::thread::sleep(Duration::from_millis(800));
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+            let joined = h.join();
+            // Continue the peers before any wait or panic.
+            drop(_continue);
+            let (wall, wrote) = joined.expect("writer thread panicked");
+            match wrote {
+                Ok(()) => {
+                    // The same accounting reconnect_waits_are_short applies to a write.
+                    let counted = counted_write_time(&c, wall, before);
+                    eprintln!(
+                        "stall round {round} attempt {attempt}: wall {wall:?}, counted {counted:?}"
+                    );
+                    assert!(
+                        counted < short,
+                        "round {round}: write counted {counted:?} (wall {wall:?}), over {short:?}"
+                    );
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EROFS) => {
+                    assert!(
+                        attempt < ATTEMPTS,
+                        "round {round}: the write in flight during the pause was refused with EROFS on all {ATTEMPTS} attempts"
+                    );
+                    eprintln!(
+                        "stall round {round} attempt {attempt}: EROFS; waiting for peers and repeating the round"
+                    );
+                    wait_node2_peers_back(&mut c, round);
+                }
+                Err(e) => panic!("round {round}: write failed: {e}"),
+            }
+        }
         // Issue #116, option 1: the pause drops node 2's peers. Before the
         // next write is timed, wait until they are connected again, node 2
         // has quorum, and it is no longer rejoining (caught up). Otherwise
         // the next write can count the reconnect wait, or fail with EROFS
         // while node 2 has no quorum.
         if round < 2 {
-            c.converge("node 2's peers back after the pause");
-            let t = Instant::now();
-            loop {
-                let rejoining = c
-                    .node(2)
-                    .status("replication")
-                    .map(|r| r["rejoining"] == true);
-                if rejoining == Some(false) {
-                    break;
-                }
-                assert!(
-                    t.elapsed() < CONVERGE,
-                    "node 2 still rejoining {CONVERGE:?} after its peers came back (round {round})"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_node2_peers_back(&mut c, round);
         }
     }
 }

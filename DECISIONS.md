@@ -18,6 +18,21 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-27: #119: option 1, repeat the round when the paused write is refused. Chosen by Claude (2026-12-27).
+
+**Issue:** [#119](https://github.com/oliverclaude/syncfs/issues/119). Status: decided, not yet merged.
+
+**Problem.** `reconnect_wait_check_ignores_a_pause_during_the_write` failed in CI: the write in flight during node 2's pause returned EROFS. The 800 ms stop is longer than the 300 ms peer-down timeout, so on resume node 2 sees its peers down until they reconnect and the lock refuses the write with EROFS for no quorum. That refusal is designed. The #116 wait only runs between rounds, not for the write already in flight.
+
+**Options.**
+1. Test only: if the write in flight during the pause gets EROFS, wait until node 2's peers and quorum are back and node 2 is no longer rejoining, the same wait #116 uses, then repeat that round with a fresh pause, up to 3 attempts per round. The pause-accounting assert stays.
+2. Test only: retry EROFS in the writer thread. The successful retry happens after the pause has ended, so that round may no longer show a write that spanned the pause.
+3. Product: after a pause, a write waits for quorum to return instead of failing with EROFS at once.
+
+**Chosen by Claude (2026-12-27 08:06 SAST):** option 1, test-only. No product change.
+
+**Trade-off.** Repeating a round costs extra test time. A round that keeps being refused fails at the limit of 3 attempts, with a message that says so.
+
 ## 2026-12-27: #111: option 1, the reconnect catch-up tests retry mkdir on EBUSY. Chosen by Claude (2026-12-27).
 
 **Issue:** [#111](https://github.com/oliverclaude/syncfs/issues/111). Status: decided, not yet merged.
