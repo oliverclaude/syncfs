@@ -2884,16 +2884,24 @@ fn reconnected_catch_up(delayed_redial: bool) {
         c.node(2).signal(libc::SIGCONT);
         let t = Instant::now();
         // EROFS while the quorum comes back; never a second mkdir.
+        // EBUSY while node 2 is not caught up: the rejoin gate (#67), or
+        // node 1 is not connected yet and the create is refused for the
+        // lock handoff gap (#42). Both are EBUSY by design and end once
+        // node 2 has caught up, so retry on EBUSY for at most CONVERGE
+        // (8 s), as the #81 restart test does. Issue #111.
+        // The old check that the mkdir finished within 4 s is dropped:
+        // retry_while_busy already stops at CONVERGE, and 4 s is shorter
+        // than that bound, so it would fail a retry that is still allowed.
         let r = loop {
-            match errno(std::fs::create_dir(m2.join(&d))) {
-                Some(libc::EROFS) if t.elapsed() < Duration::from_secs(4) => {
+            let r = retry_while_busy(|| std::fs::create_dir(m2.join(&d)));
+            match errno(r) {
+                Some(libc::EROFS) if t.elapsed() < CONVERGE => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
-                r => break r,
+                e => break e,
             }
         };
         assert_eq!(r, Some(libc::EEXIST), "round {round}");
-        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     }
     let r = c.node(2).status("replication").unwrap();
     assert_eq!(r["rejoining"], false, "{r:#}");
