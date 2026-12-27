@@ -2840,9 +2840,35 @@ fn restart_with_a_slow_start_is_not_taken_as_a_pause() {
 /// directory made meanwhile instead of racing the peer's entry.
 #[test]
 fn reconnected_node_catches_up_before_changes() {
+    reconnected_catch_up(false);
+}
+
+/// As `reconnected_node_catches_up_before_changes`, with node 1's redial of
+/// node 2 delayed past node 2's reconnect wait (issue #111).
+/// SYNCFS_TEST_REDIAL_DELAY_MS makes node 1 wait 3 s before redialing a
+/// peer it was connected to (issue #111: a paused node 2 drops and comes
+/// back before node 1's backoff reaches its cap, so the #81 cap-only delay
+/// never applies). Node 2's mkdir then runs before node 1 is back and is
+/// refused with EBUSY. It must still end with EEXIST.
+#[test]
+fn reconnected_node_catches_up_before_changes_with_a_delayed_redial() {
+    reconnected_catch_up(true);
+}
+
+fn reconnected_catch_up(delayed_redial: bool) {
     require_fuse!();
     use Kind::{Daemon, Mount};
     let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &[]);
+    if delayed_redial {
+        // Node 1 reads the variable at its start, so restart it with it set.
+        c.node(1).stop();
+        c.node(1)
+            .env
+            .push(("SYNCFS_TEST_REDIAL_DELAY_MS".into(), "3000".into()));
+        c.node(1).start();
+        c.converge("node 1 back with the delayed redial");
+        std::thread::sleep(LEASE + Duration::from_millis(100));
+    }
     let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
     for round in 0..3 {
         c.node(2).signal(libc::SIGSTOP);

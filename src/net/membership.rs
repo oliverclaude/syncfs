@@ -1238,6 +1238,7 @@ fn connect_as(
 fn dial_loop(sh: Arc<Shared>, index: usize) {
     let slot = &sh.slots[index];
     let mut backoff = backoff_bounds(sh.heartbeat.get()).0;
+    let mut had_session = false;
     let mut rng = random_u64() | 1;
     while !sh.stopping() {
         // Recomputed every round: a reload may change the heartbeat.
@@ -1249,6 +1250,7 @@ fn dial_loop(sh: Arc<Shared>, index: usize) {
         }
         match connect(&sh, slot) {
             Ok((stream, w, peer, start)) => {
+                had_session = true;
                 backoff = initial;
                 sh.hear(slot.id, peer);
                 run_session(
@@ -1291,8 +1293,12 @@ fn dial_loop(sh: Arc<Shared>, index: usize) {
         let wait = backoff.mul_f64(jitter);
         // Test hook (issue #81): once the redial backoff is at its cap,
         // wait this long instead, to delay reconnecting to a restarted peer.
+        // Issue #111: a paused peer can drop and come back before the
+        // backoff reaches its cap, so the delay also applies to the wait
+        // after a session that was up. A restart (#81) still reaches the
+        // cap because its dials fail.
         let wait = match test_redial_delay() {
-            Some(d) if backoff >= cap => d,
+            Some(d) if backoff >= cap || had_session => d,
             _ => wait,
         };
         let epoch = lock(&sh.epoch);
