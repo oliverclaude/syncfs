@@ -74,6 +74,36 @@ impl Repl {
     /// Where `id` lives locally: `hint` if it still names `id` (a file
     /// with several hard links has several names, issue #58), else its
     /// indexed path, or `hint` if that path is not taken by another file.
+    /// The other file of a create conflict at `from`, when exactly one
+    /// other file sits at a conflict copy of `from`
+    /// (`from.syncfs-conflict-<fileid>`). `None` when there is none or
+    /// more than one, so the caller cannot tell who won (issue #103).
+    fn other_file_at_conflict_of(&self, from: &[u8], id: FileId) -> Option<FileId> {
+        let mut prefix = from.to_vec();
+        prefix.extend_from_slice(b".syncfs-conflict-");
+        let st = self.state();
+        let mut found = None;
+        for path in st.index.paths() {
+            let Some(hex) = path.strip_prefix(prefix.as_slice()) else {
+                continue;
+            };
+            if hex.len() != 32 || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Some(other) = st.index.get(path) else {
+                continue;
+            };
+            if other == id {
+                continue;
+            }
+            if found.is_some_and(|f| f != other) {
+                return None;
+            }
+            found = Some(other);
+        }
+        found
+    }
+
     fn local_path(&self, id: Option<FileId>, hint: &[u8]) -> Option<Vec<u8>> {
         let st = self.state();
         if let Some(i) = id {
@@ -772,18 +802,29 @@ impl Repl {
                 if src.as_slice() == to.as_slice() {
                     return Ok(false);
                 }
-                if src.as_slice() == from.as_slice()
-                    && self
+                if src.as_slice() == from.as_slice() {
+                    let multi = self
                         .state()
                         .index
                         .rec(id)
-                        .is_none_or(|r| r.paths.len() <= 1)
-                {
-                    // Won here. Only when `from` is the file's only name
-                    // (issue #58, sideline option 2): with other links,
-                    // move `from` to `to`, as the node that made the
-                    // sideline did.
-                    return Ok(false);
+                        .is_some_and(|r| r.paths.len() > 1);
+                    if !multi {
+                        // Won here: `from` is the file's only name.
+                        return Ok(false);
+                    }
+                    // Issue #103 (chosen by Claude): with other links,
+                    // decide by the same version and FileId comparison
+                    // the create conflict uses. If this file won, leave
+                    // `from`. If it lost, move `from` to `to`.
+                    // If the other file cannot be identified (no
+                    // conflict copy of `from`, or more than one other
+                    // file), keep the #58 option 2 move, which #101
+                    // relies on: move `from` to `to`.
+                    if let Some(other) = self.other_file_at_conflict_of(from, *id) {
+                        if self.incoming_wins(*id, other) {
+                            return Ok(false);
+                        }
+                    }
                 }
                 if self.state().index.get(to).is_some_and(|d| d != *id) {
                     return Ok(false);
@@ -3373,9 +3414,11 @@ mod tests {
         assert!(r.is_ok(), "{}", show(&r));
         assert!(b.join("h").exists(), "h should stay: the file won here");
         assert!(b.join("a").exists());
-        assert!(!b.join(s(&name)).exists(), "h was moved to the conflict name");
+        assert!(
+            !b.join(s(&name)).exists(),
+            "h was moved to the conflict name"
+        );
     }
-
 
     /// Issue #103: a losing file that still sits at `from` and has another
     /// hard link is still moved to the conflict name.
@@ -3412,5 +3455,4 @@ mod tests {
         assert!(!b.join("h").exists(), "losing link is moved off h");
         assert!(b.join(s(&name)).exists());
     }
-
 }
