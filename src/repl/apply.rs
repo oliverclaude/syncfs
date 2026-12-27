@@ -3333,4 +3333,36 @@ mod tests {
         assert!(!b.join("h").exists());
         assert!(b.join(s(&name)).exists());
     }
+    /// Issue #103: a file with another hard link that won the live path
+    /// here must stay at that path when a peer's sideline names it.
+    /// Today the sideline moves it to the conflict name because the file
+    /// has another link (issue #58, sideline option 2).
+    #[test]
+    fn sideline_keeps_a_winning_hard_linked_file_at_the_live_path() {
+        let h = start();
+        let id = FileId([0x5b; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"winner\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(r.is_ok(), "{}", show(&r));
+        assert!(b.join("h").exists(), "h should stay: the file won here");
+        assert!(b.join("a").exists());
+        assert!(!b.join(s(&name)).exists(), "h was moved to the conflict name");
+    }
+
 }
