@@ -18,6 +18,23 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-27: #103: option 1, decide who won when `from` still names the file. Chosen by Claude (2026-12-27).
+
+**Issue:** [#103](https://github.com/oliverclaude/syncfs/issues/103). Status: decided, not yet merged.
+
+**Problem.** A sideline moves a winning file's contested link aside when the file has other hard links. Sideline apply skipped the move as "won here" only when `from` was the file's only name (#58, sideline option 2). With another link it moved `from` to the conflict name even on a node where the file won the live path. Placement does not put a multi-link conflict copy back.
+
+**Options.**
+1. Decide who won when `from` still names the file. If the file at `from` won, by the same version and FileId comparison the create conflict uses, leave `from` in place even when the file has other links. If it lost, move `from` to the conflict name as today.
+2. Skip whenever `from` still names the file, even with other links. This undoes option 2 for a loser that is still at `from`.
+3. Keep option 2 and teach placement to restore a multi-link winner.
+
+**Chosen by Claude (2026-12-27 16:10 SAST):** option 1.
+
+This supersedes the accepted rare case of #58 sideline option 2: a file with another link that won the live path is no longer moved aside, when the other file can be identified.
+
+**Other file not identified.** The other file is the one other file indexed at a conflict copy of `from` (`from.syncfs-conflict-<fileid>`). If there is none, or more than one, the comparison cannot be made. Then `from` is still moved to the conflict name, as #58 option 2 did. The #101 test `sideline_of_one_hard_link_moves_that_link` has no other file and expects that move.
+
 ## 2026-12-27: #119: option 1, repeat the round when the paused write is refused. Chosen by Claude (2026-12-27).
 
 **Issue:** [#119](https://github.com/oliverclaude/syncfs/issues/119). Status: decided, not yet merged.
