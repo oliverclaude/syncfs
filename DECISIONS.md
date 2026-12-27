@@ -18,6 +18,16 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-27: #111: option 1, the reconnect catch-up tests retry mkdir on EBUSY. Chosen by Claude (2026-12-27).
+
+**Issue:** [#111](https://github.com/oliverclaude/syncfs/issues/111). Status: decided, not yet merged.
+
+**Problem.** `reconnected_node_catches_up_before_changes` failed in CI: mkdir on the reconnected node 2 got EBUSY (16) instead of EEXIST (17). After the pause, node 1 can stay away past node 2's reconnect wait. Node 2 then takes changes and refuses the create for the lock handoff gap (#42), the same designed EBUSY as #81 case 2. The test retried only EROFS.
+
+**Chosen by Claude (2026-12-27 06:11 SAST):** option 1, test-only. Both `reconnected_node_catches_up_before_changes` and a delayed-redial sibling retry mkdir on EBUSY with `retry_while_busy`, bounded by CONVERGE (8 s), as #81 does. The EROFS retry stays, and the result must still be EEXIST. The 4 s elapsed check is dropped, because it is shorter than that retry bound.
+
+**Trade-off.** The test accepts a temporary EBUSY while node 2 is still catching up, so it no longer fails on that designed refusal. It still fails if the mkdir does not end as EEXIST within CONVERGE. The delayed-redial sibling also widens the #81 test hook: `SYNCFS_TEST_REDIAL_DELAY_MS` now delays the wait after a session that was up, not only once the backoff is at its cap, because a paused peer comes back before the cap. The hook still does nothing when the variable is unset.
+
 ## 2026-12-26: #116: option 1, the test waits for node 2's peers to reconnect before the next timed write. Chosen by Claude (2026-12-26).
 
 **Issue:** [#116](https://github.com/oliverclaude/syncfs/issues/116). Status: decided, not yet merged.
