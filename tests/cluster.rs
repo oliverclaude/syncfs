@@ -4862,3 +4862,77 @@ fn reconnect_wait_check_ignores_a_pause_during_the_write() {
         }
     }
 }
+
+/// Continues nodes that a test stopped, even if the test panics, so a
+/// failure does not leave stopped processes behind.
+struct ContinueOnDrop(Vec<i32>);
+
+impl Drop for ContinueOnDrop {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+    }
+}
+
+/// As `reconnect_wait_check_ignores_a_pause_during_the_write`, but on the
+/// first attempt of each round node 1 and node 3 are stopped during node
+/// 2's pause (issue #119). Node 2 then resumes without quorum, and the
+/// write in flight is refused with EROFS, as in the CI failure. The peers
+/// are continued after that write returns, and also if the test panics.
+#[test]
+fn reconnect_wait_check_ignores_a_pause_during_the_write_with_peers_stopped() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m2 = c.node(2).mnt();
+    std::fs::write(m2.join("f"), b"warm").unwrap();
+    let short = Duration::from_millis(500);
+    let peer_pids = [
+        c.node(1).child.as_ref().unwrap().id() as i32,
+        c.node(3).child.as_ref().unwrap().id() as i32,
+    ];
+    for round in 0..3 {
+        let pid = c.node(2).child.as_ref().unwrap().id() as i32;
+        let path = m2.clone();
+        let before = node2_log_lines(&c);
+        let h = std::thread::spawn(move || {
+            let t = Instant::now();
+            std::fs::write(path.join("f"), format!("stall{round}")).unwrap();
+            t.elapsed()
+        });
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let _continue = ContinueOnDrop(peer_pids.to_vec());
+        for &peer in &peer_pids {
+            unsafe { libc::kill(peer, libc::SIGSTOP) };
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        let wall = h.join().unwrap();
+        drop(_continue);
+        let counted = counted_write_time(&c, wall, before);
+        eprintln!("stall round {round}: wall {wall:?}, counted {counted:?}");
+        assert!(
+            counted < short,
+            "round {round}: write counted {counted:?} (wall {wall:?}), over {short:?}"
+        );
+        if round < 2 {
+            c.converge("node 2's peers back after the pause");
+            let t = Instant::now();
+            loop {
+                let rejoining = c
+                    .node(2)
+                    .status("replication")
+                    .map(|r| r["rejoining"] == true);
+                if rejoining == Some(false) {
+                    break;
+                }
+                assert!(
+                    t.elapsed() < CONVERGE,
+                    "node 2 still rejoining {CONVERGE:?} after its peers came back (round {round})"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
