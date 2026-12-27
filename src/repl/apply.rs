@@ -3302,10 +3302,9 @@ mod tests {
         assert_eq!(st.index.get(&name), Some(id));
     }
 
-    /// Issue #58, sideline option 2 (chosen by Claude): when the file has
-    /// another link besides its source, a sideline moves the source to the
-    /// conflict name even on a node where the file won the live path.
-    /// This records that accepted rare case.
+    /// Issue #103 (chosen by Claude): when the file has another link and
+    /// won the live path here, a sideline leaves the source in place.
+    /// This used to record the #58 option 2 rare case, which moved it.
     #[test]
     fn sideline_moves_from_when_the_winner_here_has_another_link() {
         let h = start();
@@ -3313,10 +3312,16 @@ mod tests {
         let b = h.backing.path();
         std::fs::write(b.join("a"), b"winner\n").unwrap();
         std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        let other = FileId([0x6c; 16]);
+        let other_name = conflict(b"h", other);
+        std::fs::write(b.join(s(&other_name)), b"other\n").unwrap();
         {
             let mut st = h.repl.state();
             st.index.insert(b"a", id);
             st.index.insert(b"h", id);
+            st.index.take_version(id, ver_at(5, 1, 1), &[]);
+            st.index.insert(&other_name, other);
+            st.index.take_version(other, ver_at(1, 2, 2), &[]);
         }
         let name = conflict(b"h", id);
         let r = h.repl.apply(
@@ -3328,10 +3333,10 @@ mod tests {
                 to: name.clone(),
             },
         );
-        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        assert!(r.is_ok(), "{}", show(&r));
         assert!(b.join("a").exists());
-        assert!(!b.join("h").exists());
-        assert!(b.join(s(&name)).exists());
+        assert!(b.join("h").exists(), "winner with another link stays at h");
+        assert!(!b.join(s(&name)).exists());
     }
     /// Issue #103: a file with another hard link that won the live path
     /// here must stay at that path when a peer's sideline names it.
@@ -3344,10 +3349,16 @@ mod tests {
         let b = h.backing.path();
         std::fs::write(b.join("a"), b"winner\n").unwrap();
         std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        let other = FileId([0x6c; 16]);
+        let other_name = conflict(b"h", other);
+        std::fs::write(b.join(s(&other_name)), b"other\n").unwrap();
         {
             let mut st = h.repl.state();
             st.index.insert(b"a", id);
             st.index.insert(b"h", id);
+            st.index.take_version(id, ver_at(5, 1, 1), &[]);
+            st.index.insert(&other_name, other);
+            st.index.take_version(other, ver_at(1, 2, 2), &[]);
         }
         let name = conflict(b"h", id);
         let r = h.repl.apply(
@@ -3363,6 +3374,43 @@ mod tests {
         assert!(b.join("h").exists(), "h should stay: the file won here");
         assert!(b.join("a").exists());
         assert!(!b.join(s(&name)).exists(), "h was moved to the conflict name");
+    }
+
+
+    /// Issue #103: a losing file that still sits at `from` and has another
+    /// hard link is still moved to the conflict name.
+    #[test]
+    fn sideline_moves_a_losing_hard_linked_file_off_the_live_path() {
+        let h = start();
+        let id = FileId([0x5b; 16]);
+        let b = h.backing.path();
+        std::fs::write(b.join("a"), b"loser\n").unwrap();
+        std::fs::hard_link(b.join("a"), b.join("h")).unwrap();
+        let other = FileId([0x6c; 16]);
+        let other_name = conflict(b"h", other);
+        std::fs::write(b.join(s(&other_name)), b"other\n").unwrap();
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"a", id);
+            st.index.insert(b"h", id);
+            st.index.take_version(id, ver_at(1, 1, 1), &[]);
+            st.index.insert(&other_name, other);
+            st.index.take_version(other, ver_at(5, 2, 2), &[]);
+        }
+        let name = conflict(b"h", id);
+        let r = h.repl.apply(
+            2,
+            2,
+            &Entry::Sideline {
+                id,
+                from: b"h".to_vec(),
+                to: name.clone(),
+            },
+        );
+        assert!(matches!(r, Ok(true)), "{}", show(&r));
+        assert!(b.join("a").exists(), "the other link stays");
+        assert!(!b.join("h").exists(), "losing link is moved off h");
+        assert!(b.join(s(&name)).exists());
     }
 
 }
