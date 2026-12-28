@@ -385,6 +385,9 @@ impl Node {
         let child = spawn_tied(cmd).unwrap();
         self.child = Some(child);
         // The node has the listener now; a restart binds the port itself.
+        // Forget the fd too, or a restart's spawn passes the closed (or
+        // reused) number on and fails with EBADF (issue #122).
+        *SOAK_LISTEN_FD.lock().unwrap() = None;
         self.listener = None;
         let t = Instant::now();
         loop {
