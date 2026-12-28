@@ -690,6 +690,70 @@ fn locks_open_through_a_name_a_peer_renamed_away_does_not_follow_it() {
     assert_eq!(errno(opened.map(|_| ())), Some(libc::ENOENT));
 }
 
+/// Issue #124: an open that looks a file up before rejoin catches up and then
+/// waits in `rejoin_gate` while a peer's rename of that file is applied must
+/// get `ESTALE` (and retry lookup to `ENOENT`), not follow the moved inode
+/// and write into the renamed path.
+#[test]
+fn locks_open_waiting_for_rejoin_of_a_renamed_file_does_not_follow_it() {
+    require_fuse!();
+    use std::io::Write;
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+    let b2 = c.node(2).backing();
+    c.node(2).stop();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+
+    // Hold peer apply on node 2 when it restarts so `f` is still on disk
+    // while node 2 is in rejoin.
+    let gate = c._tmp.path().join("hold-apply-124");
+    std::fs::write(&gate, b"").unwrap();
+    c.node(2)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    c.node(2).start();
+    // Wait until node 2 sees node 1 up and is rejoining.
+    eventually("node 2 sees node 1 and is rejoining", || {
+        let up = c.peer_field(2, 1, "state") == "up";
+        let rejoining = c
+            .node(2)
+            .status("replication")
+            .is_some_and(|r| r["rejoining"] == true);
+        (up && rejoining)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("node 2 not rejoining with node 1 yet"))
+    });
+
+    let f2 = m2.join("f");
+    let opener = std::thread::spawn(move || {
+        let opened = std::fs::OpenOptions::new().read(true).write(true).open(&f2);
+        if let Ok(mut f) = opened {
+            f.write_all(
+                b"through the old name
+",
+            )
+            .unwrap();
+            Ok(())
+        } else {
+            opened.map(|_| ())
+        }
+    });
+    // Let the open pass lookup and `take_moved` and block in `rejoin_gate`.
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_file(&gate);
+    let opened = opener.join().unwrap();
+    c.converge("end");
+    assert_eq!(
+        std::fs::read_to_string(b2.join("g")).unwrap(),
+        "initial
+",
+        "open through old name `f` followed the rename into `g`"
+    );
+    assert!(!b2.join("f").exists());
+    assert_eq!(errno(opened), Some(libc::ENOENT));
+}
+
 /// Unlinking a file a peer just wrote, without opening it here first: the
 /// tombstone descends from the peer's version (no conflict copy on the
 /// writer), although this node never fetched that content (found by the
