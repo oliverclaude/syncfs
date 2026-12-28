@@ -355,8 +355,53 @@ impl<H: WriteHooks> SyncFs<H> {
     /// Runs `apply` between the `before` and `after` (or `failed`) hooks
     /// for `op`. The guard from `before` (an operation lock) is held until
     /// the change is recorded.
+    /// After the lock and rejoin wait in hooks.before: whether replication
+    /// renamed the target away while this operation waited (issue #124).
+    /// ESTALE makes the kernel look the name up again.
+    fn moved_after_gate(&self, op: &Mutation<'_>, recheck_inode: bool) -> Res<()> {
+        let moved = match *op {
+            Mutation::Remove { parent, name, .. } => {
+                self.inodes.take_moved_from(parent.ino(), name)
+            }
+            Mutation::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                flags,
+            } => {
+                self.inodes.take_moved_from(parent.ino(), name)
+                    || ((flags & libc::RENAME_EXCHANGE) != 0
+                        && self.inodes.take_moved_from(new_parent.ino(), new_name))
+            }
+            // By inode: a path-based setattr or xattr reached this inode
+            // through a name. With a file handle the caller opened the
+            // file, and a renamed open file is still that file.
+            Mutation::SetAttr { node, .. } if recheck_inode => self.inodes.take_moved(node.ino()),
+            Mutation::Xattr { node, .. } => self.inodes.take_moved(node.ino()),
+            _ => false,
+        };
+        if moved {
+            log::debug!("replication renamed the target while the operation waited (ESTALE)");
+            return Err(Errno::ESTALE);
+        }
+        Ok(())
+    }
+
     fn mutate<T>(&self, op: Mutation<'_>, apply: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.mutate_with(op, true, apply)
+    }
+
+    fn mutate_with<T>(
+        &self,
+        op: Mutation<'_>,
+        recheck_inode: bool,
+        apply: impl FnOnce() -> Res<T>,
+    ) -> Res<T> {
         let _guard = self.hooks.before(&op)?;
+        // before() may have waited in the rejoin gate while a peer's rename
+        // was applied. Re-check the moved marks set then (issue #124).
+        self.moved_after_gate(&op, recheck_inode)?;
         let namespace = matches!(
             op,
             Mutation::Create { .. } | Mutation::Rename { .. } | Mutation::Remove { .. }
@@ -487,6 +532,16 @@ impl<H: WriteHooks> SyncFs<H> {
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
         if writable {
             self.hooks.open_write(self.node(&inode))?;
+            // open_write may have waited in the rejoin gate while a peer's
+            // rename was applied (issue #124).
+            if self.inodes.take_moved(inode.ino) {
+                self.hooks.release_write(self.node(&inode));
+                log::debug!(
+                    "open: inode {} was renamed by a peer while waiting (ESTALE)",
+                    inode.ino
+                );
+                return Err(Errno::ESTALE);
+            }
         } else {
             self.hooks.open_read(self.node(&inode))?;
         }
@@ -554,7 +609,9 @@ impl<H: WriteHooks> SyncFs<H> {
             node: self.node(&inode),
             change,
         };
-        self.mutate(op, || {
+        // A setattr without a file handle reached the inode through a
+        // name; one with a handle acts on the file the caller opened.
+        self.mutate_with(op, fh.is_none(), || {
             let is_link = inode.kind == FileType::Symlink;
             if let Some(size) = size {
                 let open = fh.and_then(|fh| self.file(fh).ok()).filter(|f| f.writable);
