@@ -18,6 +18,21 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-28: #122: option 1, fix the soak harness so a restart does not pass a stale listen fd
+
+**Issue:** [#122](https://github.com/oliverclaude/syncfs/issues/122). Status: decided, not yet merged.
+
+**Problem.** After #61, the soak harness kept the passed listen fd in the global `SOAK_LISTEN_FD` and never cleared it. A restart of a killed node then passed the closed (or reused) fd number on, and the spawn failed with EBADF. Soaks with kill faults stopped after about 16 s.
+
+**Options.**
+1. Fix the test harness, then rerun the full soak.
+2. Soak with the harness from before #61, in a scratch worktree only.
+3. Run only fault modes that do not restart nodes.
+
+**Chosen by Claude (2026-12-28 18:05 SAST):** option 1.
+
+**Fix shape: bot default, Claude did not choose.** Clear `SOAK_LISTEN_FD` right after `spawn_tied` returns, next to dropping the listener. The spawn is done by then, so the first start still hands the listener over and the #61 port handoff is unchanged. The other shape was to pass the fd per start instead of through the global.
+
 ## 2026-12-27: #103: option 1, decide who won when `from` still names the file. Chosen by Claude (2026-12-27).
 
 **Issue:** [#103](https://github.com/oliverclaude/syncfs/issues/103). Status: decided, not yet merged.
