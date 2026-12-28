@@ -754,6 +754,97 @@ fn locks_open_waiting_for_rejoin_of_a_renamed_file_does_not_follow_it() {
     assert_eq!(errno(opened), Some(libc::ENOENT));
 }
 
+/// Issue #124, option 2: the same rejoin-gate race for unlink, rename and
+/// truncate. Node 2 restarts, looks f up on its stale disk, and waits in
+/// the gate while node 1's rename f -> g is applied. The operation on
+/// f must not act on the file now at g.
+fn rejoin_race_setup() -> (Cluster, PathBuf, PathBuf) {
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    let m1 = c.node(1).mnt();
+    c.node(2).stop();
+    std::fs::rename(m1.join("f"), m1.join("g")).unwrap();
+    let gate = c._tmp.path().join("hold-apply-124");
+    std::fs::write(&gate, b"").unwrap();
+    c.node(2)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+    c.node(2).start();
+    eventually("node 2 sees node 1 and is rejoining", || {
+        let up = c.peer_field(2, 1, "state") == "up";
+        let rejoining = c
+            .node(2)
+            .status("replication")
+            .is_some_and(|r| r["rejoining"] == true);
+        (up && rejoining)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("node 2 not rejoining with node 1 yet"))
+    });
+    let m2 = c.node(2).mnt();
+    (c, gate, m2)
+}
+
+#[test]
+fn locks_unlink_waiting_for_rejoin_of_a_renamed_file_does_not_follow_it() {
+    require_fuse!();
+    let (mut c, gate, m2) = rejoin_race_setup();
+    let b2 = c.node(2).backing();
+    let f2 = m2.join("f");
+    let remover = std::thread::spawn(move || std::fs::remove_file(&f2));
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_file(&gate);
+    let removed = remover.join().unwrap();
+    c.converge("end");
+    assert!(
+        b2.join("g").exists(),
+        "unlink of old name f removed the renamed file g"
+    );
+    assert_eq!(errno(removed), Some(libc::ENOENT));
+}
+
+#[test]
+fn locks_rename_waiting_for_rejoin_of_a_renamed_file_does_not_follow_it() {
+    require_fuse!();
+    let (mut c, gate, m2) = rejoin_race_setup();
+    let b2 = c.node(2).backing();
+    let (f2, h2) = (m2.join("f"), m2.join("h"));
+    let mover = std::thread::spawn(move || std::fs::rename(&f2, &h2));
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_file(&gate);
+    let moved = mover.join().unwrap();
+    c.converge("end");
+    assert!(
+        b2.join("g").exists(),
+        "rename of old name f moved the renamed file g"
+    );
+    assert!(!b2.join("h").exists());
+    assert_eq!(errno(moved), Some(libc::ENOENT));
+}
+
+#[test]
+fn locks_truncate_waiting_for_rejoin_of_a_renamed_file_does_not_follow_it() {
+    require_fuse!();
+    let (mut c, gate, m2) = rejoin_race_setup();
+    let b2 = c.node(2).backing();
+    let f2 = m2.join("f");
+    let trunc = std::thread::spawn(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&f2)
+            .map(|_| ())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_file(&gate);
+    let _ = trunc.join().unwrap();
+    c.converge("end");
+    assert_eq!(
+        std::fs::read_to_string(b2.join("g")).unwrap(),
+        "initial\n",
+        "truncate through old name f followed the rename into g"
+    );
+}
+
 /// Unlinking a file a peer just wrote, without opening it here first: the
 /// tombstone descends from the peer's version (no conflict copy on the
 /// writer), although this node never fetched that content (found by the
