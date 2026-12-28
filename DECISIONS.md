@@ -18,6 +18,29 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-28: #124: option 2, re-check moved marks after the rejoin gate wait. Chosen by Claude (2026-12-28).
+
+**Issue:** [#124](https://github.com/oliverclaude/syncfs/issues/124). Status: decided, not yet merged.
+
+**Cause.** Not a regression of #42/#53. After a restart, a write-open looked the name up on the stale disk and checked the moved mark before open_write. open_write then waited in the rejoin gate while a peer's rename of that file was applied and marked the inode moved. After the wait, the open locked and wrote the inode at its new path, so the committed Rmw of c/f0 landed in b/f2 and c/f0 was missing on every node.
+
+**Chosen by Claude (2026-12-28 21:08 SAST):** option 2. Re-check take_moved / take_moved_from after the rejoin gate wait for every mutating FUSE op that a peer rename applied during the wait could redirect. On a hit, undo anything taken (release_write for a write-open) and return ESTALE so the kernel looks the name up again.
+
+**What changed.** src/fs/mod.rs:
+- open_inode: after open_write returns, re-check take_moved; on a hit release the write lock and return ESTALE.
+- mutate: after hooks.before (which waits in the rejoin gate), one helper moved_after_gate re-checks unlink and rmdir (take_moved_from), rename (take_moved_from on the source, and on the target for exchange), path-based setattr without a file handle (take_moved), and setxattr/removexattr (take_moved). On a hit it returns ESTALE before the change; the guard is dropped, which releases the locks.
+
+**Other ops.**
+- rmdir: included, same name-based Remove as unlink.
+- xattr: included, inode-based like setattr.
+- setattr with a file handle (ftruncate, fchmod): not re-checked. The caller opened that file, and a renamed open file is still that file.
+- Write, allocate on an open handle: not re-checked, same reason.
+- create, mkdir, mknod, symlink: not re-checked. They create the name itself; if a peer moved the old occupant away the name is free, and if a peer put something there the exclusive create fails with EEXIST.
+- link: not re-checked. The source is the inode being linked, which stays that file after a rename, and the new name fails with EEXIST if taken.
+- Read-only open: not held by the rejoin gate.
+
+**Tests.** The open test and the truncate test (open with O_TRUNC) fail before the fix. The unlink and rename tests with the same setup pass before the fix too: unlink and rename act on the name on disk, so when the name is gone they return ENOENT anyway, and rename also compares the source identity after its lock wait.
+
 ## 2026-12-28: #122: option 1, fix the soak harness so a restart does not pass a stale listen fd
 
 **Issue:** [#122](https://github.com/oliverclaude/syncfs/issues/122). Status: decided, not yet merged.
