@@ -3990,4 +3990,56 @@ mod tests {
             .unwrap();
         assert_eq!(r, rename_entry(Z43, b"src", b"f"));
     }
+    fn data43(version: u64) -> Entry {
+        Entry::Data {
+            id: X43,
+            path: b"f".to_vec(),
+            version: ver(version),
+            size: 4,
+            attrs: Attrs::default(),
+            lineage: (1..version).map(ver).collect(),
+        }
+    }
+
+    /// A freshness check learned that a peer removed the file after seeing
+    /// version 5. The delayed Data for version 5 stays deleted; content the
+    /// deleter had not seen is still a candidate for restoration.
+    #[test]
+    fn p43_removal_learned_from_a_peer_keeps_the_deleters_lineage() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        h.repl
+            .remove_local(X43, ver(6), &[ver(1), ver(2), ver(5)])
+            .unwrap();
+        ok43(h.repl.apply(2, 2, &data43(5)));
+        ok43(h.repl.apply_data_via(2, X43, b"f", ver(5)));
+        ok43(h.repl.apply(2, 2, &preserve43(5)));
+        assert!(
+            names_in(h.backing.path()).is_empty(),
+            "{:?}",
+            names_in(h.backing.path())
+        );
+        assert_eq!(h.repl.state().index.tombstone(&X43), Some(ver(6)));
+
+        // Version 4 is not in that deleter's lineage, nor is newer version 7.
+        ok43(h.repl.apply(2, 2, &preserve43(4)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 4\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_protocol_8_removal_learned_from_a_peer_is_unchanged() {
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        h.repl
+            .remove_local(X43, ver(6), &[ver(1), ver(2), ver(5)])
+            .unwrap();
+        ok43(h.repl.apply(2, 2, &data43(5)));
+        assert!(names_in(h.backing.path()).is_empty());
+        let st = h.repl.state();
+        assert_eq!(st.index.version(&X43), Some(ver(6)));
+        assert_eq!(st.index.lineage(&X43), vec![ver(1)]);
+    }
 }
