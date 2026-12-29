@@ -3455,4 +3455,55 @@ mod tests {
         assert!(!b.join("h").exists(), "losing link is moved off h");
         assert!(b.join(s(&name)).exists());
     }
+    /// Issue #43: two replicas start with the same two files at f, but
+    /// only one has run its local placement pass when a rename-over
+    /// arrives. The same Remove and Rename must leave both trees equal.
+    #[test]
+    fn rename_over_converges_whichever_replica_placed_the_conflict_first() {
+        let x = FileId([0x41; 16]);
+        let y = FileId([0x42; 16]);
+        let z = FileId([0x43; 16]);
+        let tree = |h: &Harness| -> std::collections::BTreeMap<String, String> {
+            names_in(h.backing.path())
+                .into_iter()
+                .map(|n| {
+                    let body = std::fs::read_to_string(h.backing.path().join(&n)).unwrap();
+                    (n, body)
+                })
+                .collect()
+        };
+        let run = |placed_first: bool| {
+            let h = start();
+            stop_background(&h);
+            put(&h, b"f", x, Some(ver(1)), b"older file\n");
+            put(&h, &conflict(b"f", y), y, Some(ver(2)), b"newer file\n");
+            put(&h, b"src", z, Some(ver(3)), b"replacement\n");
+            if placed_first {
+                place(&h);
+                assert_eq!(read(&h, b"f").as_deref(), Some(b"newer file\n".as_slice()));
+            }
+            // The origin had already placed Y at f and replaced it with Z:
+            // it journals the displaced file's Remove, then the Rename.
+            let remove = Entry::Remove {
+                id: Some(y),
+                path: b"f".to_vec(),
+                dir: false,
+                version: Some(ver(2)),
+                lineage: Vec::new(),
+                last_link: true,
+            };
+            let r = h.repl.apply(2, 2, &remove);
+            assert!(r.is_ok(), "{}", show(&r));
+            let r = h.repl.apply(2, 2, &rename_entry(z, b"src", b"f"));
+            assert!(r.is_ok(), "{}", show(&r));
+            place(&h);
+            tree(&h)
+        };
+        let placed = run(true);
+        let not_placed = run(false);
+        assert_eq!(
+            placed, not_placed,
+            "issue #43: replicas applying the same entries diverged"
+        );
+    }
 }
