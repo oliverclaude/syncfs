@@ -185,6 +185,16 @@ impl VersionTable {
     pub fn on_release(&mut self, o: Outcome) {
         let quorum = self.quorum;
         self.update(o.file, |r| {
+            // A create's session, or one bumped after the handoff, wrote a
+            // version it never announced (#28): record it if it is newer.
+            if o.written && r.info.latest.is_none_or(|l| l < o.version) {
+                r.info.latest = Some(o.version);
+                r.info.pending = false;
+                r.info.holders = vec![o.version.node];
+                r.before = None;
+                Self::commit_check(quorum, &mut r.info);
+                return;
+            }
             if r.info.latest != Some(o.version) || !r.info.pending {
                 return;
             }

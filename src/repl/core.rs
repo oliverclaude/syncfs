@@ -584,7 +584,11 @@ impl Repl {
                 .spawn(move || super::rebuild::rebuild_loop(weak))?;
             lock(&repl.threads).push(h);
         }
-        let (head, wait) = (Arc::downgrade(&repl), Arc::downgrade(&repl));
+        let (head, wait, local) = (
+            Arc::downgrade(&repl),
+            Arc::downgrade(&repl),
+            Arc::downgrade(&repl),
+        );
         repl.locks.set_chain(crate::lock::manager::Chain {
             head: Box::new(move || head.upgrade().map_or(0, |r| r.journal_head())),
             wait: Box::new(move |after| {
@@ -593,6 +597,7 @@ impl Repl {
                         r.wait_applied(after)
                     })
             }),
+            local_version: Box::new(move |id| local.upgrade().and_then(|r| r.local_version(id))),
         });
         let lapse = Arc::downgrade(&repl);
         repl.locks.set_on_lapse(Box::new(move |id, version| {

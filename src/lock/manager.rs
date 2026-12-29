@@ -295,6 +295,8 @@ struct Inner {
 pub struct Chain {
     pub head: Box<dyn Fn() -> u64 + Send + Sync>,
     pub wait: Box<WaitFn>,
+    /// The version of this node's copy of a file.
+    pub local_version: Box<dyn Fn(&FileId) -> Option<Version> + Send + Sync>,
 }
 
 /// Waits until this node applied each `(origin, head)`'s journal up to it.
@@ -1176,6 +1178,28 @@ impl Inner {
                 self.cv.notify_all();
                 self.send(out);
                 return Err(LockError::HandoffTimeout);
+            }
+        }
+        // The session's version was chosen before the handoff. If the
+        // handoff brought a version at least as new (its writer never
+        // announced it, e.g. a creator that crashed before releasing),
+        // write above that one. The release records it with the voters (#28).
+        if let (Ok(_), true, Some(c), Some(ctx), Some(session)) = (
+            &res,
+            acquired.new_session,
+            self.chain.get(),
+            file,
+            acquired.version,
+        ) {
+            if let Some(local) = (c.local_version)(&ctx.file).filter(|l| *l >= session) {
+                let bumped = version::next(Some(local), &acquired.known, self.s.me, self.s.disk);
+                let mut st = lock(&self.st);
+                if let Some(h) = st.held.get_mut(key) {
+                    if h.file == Some(ctx.file) && h.version == Some(session) {
+                        h.version = Some(bumped);
+                        acquired.version = Some(bumped);
+                    }
+                }
             }
         }
         if res.is_ok() && !(acquired.new_session && file.is_some()) {
