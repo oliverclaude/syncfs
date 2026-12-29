@@ -4042,4 +4042,34 @@ mod tests {
         assert_eq!(st.index.version(&X43), Some(ver(6)));
         assert_eq!(st.index.lineage(&X43), vec![ver(1)]);
     }
+    /// The destination is indexed to another FileId whose file is missing
+    /// on disk. A rename onto it must not retry forever.
+    #[test]
+    fn p43_rename_onto_an_indexed_destination_whose_file_is_missing() {
+        for protocol in [9, 8] {
+            let h = start43(protocol);
+            put(&h, b"src", Z43, Some(ver(2)), b"moved");
+            h.repl.state().index.insert(b"f", Y43);
+            let mut e = rename43(crate::net::wire::Replaced::Nothing);
+            if protocol == 8 {
+                if let Entry::Rename { replaced, .. } = &mut e {
+                    *replaced = None;
+                }
+            }
+            ok43(h.repl.apply(2, 2, &e));
+            assert_eq!(read(&h, b"f").as_deref(), Some(b"moved".as_slice()));
+            assert!(read(&h, b"src").is_none());
+            let st = h.repl.state();
+            assert_eq!(st.index.get(b"f"), Some(Z43));
+            if protocol == 9 {
+                // The other file's record stays, so later data for it
+                // still has somewhere to go.
+                assert_eq!(st.index.get(&conflict(b"f", Y43)), Some(Y43));
+            } else {
+                assert!(st.index.rec(&Y43).is_none());
+            }
+            drop(st);
+            assert!(preserved43(&h).is_empty());
+        }
+    }
 }
