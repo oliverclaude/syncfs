@@ -566,6 +566,11 @@ impl Network {
     }
 
     /// The cluster's protocol target as this node has it (issue #33).
+    #[cfg(test)]
+    pub(crate) fn set_protocol_for_test(&self, v: u16) {
+        lock(&self.shared.protocol).set_target_for_test(v);
+    }
+
     pub fn protocol_target(&self) -> u16 {
         self.shared.target()
     }

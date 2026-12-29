@@ -8,6 +8,9 @@ use crate::net::wire::{Entry, FileId, Message, PullMode, Version};
 use super::core::Repl;
 use super::net::ApplyError;
 
+#[path = "preserve.rs"]
+pub(crate) mod preserve;
+
 /// What a late change to a directory carries (issue #54).
 enum LateDir<'a> {
     /// An attribute change: its attributes and extended attributes.
@@ -51,6 +54,7 @@ pub(crate) fn entry_file(e: &Entry) -> Option<FileId> {
         | Entry::Xattr { id, .. }
         | Entry::Data { id, .. }
         | Entry::Sideline { id, .. } => Some(*id),
+        Entry::Preserve(kept) => Some(kept.id),
         Entry::Remove { id, .. } | Entry::Rename { id, .. } => *id,
     }
 }
@@ -412,6 +416,7 @@ impl Repl {
                     fix(existing, false);
                     fix(path, false);
                 }
+                Entry::Preserve(kept) => fix(&mut kept.path, false),
                 Entry::Create { path, .. }
                 | Entry::Remove { path, .. }
                 | Entry::Attr { path, .. }
@@ -582,6 +587,11 @@ impl Repl {
                 }
                 e
             }),
+            Entry::Preserve(kept) => self.under_renamed_parent(&kept.path).map(|p| {
+                let mut kept = kept.clone();
+                kept.path = p;
+                Entry::Preserve(kept)
+            }),
             Entry::Rename { to, .. } => self.under_renamed_parent(to).map(|p| {
                 let mut e = entry.clone();
                 if let Entry::Rename { to, .. } = &mut e {
@@ -601,6 +611,15 @@ impl Repl {
     }
 
     fn apply_here(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
+        let removing = self.before_remote_remove(entry);
+        let r = self.apply_entry(origin, via, entry);
+        if let Some(removing) = removing {
+            self.after_remote_remove(removing, &r);
+        }
+        r
+    }
+
+    fn apply_entry(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
         if let Some((id, _)) = super::core::versioned(entry) {
             if self.state().locked_here.contains_key(&id) {
                 // This node's session on the file started after the entry's
@@ -717,6 +736,10 @@ impl Repl {
                     "replication: remove of directory {} from node {origin} was made without a child made here; keeping the directory",
                     String::from_utf8_lossy(path)
                 );
+                let kept = self.state().index.get(path);
+                if let Some(kept) = kept {
+                    self.announce_preserved(kept);
+                }
                 Ok(false)
             }
             Entry::Remove { path, .. } if self.late_at(origin, path) => {
@@ -727,6 +750,10 @@ impl Repl {
                      change here; keeping the file",
                     String::from_utf8_lossy(path)
                 );
+                let kept = self.state().index.get(path);
+                if let Some(kept) = kept {
+                    self.announce_preserved(kept);
+                }
                 Ok(false)
             }
             Entry::Remove {
@@ -740,6 +767,10 @@ impl Repl {
                 let _g = self.hold(*id);
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
                     // Written again here since (or removed already).
+                    drop(_g);
+                    if self.superseded(id, *version) && self.state().index.rec(id).is_some() {
+                        self.announce_preserved(*id);
+                    }
                     return Ok(false);
                 }
                 let here = self.state().index.get(path);
@@ -844,6 +875,7 @@ impl Repl {
                 from,
                 to,
                 flags,
+                replaced: target,
             } => {
                 // Follow the FileId: a B4 sideline may have already moved
                 // it off `from` (issue #2).
@@ -854,19 +886,26 @@ impl Repl {
                     return Ok(false);
                 }
                 let known = *id;
-                // Completing a diverted Create: dest is a different live
-                // FileId and the source already sits at a conflict-copy
-                // path, so B4-sideline dest instead of burying it.
-                // Normal rename-over still A1-buries after the syscall.
                 let dest_id = (*flags & libc::RENAME_EXCHANGE == 0)
                     .then(|| self.state().index.get(to))
                     .flatten();
-                if let Some(dest_id) = dest_id {
-                    if known != Some(dest_id) && super::conflict::is_conflict_copy_path(&src) {
-                        // `dest_id` is a copy: the state lock must not be
-                        // held across sideline (it takes the same lock).
-                        self.sideline_as_conflict(dest_id, to)
-                            .map_err(ApplyError::Retry)?;
+                // Issue #43: a protocol 9 rename overwrites only the file
+                // its origin replaced.
+                let strict = target.filter(|_| self.preserve_enabled());
+                let mut lost_to: Option<Vec<u8>> = None;
+                let mut announce_after: Option<FileId> = None;
+                if strict.is_none() {
+                    // Completing a diverted Create: dest is a different live
+                    // FileId and the source already sits at a conflict-copy
+                    // path, so B4-sideline dest instead of burying it.
+                    // Normal rename-over still A1-buries after the syscall.
+                    if let Some(dest_id) = dest_id {
+                        if known != Some(dest_id) && super::conflict::is_conflict_copy_path(&src) {
+                            // `dest_id` is a copy: the state lock must not be
+                            // held across sideline (it takes the same lock).
+                            self.sideline_as_conflict(dest_id, to)
+                                .map_err(ApplyError::Retry)?;
+                        }
                     }
                 }
                 // A file no node touched is not indexed, though it has a
@@ -887,32 +926,81 @@ impl Repl {
                 // rename's writer had not applied (a handoff gap): it was
                 // not replacing that file. The newer of the two stays at
                 // `to`, the other goes to its conflict name.
-                let mut lost_to: Option<Vec<u8>> = None;
-                if let Some(dest_id) = dest_id {
-                    // A file no node touched has no id in the entry: it
-                    // is the one adopted from its path.
-                    let id = known.unwrap_or_else(|| self.id_for(&src));
-                    if dest_id != id && self.unseen(origin, dest_id) {
-                        if known.is_none() && self.state().index.get(&src).is_none() {
-                            self.bind(id, &src);
-                        }
-                        if self.incoming_wins(id, dest_id) {
-                            self.sideline_as_conflict(dest_id, to)
-                                .map_err(ApplyError::Retry)?;
-                        } else {
-                            let name = super::conflict::fileid_conflict_name(to, id);
-                            if self.backing.stat(&src).is_ok_and(|st| {
-                                super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
-                            }) {
-                                self.redirect(origin, id, to, &name);
+                if let Some(want) = strict.filter(|_| *flags & libc::RENAME_EXCHANGE == 0) {
+                    let id = known.unwrap_or_else(|| FileId::adopted(&src));
+                    let dest =
+                        dest_id.or_else(|| self.backing.exists(to).then(|| FileId::adopted(to)));
+                    if let Some(dest_id) = dest.filter(|d| *d != id) {
+                        let expected = want == crate::net::wire::Replaced::File(dest_id);
+                        let late = expected && self.unseen(origin, dest_id);
+                        if !expected || late {
+                            let keep_dest = !expected || self.incoming_wins(id, dest_id);
+                            let aside = if keep_dest {
+                                self.set_aside_local(dest_id, to)
+                            } else {
+                                Err(io::Error::other("incoming file loses"))
+                            };
+                            match aside {
+                                Ok(_) => self.announce_preserved(dest_id),
+                                Err(e) if keep_dest && e.kind() != io::ErrorKind::AlreadyExists => {
+                                    return Err(ApplyError::Retry(e));
+                                }
+                                Err(_) => {
+                                    let name = super::conflict::fileid_conflict_name(to, id);
+                                    if self.backing.exists(&name)
+                                        || self.state().index.get(&name).is_some()
+                                    {
+                                        return Err(skip(io::Error::new(
+                                            io::ErrorKind::AlreadyExists,
+                                            "no free conflict name for a rename conflict",
+                                        )));
+                                    }
+                                    if self.backing.stat(&src).is_ok_and(|st| {
+                                        super::backing::kind_of(&st)
+                                            == crate::net::wire::NodeKind::Dir
+                                    }) {
+                                        self.redirect(origin, id, to, &name);
+                                    }
+                                    if self.state().index.get(&src).is_none() {
+                                        self.state().index.insert(&src, id);
+                                    }
+                                    lost_to = Some(name);
+                                    announce_after = Some(id);
+                                }
                             }
-                            lost_to = Some(name);
+                            log::warn!(
+                                "replication: rename of {id} from node {origin} onto {} meets a file it did not replace or had not seen; keeping both",
+                                String::from_utf8_lossy(to)
+                            );
                         }
-                        log::warn!(
-                            "replication: rename of {id} from node {origin} onto {} meets a \
-                             file it was made without; keeping both",
-                            String::from_utf8_lossy(to)
-                        );
+                    }
+                } else {
+                    if let Some(dest_id) = dest_id {
+                        // A file no node touched has no id in the entry: it
+                        // is the one adopted from its path.
+                        let id = known.unwrap_or_else(|| self.id_for(&src));
+                        if dest_id != id && self.unseen(origin, dest_id) {
+                            if known.is_none() && self.state().index.get(&src).is_none() {
+                                self.bind(id, &src);
+                            }
+                            if self.incoming_wins(id, dest_id) {
+                                self.sideline_as_conflict(dest_id, to)
+                                    .map_err(ApplyError::Retry)?;
+                            } else {
+                                let name = super::conflict::fileid_conflict_name(to, id);
+                                if self.backing.stat(&src).is_ok_and(|st| {
+                                    super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
+                                }) {
+                                    self.redirect(origin, id, to, &name);
+                                }
+                                lost_to = Some(name);
+                            }
+                            log::warn!(
+                                "replication: rename of {id} from node {origin} onto {} meets a \
+                                 file it was made without; keeping both",
+                                String::from_utf8_lossy(to)
+                            );
+                        }
                     }
                 }
                 let to = lost_to.as_ref().unwrap_or(to);
@@ -998,7 +1086,11 @@ impl Repl {
                         }
                     }
                 }
+                drop(st);
                 self.cv.notify_all();
+                if let Some(kept) = announce_after {
+                    self.announce_preserved(kept);
+                }
                 Ok(true)
             }
             Entry::Attr {
@@ -1140,6 +1232,7 @@ impl Repl {
             Entry::Data {
                 id, path, version, ..
             } => self.apply_data_via(via, *id, path, *version),
+            Entry::Preserve(_) => self.apply_preserve(origin, via, entry),
         }
     }
 
@@ -1150,6 +1243,9 @@ impl Repl {
     /// final entry.
     fn apply_data_via(&self, via: NodeId, id: FileId, hint: &[u8], version: Version) -> Applied {
         let _g = self.hold(id);
+        if let Some(r) = self.data_for_deleted(via, id, hint, version, None, &[]) {
+            return r;
+        }
         if self.superseded(&id, version) {
             return Ok(false);
         }
@@ -1170,6 +1266,9 @@ impl Repl {
         lineage: &[Version],
     ) -> Applied {
         let _g = self.hold(id);
+        if let Some(r) = self.data_for_deleted(origin, id, hint, version, Some(attrs), lineage) {
+            return r;
+        }
         if self.superseded(&id, version) {
             self.discard(origin, id, version);
             return Ok(false);
@@ -1571,6 +1670,7 @@ mod tests {
                         from: b"g".to_vec(),
                         to: b"f".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -1896,6 +1996,7 @@ mod tests {
                     from: b"f".to_vec(),
                     to: name.clone(),
                     flags: 0,
+                    replaced: None,
                 },
             ),
             Ok(true)
@@ -1941,6 +2042,7 @@ mod tests {
                     from: b"g".to_vec(),
                     to: b"f".to_vec(),
                     flags: 0,
+                    replaced: None,
                 },
             ),
             Ok(true)
@@ -2134,6 +2236,7 @@ mod tests {
                         from: b"b/f3".to_vec(),
                         to: b"b/f0".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -2192,6 +2295,7 @@ mod tests {
                         from: b"b/f3".to_vec(),
                         to: b"b/f0".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -2950,6 +3054,7 @@ mod tests {
             from: from.to_vec(),
             to: to.to_vec(),
             flags: 0,
+            replaced: None,
         }
     }
 
@@ -3242,6 +3347,7 @@ mod tests {
                 from: b"h".to_vec(),
                 to: b"h2".to_vec(),
                 flags: 0,
+                replaced: None,
             },
         );
         assert!(r.is_ok(), "{}", show(&r));
@@ -3301,6 +3407,7 @@ mod tests {
                 from: b"g".to_vec(),
                 to: b"g2".to_vec(),
                 flags: 0,
+                replaced: None,
             },
         );
         assert!(r.is_ok(), "{}", show(&r));
@@ -3454,5 +3561,515 @@ mod tests {
         assert!(b.join("a").exists(), "the other link stays");
         assert!(!b.join("h").exists(), "losing link is moved off h");
         assert!(b.join(s(&name)).exists());
+    }
+    /// Issue #43: two replicas start with the same two files at f, but
+    /// only one has run its local placement pass when a rename-over
+    /// arrives. The same Remove and Rename must leave both trees equal.
+    #[test]
+    fn rename_over_converges_whichever_replica_placed_the_conflict_first() {
+        let x = FileId([0x41; 16]);
+        let y = FileId([0x42; 16]);
+        let z = FileId([0x43; 16]);
+        let tree = |h: &Harness| -> std::collections::BTreeMap<String, String> {
+            names_in(h.backing.path())
+                .into_iter()
+                .map(|n| {
+                    let body = std::fs::read_to_string(h.backing.path().join(&n)).unwrap();
+                    (n, body)
+                })
+                .collect()
+        };
+        let run = |placed_first: bool| {
+            let h = start43(9);
+            put(&h, b"f", x, Some(ver(1)), b"older file\n");
+            put(&h, &conflict(b"f", y), y, Some(ver(2)), b"newer file\n");
+            put(&h, b"src", z, Some(ver(3)), b"replacement\n");
+            if placed_first {
+                place(&h);
+                assert_eq!(read(&h, b"f").as_deref(), Some(b"newer file\n".as_slice()));
+            }
+            // The origin had already placed Y at f and replaced it with Z:
+            // it journals the displaced file's Remove, then the Rename.
+            let remove = Entry::Remove {
+                id: Some(y),
+                path: b"f".to_vec(),
+                dir: false,
+                version: Some(ver(2)),
+                lineage: Vec::new(),
+                last_link: true,
+            };
+            let r = h.repl.apply(2, 2, &remove);
+            assert!(r.is_ok(), "{}", show(&r));
+            let r = h.repl.apply(
+                2,
+                2,
+                &Entry::Rename {
+                    id: Some(z),
+                    from: b"src".to_vec(),
+                    to: b"f".to_vec(),
+                    flags: 0,
+                    replaced: Some(crate::net::wire::Replaced::File(y)),
+                },
+            );
+            assert!(r.is_ok(), "{}", show(&r));
+            h
+        };
+        let (left, right) = (run(true), run(false));
+        for e in preserved43(&left) {
+            ok43(right.repl.apply(2, 2, &e));
+        }
+        for e in preserved43(&right) {
+            ok43(left.repl.apply(3, 3, &e));
+        }
+        place(&left);
+        place(&right);
+        let placed = tree(&left);
+        let not_placed = tree(&right);
+        assert_eq!(
+            placed, not_placed,
+            "issue #43: replicas applying the same entries diverged"
+        );
+    }
+    // ---- Issue #43: protocol 9 rename targets and Preserve ----
+
+    const X43: FileId = FileId([0x41; 16]);
+    const Y43: FileId = FileId([0x42; 16]);
+    const Z43: FileId = FileId([0x43; 16]);
+
+    fn start43(protocol: u16) -> Harness {
+        let h = start();
+        stop_background(&h);
+        h.net.set_protocol_for_test(protocol);
+        h
+    }
+
+    fn journals43(h: &Harness) -> Vec<Entry> {
+        h.repl
+            .state()
+            .journal
+            .entries()
+            .map(|(_, r)| r.entry.clone())
+            .collect()
+    }
+
+    fn preserved43(h: &Harness) -> Vec<Entry> {
+        journals43(h)
+            .into_iter()
+            .filter(|e| matches!(e, Entry::Preserve(_)))
+            .collect()
+    }
+
+    fn tree43(h: &Harness) -> std::collections::BTreeMap<String, Vec<u8>> {
+        names_in(h.backing.path())
+            .into_iter()
+            .map(|n| {
+                let b = std::fs::read(h.backing.path().join(&n)).unwrap();
+                (n, b)
+            })
+            .collect()
+    }
+
+    fn ok43(r: Applied) {
+        assert!(r.is_ok(), "{}", show(&r));
+    }
+
+    fn rename43(replaced: crate::net::wire::Replaced) -> Entry {
+        Entry::Rename {
+            id: Some(Z43),
+            from: b"src".to_vec(),
+            to: b"f".to_vec(),
+            flags: 0,
+            replaced: Some(replaced),
+        }
+    }
+
+    fn remove43(id: FileId, version: u64, lineage: &[u64]) -> Entry {
+        Entry::Remove {
+            id: Some(id),
+            path: b"f".to_vec(),
+            dir: false,
+            version: Some(ver(version)),
+            lineage: lineage.iter().map(|v| ver(*v)).collect(),
+            last_link: true,
+        }
+    }
+
+    fn preserve43(version: u64) -> Entry {
+        use crate::net::wire::PreservedContent;
+        Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+            id: X43,
+            path: conflict(b"f", X43),
+            version: Some(ver(version)),
+            lineage: (1..version).map(ver).collect(),
+            changed: Some((2, 5)),
+            kind: NodeKind::File,
+            attrs: Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            xattrs: Vec::new(),
+            content: PreservedContent::Inline(format!("kept version {version}\n").into_bytes()),
+        }))
+    }
+
+    #[test]
+    fn p43_rename_keeps_a_different_local_file_and_announces_it() {
+        use crate::net::wire::Replaced;
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"local x");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(2, 2, &rename43(Replaced::File(Y43))));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"local x".as_slice())
+        );
+        assert_eq!(h.repl.state().index.get(&conflict(b"f", X43)), Some(X43));
+        let p = preserved43(&h);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(matches!(&p[0], Entry::Preserve(k) if k.id == X43 && k.version == Some(ver(1))));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"local x".as_slice())
+        );
+        assert_eq!(preserved43(&h).len(), 1);
+    }
+
+    #[test]
+    fn p43_rename_records_and_overwrites_only_the_named_file() {
+        use crate::net::wire::Replaced;
+        let origin = start43(9);
+        put(&origin, b"f", Y43, Some(ver(2)), b"y");
+        put(&origin, b"src", Z43, Some(ver(3)), b"z");
+        origin
+            .repl
+            .prepare_rename(b"src".to_vec(), b"f".to_vec(), 0)
+            .unwrap();
+        let sent = journals43(&origin)
+            .into_iter()
+            .find(|e| matches!(e, Entry::Rename { .. }))
+            .unwrap();
+        assert_eq!(sent, rename43(Replaced::File(Y43)));
+
+        let h = start43(9);
+        put(&h, b"f", Y43, Some(ver(2)), b"y");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(2, 2, &sent));
+        assert_eq!(names_in(h.backing.path()), vec!["f".to_string()]);
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert!(preserved43(&h).is_empty());
+    }
+
+    #[test]
+    fn p43_preserve_restores_a_missing_file() {
+        use crate::net::wire::Replaced;
+        let sender = start43(9);
+        put(&sender, b"f", X43, Some(ver(1)), b"local x");
+        put(&sender, b"src", Z43, Some(ver(3)), b"z");
+        ok43(sender.repl.apply(2, 2, &rename43(Replaced::File(Y43))));
+        let sent = preserved43(&sender);
+        assert_eq!(sent.len(), 1);
+
+        let h = start43(9);
+        put(&h, b"f", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(3, 3, &sent[0]));
+        assert_eq!(tree43(&h), tree43(&sender));
+        assert_eq!(h.repl.state().index.version(&X43), Some(ver(1)));
+        assert!(
+            preserved43(&h).is_empty(),
+            "a receiver does not announce it again"
+        );
+
+        // Missing, and the kept name itself is free.
+        let h = start43(9);
+        ok43(h.repl.apply(2, 2, &preserve43(2)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 2\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_preserve_after_a_deliberate_delete_that_saw_it_stays_deleted() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"kept version 2");
+        h.repl.state().index.take_version(X43, ver(2), &[ver(1)]);
+        h.repl.state().index.set_stamp(X43, 2, 5);
+        // The deleter removed version 2, with a new session version 3.
+        ok43(h.repl.apply_with_deps(
+            3,
+            3,
+            &[(2, 5)],
+            &remove43(X43, 3, &[ver(1), ver(2)].map(|v| v.seq)),
+        ));
+        assert!(read(&h, b"f").is_none());
+        ok43(h.repl.apply(2, 2, &preserve43(2)));
+        assert!(
+            names_in(h.backing.path()).is_empty(),
+            "{:?}",
+            names_in(h.backing.path())
+        );
+        assert!(h.repl.state().index.rec(&X43).is_none());
+        // An older version stays deleted as well.
+        ok43(h.repl.apply(2, 2, &preserve43(1)));
+        assert!(names_in(h.backing.path()).is_empty());
+    }
+
+    #[test]
+    fn p43_preserve_after_an_older_delete_or_one_that_had_not_seen_it_restores_a_conflict_copy() {
+        // The kept content is newer than the deletion.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        ok43(h.repl.apply(3, 3, &remove43(X43, 2, &[1])));
+        put(&h, b"f", Y43, Some(ver(5)), b"other file");
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"other file".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+        assert_eq!(h.repl.state().index.tombstone(&X43), None);
+
+        // The deletion is numerically newer, but its writer had not seen
+        // the kept version.
+        let h = start43(9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 4, &[1])));
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+        assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
+
+        // The deleter's journal dependencies lack the kept file's last
+        // change, although its version is not older.
+        let h = start43(9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
+        );
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_late_remove_and_late_rename_announce_the_kept_files() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        let p = preserved43(&h);
+        assert_eq!(p.len(), 1, "{p:?}");
+
+        // The deleting node restores it as a conflict copy.
+        let deleter = start43(9);
+        ok43(
+            deleter
+                .repl
+                .apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])),
+        );
+        ok43(deleter.repl.apply(1, 1, &p[0]));
+        assert_eq!(
+            read(&deleter, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
+
+        // A late rename of a superseded file keeps both.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[], &rename43(crate::net::wire::Replaced::File(X43))),
+        );
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
+        assert_eq!(preserved43(&h).len(), 1);
+
+        // A late rename onto the very file it replaced, which changed here.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(4)), b"newer x");
+        put(&h, b"src", Z43, Some(ver(1)), b"z");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[], &rename43(crate::net::wire::Replaced::File(X43))),
+        );
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"newer x".as_slice()));
+        let p = preserved43(&h);
+        assert!(
+            p.iter()
+                .any(|e| matches!(e, Entry::Preserve(k) if k.id == Z43)),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn p43_two_nodes_preserving_the_same_file_make_no_duplicates_or_loops() {
+        use crate::net::wire::Replaced;
+        let a = start43(9);
+        let b = start43(9);
+        let c = start43(9);
+        for h in [&a, &b] {
+            put(h, b"f", X43, Some(ver(1)), b"local x");
+            put(h, b"src", Z43, Some(ver(3)), b"z");
+            ok43(h.repl.apply(4, 4, &rename43(Replaced::File(Y43))));
+            assert_eq!(preserved43(h).len(), 1);
+        }
+        put(&c, b"f", Z43, Some(ver(3)), b"z");
+        let from_a = preserved43(&a)[0].clone();
+        let from_b = preserved43(&b)[0].clone();
+        for _ in 0..2 {
+            ok43(b.repl.apply(2, 2, &from_a));
+            ok43(a.repl.apply(3, 3, &from_b));
+            ok43(c.repl.apply(2, 2, &from_a));
+            ok43(c.repl.apply(3, 3, &from_b));
+        }
+        for h in [&a, &b, &c] {
+            place(h);
+        }
+        assert_eq!(tree43(&a), tree43(&b));
+        assert_eq!(tree43(&a), tree43(&c));
+        assert_eq!(tree43(&c).len(), 2);
+        assert_eq!(preserved43(&a).len(), 1);
+        assert_eq!(preserved43(&b).len(), 1);
+        assert!(journals43(&c).is_empty(), "{:?}", journals43(&c));
+    }
+
+    #[test]
+    fn p43_protocol_8_rename_and_late_remove_behave_as_before() {
+        use crate::net::wire::{self, Message, Replaced};
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(1)), b"local x");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        // A protocol 8 rename carries no replaced file and overwrites
+        // whatever is at the destination.
+        let msg = Message::JournalEntry {
+            origin: 2,
+            seq: 1,
+            deps: Vec::new(),
+            entry: rename43(Replaced::File(Y43)),
+        };
+        let mut frame = Vec::new();
+        wire::write_frame_at(&mut frame, &msg, 8).unwrap();
+        let Message::JournalEntry { entry, .. } =
+            wire::read_frame_at(&mut frame.as_slice(), wire::MAX_FRAME_LEN, 8).unwrap()
+        else {
+            panic!("not a journal entry");
+        };
+        assert_eq!(entry, rename_entry(Z43, b"src", b"f"));
+        ok43(h.repl.apply(2, 2, &entry));
+        assert_eq!(names_in(h.backing.path()), vec!["f".to_string()]);
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+
+        // A late remove keeps the file locally and announces nothing.
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        assert!(journals43(&h).is_empty());
+
+        // Local renames at protocol 8 record no replaced file.
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        h.repl
+            .prepare_rename(b"src".to_vec(), b"f".to_vec(), 0)
+            .unwrap();
+        let r = journals43(&h)
+            .into_iter()
+            .find(|e| matches!(e, Entry::Rename { .. }))
+            .unwrap();
+        assert_eq!(r, rename_entry(Z43, b"src", b"f"));
+    }
+    fn data43(version: u64) -> Entry {
+        Entry::Data {
+            id: X43,
+            path: b"f".to_vec(),
+            version: ver(version),
+            size: 4,
+            attrs: Attrs::default(),
+            lineage: (1..version).map(ver).collect(),
+        }
+    }
+
+    /// A freshness check learned that a peer removed the file after seeing
+    /// version 5. The delayed Data for version 5 stays deleted; content the
+    /// deleter had not seen is still a candidate for restoration.
+    #[test]
+    fn p43_removal_learned_from_a_peer_keeps_the_deleters_lineage() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        h.repl
+            .remove_local(X43, ver(6), &[ver(1), ver(2), ver(5)])
+            .unwrap();
+        ok43(h.repl.apply(2, 2, &data43(5)));
+        ok43(h.repl.apply_data_via(2, X43, b"f", ver(5)));
+        ok43(h.repl.apply(2, 2, &preserve43(5)));
+        assert!(
+            names_in(h.backing.path()).is_empty(),
+            "{:?}",
+            names_in(h.backing.path())
+        );
+        assert_eq!(h.repl.state().index.tombstone(&X43), Some(ver(6)));
+
+        // Version 4 is not in that deleter's lineage, nor is newer version 7.
+        ok43(h.repl.apply(2, 2, &preserve43(4)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 4\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_protocol_8_removal_learned_from_a_peer_is_unchanged() {
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        h.repl
+            .remove_local(X43, ver(6), &[ver(1), ver(2), ver(5)])
+            .unwrap();
+        ok43(h.repl.apply(2, 2, &data43(5)));
+        assert!(names_in(h.backing.path()).is_empty());
+        let st = h.repl.state();
+        assert_eq!(st.index.version(&X43), Some(ver(6)));
+        assert_eq!(st.index.lineage(&X43), vec![ver(1)]);
+    }
+    /// The destination is indexed to another FileId whose file is missing
+    /// on disk. A rename onto it must not retry forever.
+    #[test]
+    fn p43_rename_onto_an_indexed_destination_whose_file_is_missing() {
+        for protocol in [9, 8] {
+            let h = start43(protocol);
+            put(&h, b"src", Z43, Some(ver(2)), b"moved");
+            h.repl.state().index.insert(b"f", Y43);
+            let mut e = rename43(crate::net::wire::Replaced::Nothing);
+            if protocol == 8 {
+                if let Entry::Rename { replaced, .. } = &mut e {
+                    *replaced = None;
+                }
+            }
+            ok43(h.repl.apply(2, 2, &e));
+            assert_eq!(read(&h, b"f").as_deref(), Some(b"moved".as_slice()));
+            assert!(read(&h, b"src").is_none());
+            let st = h.repl.state();
+            assert_eq!(st.index.get(b"f"), Some(Z43));
+            if protocol == 9 {
+                // The other file's record stays, so later data for it
+                // still has somewhere to go.
+                assert_eq!(st.index.get(&conflict(b"f", Y43)), Some(Y43));
+            } else {
+                assert!(st.index.rec(&Y43).is_none());
+            }
+            drop(st);
+            assert!(preserved43(&h).is_empty());
+        }
     }
 }

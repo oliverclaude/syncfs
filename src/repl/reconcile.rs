@@ -164,6 +164,7 @@ impl Repl {
                 from: from.to_vec(),
                 to: to.to_vec(),
                 flags: 0,
+                replaced: self.replaced_nothing(),
             },
         );
         Ok(())

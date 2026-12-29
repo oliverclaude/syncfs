@@ -864,9 +864,14 @@ impl Repl {
 
     pub(crate) fn append(&self, st: &mut State, entry: Entry) -> u64 {
         let deps = self.deps(st);
+        self.note_local_deletion(st, &entry, &deps);
         st.counters.entries_made += 1;
         let key = versioned(&entry);
-        let file = super::apply::entry_file(&entry);
+        // A Preserve announces kept content; it is not a change of it.
+        let file = match &entry {
+            Entry::Preserve { .. } => None,
+            _ => super::apply::entry_file(&entry),
+        };
         let seq = st.journal.append(deps, entry);
         if let Some(id) = file {
             st.index.set_stamp(id, self.me, seq);
@@ -1134,6 +1139,11 @@ impl Repl {
                         }
                     }
                 }
+                let recorded = (self.preserve_enabled() && flags & libc::RENAME_EXCHANGE == 0)
+                    .then_some(match replaced {
+                        Some(d) => crate::net::wire::Replaced::File(d),
+                        None => crate::net::wire::Replaced::Nothing,
+                    });
                 self.append(
                     &mut s,
                     Entry::Rename {
@@ -1141,6 +1151,7 @@ impl Repl {
                         from,
                         to,
                         flags,
+                        replaced: recorded,
                     },
                 );
                 drop(s);

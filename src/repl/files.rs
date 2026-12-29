@@ -137,6 +137,27 @@ pub struct FileRec {
     /// without that change (a handoff gap, issue #54). `None` in records
     /// written before it existed: treated as seen.
     pub stamp: Option<(crate::config::NodeId, u64)>,
+    /// What the writer of the deletion knew (protocol 9, issue #43).
+    pub deletion: Option<Box<Deletion>>,
+}
+
+/// What the deleter of a file knew when it deleted it (issue #43).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deletion {
+    pub version: Option<Version>,
+    pub lineage: Vec<Version>,
+    /// The journal entries the deleter had applied; None if not known.
+    pub seen: Option<Vec<(crate::config::NodeId, u64)>>,
+}
+
+/// The record format before deletion records (issue #43).
+#[derive(Deserialize)]
+struct FileRecV2 {
+    paths: Vec<Vec<u8>>,
+    version: Option<Version>,
+    lineage: Vec<Version>,
+    removed_at: Option<u64>,
+    stamp: Option<(crate::config::NodeId, u64)>,
 }
 
 /// The record format before the stamp (issue #54).
@@ -215,25 +236,32 @@ impl Index {
             let Ok(id) = <[u8; 16]>::try_from(k.as_slice()) else {
                 continue;
             };
-            let rec: FileRec = match decode(&v) {
-                Ok(r) => r,
-                Err(_) => match decode::<FileRecV1>(&v) {
-                    Ok(old) => FileRec {
-                        paths: old.paths,
-                        version: old.version,
-                        lineage: old.lineage,
-                        removed_at: old.removed_at,
-                        stamp: None,
-                    },
-                    Err(_) => {
-                        let old: FileRecV0 = decode(&v)?;
-                        FileRec {
-                            paths: old.paths,
-                            version: old.version,
-                            ..FileRec::default()
-                        }
-                    }
-                },
+            let rec: FileRec = if let Ok(r) = decode(&v) {
+                r
+            } else if let Ok(old) = decode::<FileRecV2>(&v) {
+                FileRec {
+                    paths: old.paths,
+                    version: old.version,
+                    lineage: old.lineage,
+                    removed_at: old.removed_at,
+                    stamp: old.stamp,
+                    deletion: None,
+                }
+            } else if let Ok(old) = decode::<FileRecV1>(&v) {
+                FileRec {
+                    paths: old.paths,
+                    version: old.version,
+                    lineage: old.lineage,
+                    removed_at: old.removed_at,
+                    ..FileRec::default()
+                }
+            } else {
+                let old: FileRecV0 = decode(&v)?;
+                FileRec {
+                    paths: old.paths,
+                    version: old.version,
+                    ..FileRec::default()
+                }
             };
             for p in &rec.paths {
                 ix.by_path.insert(p.clone(), FileId(id));
@@ -325,6 +353,39 @@ impl Index {
         }
     }
 
+    /// A copy of any record of id, live or removed.
+    pub fn snapshot(&self, id: &FileId) -> Option<FileRec> {
+        self.files.get(id).cloned()
+    }
+
+    /// Undoes a restoration at path that failed.
+    pub fn put_snapshot(&mut self, id: FileId, path: &[u8], before: Option<FileRec>) {
+        if let Some(r) = self.files.remove(&id) {
+            for p in r.paths {
+                if self.by_path.get(&p) == Some(&id) {
+                    self.by_path.remove(&p);
+                }
+            }
+        }
+        if self.by_path.get(path) == Some(&id) {
+            self.by_path.remove(path);
+        }
+        if let Some(r) = before {
+            for p in &r.paths {
+                self.by_path.entry(p.clone()).or_insert(id);
+            }
+            self.files.insert(id, r);
+        }
+        self.changed.insert(id);
+    }
+
+    pub fn clear_stamp(&mut self, id: FileId) {
+        if let Some(r) = self.files.get_mut(&id) {
+            r.stamp = None;
+            self.changed.insert(id);
+        }
+    }
+
     /// Forgets which version the local copy of `id` is (it is not to be
     /// trusted: a rebuild compares it with a peer's in full).
     pub fn forget_version(&mut self, id: FileId) {
@@ -364,7 +425,82 @@ impl Index {
             r.version = Some(v);
         }
         r.removed_at = Some(now_secs());
+        r.deletion = None;
         self.changed.insert(id);
+    }
+
+    /// The deletion record of id, if it is a tombstone: what the deleter
+    /// knew, or for an older tombstone what this node recorded.
+    pub fn deletion(&self, id: &FileId) -> Option<Deletion> {
+        let r = self.files.get(id)?;
+        if r.removed_at.is_none() || !r.paths.is_empty() {
+            return None;
+        }
+        Some(match &r.deletion {
+            Some(d) => (**d).clone(),
+            None => Deletion {
+                version: r.version,
+                lineage: r.lineage.clone(),
+                seen: None,
+            },
+        })
+    }
+
+    /// id is gone: remembers what its deleter knew.
+    pub fn record_deletion(&mut self, id: FileId, d: Deletion) {
+        if self.rec(&id).is_some() {
+            return;
+        }
+        let r = self.files.entry(id).or_default();
+        if r.removed_at.is_none() {
+            r.removed_at = Some(now_secs());
+        }
+        if r.version.is_none() {
+            r.version = d.version;
+            r.lineage = d.lineage.clone();
+        }
+        r.deletion = Some(Box::new(d));
+        self.changed.insert(id);
+    }
+
+    /// A preserved file was restored at path (issue #43): it is the
+    /// version its sender kept.
+    pub fn restore_preserved(
+        &mut self,
+        path: &[u8],
+        id: FileId,
+        version: Option<Version>,
+        lineage: &[Version],
+    ) {
+        // A stale record of this file whose paths are gone: one path only.
+        let stale: Vec<Vec<u8>> = self
+            .files
+            .get(&id)
+            .map(|r| {
+                r.paths
+                    .iter()
+                    .filter(|p| p.as_slice() != path)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !stale.is_empty() {
+            for p in &stale {
+                if self.by_path.get(p) == Some(&id) {
+                    self.by_path.remove(p);
+                }
+            }
+            if let Some(r) = self.files.get_mut(&id) {
+                r.paths.retain(|p| p.as_slice() == path);
+            }
+        }
+        self.insert(path, id);
+        if let Some(r) = self.files.get_mut(&id) {
+            r.version = version;
+            r.lineage = lineage[lineage.len().saturating_sub(LINEAGE)..].to_vec();
+            r.deletion = None;
+            self.changed.insert(id);
+        }
     }
 
     /// `id`'s copy also went through `v` (newer than its other earlier
@@ -422,6 +558,7 @@ impl Index {
         let r = self.files.entry(id).or_default();
         // A tombstone comes back to life.
         r.removed_at = None;
+        r.deletion = None;
         if let Err(i) = r.paths.binary_search_by(|p| p.as_slice().cmp(path)) {
             r.paths.insert(i, path.to_vec());
         }

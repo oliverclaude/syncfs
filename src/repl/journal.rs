@@ -50,6 +50,7 @@ impl Record {
                     let migrated = match &r.entry {
                         Entry::Remove { last_link, .. } => missing == 1 && !last_link,
                         Entry::Attr { xattrs, .. } => missing == 1 && xattrs.is_none(),
+                        Entry::Rename { replaced, .. } => missing == 1 && replaced.is_none(),
                         Entry::Xattr {
                             version,
                             mode_owner,

@@ -257,6 +257,7 @@ impl Repl {
                     from: path.to_vec(),
                     to: name.clone(),
                     flags: 0,
+                    replaced: self.replaced_nothing(),
                 },
             );
             drop(st);
@@ -286,6 +287,7 @@ impl Repl {
                 from: path.to_vec(),
                 to: name.clone(),
                 flags: 0,
+                replaced: self.replaced_nothing(),
             },
         );
         drop(st);

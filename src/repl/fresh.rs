@@ -384,6 +384,18 @@ impl Repl {
         }
         let mut st = self.state();
         st.index.bury(id, version);
+        // The lineage is what the deleter had seen, also when this node
+        // learned of the removal without applying its Remove (issue #43).
+        if self.preserve_enabled() && st.index.version(&id) == Some(version) {
+            st.index.record_deletion(
+                id,
+                super::files::Deletion {
+                    version: Some(version),
+                    lineage: lineage.to_vec(),
+                    seen: None,
+                },
+            );
+        }
         st.dirty.forget(id);
         drop(st);
         self.flusher.flush_now()?;

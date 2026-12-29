@@ -18,6 +18,37 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-29: #43: option 1 with Preserve entry (B) and restore-if-newer-or-unseen (A), chosen by Claude
+
+**Issue:** [#43](https://github.com/oliverclaude/syncfs/issues/43). Status: decided, not yet merged.
+
+**Cause.** Nodes kept, deleted or moved conflicting files by local decisions that other nodes never heard about. A Rename overwrote whatever file was at its destination on each receiver, and a file kept after a late Remove or Rename was not announced. The nodes reported in sync while their trees differed.
+
+**Options.**
+1. Make each destructive rename identify the file it replaced, and announce files that are preserved.
+2. Make placement itself consistent across nodes.
+3. Compare whole trees between live nodes.
+
+How to announce a kept file:
+- A. Reuse existing Create, Data, Rename and Sideline entries.
+- B. Add a new protocol 9 Preserve entry.
+- C. Save the preserved content as a separate new conflict file.
+
+When the receiver has deleted that file:
+- A. Restore it as a conflict copy if the kept content is newer than the deletion or the deleter had not seen it.
+- B. Always restore it as a conflict copy.
+- C. Never restore a file recorded as deleted.
+
+**Chosen by Claude:** option 1 (2026-12-29 14:13 SAST); Preserve entry (B) and restore-if-newer-or-unseen (A) (2026-12-29 16:15 SAST).
+
+**What changed.**
+- Protocol 9: Entry::Rename gains a trailing field naming the FileId it replaced, or that the destination was free. Receivers overwrite only that file; any other file at the destination is moved to a conflict copy and announced with Preserve.
+- New Entry::Preserve names the file, its version, how to get its contents (inline for small files, fetched by FileId otherwise) and where it was kept. Late removes and renames that keep a file announce it too, as does newer data kept for a locally deleted file.
+- A receiver restores a missing file, leaves a file it already has, and never announces a received Preserve again. If it deleted the file, the stored deletion record decides whether to restore a conflict copy.
+- A removal learned from a peer without its Remove entry records the deleter's lineage too. If restoring fails to fetch content and a peer reports a later deletion that had seen that content, the file stays deleted.
+- If a rename's destination only holds the index record of another file that is missing on disk, that record moves to its conflict name and the rename proceeds.
+- While any node is below protocol 9, the cluster keeps the previous behaviour, and connections at 7 and 8 use the old Rename shape.
+
 ## 2026-12-29: #28: option 1, chosen by Claude
 
 **Issue:** [#28](https://github.com/oliverclaude/syncfs/issues/28). Status: decided, not yet merged.
