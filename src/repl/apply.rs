@@ -3473,8 +3473,7 @@ mod tests {
                 .collect()
         };
         let run = |placed_first: bool| {
-            let h = start();
-            stop_background(&h);
+            let h = start43(9);
             put(&h, b"f", x, Some(ver(1)), b"older file\n");
             put(&h, &conflict(b"f", y), y, Some(ver(2)), b"newer file\n");
             put(&h, b"src", z, Some(ver(3)), b"replacement\n");
@@ -3494,16 +3493,401 @@ mod tests {
             };
             let r = h.repl.apply(2, 2, &remove);
             assert!(r.is_ok(), "{}", show(&r));
-            let r = h.repl.apply(2, 2, &rename_entry(z, b"src", b"f"));
+            let r = h.repl.apply(
+                2,
+                2,
+                &Entry::Rename {
+                    id: Some(z),
+                    from: b"src".to_vec(),
+                    to: b"f".to_vec(),
+                    flags: 0,
+                    replaced: Some(crate::net::wire::Replaced::File(y)),
+                },
+            );
             assert!(r.is_ok(), "{}", show(&r));
-            place(&h);
-            tree(&h)
+            h
         };
-        let placed = run(true);
-        let not_placed = run(false);
+        let (left, right) = (run(true), run(false));
+        for e in preserved43(&left) {
+            ok43(right.repl.apply(2, 2, &e));
+        }
+        for e in preserved43(&right) {
+            ok43(left.repl.apply(3, 3, &e));
+        }
+        place(&left);
+        place(&right);
+        let placed = tree(&left);
+        let not_placed = tree(&right);
         assert_eq!(
             placed, not_placed,
             "issue #43: replicas applying the same entries diverged"
         );
+    }
+    // ---- Issue #43: protocol 9 rename targets and Preserve ----
+
+    const X43: FileId = FileId([0x41; 16]);
+    const Y43: FileId = FileId([0x42; 16]);
+    const Z43: FileId = FileId([0x43; 16]);
+
+    fn start43(protocol: u16) -> Harness {
+        let h = start();
+        stop_background(&h);
+        h.net.set_protocol_for_test(protocol);
+        h
+    }
+
+    fn journals43(h: &Harness) -> Vec<Entry> {
+        h.repl
+            .state()
+            .journal
+            .entries()
+            .map(|(_, r)| r.entry.clone())
+            .collect()
+    }
+
+    fn preserved43(h: &Harness) -> Vec<Entry> {
+        journals43(h)
+            .into_iter()
+            .filter(|e| matches!(e, Entry::Preserve { .. }))
+            .collect()
+    }
+
+    fn tree43(h: &Harness) -> std::collections::BTreeMap<String, Vec<u8>> {
+        names_in(h.backing.path())
+            .into_iter()
+            .map(|n| {
+                let b = std::fs::read(h.backing.path().join(&n)).unwrap();
+                (n, b)
+            })
+            .collect()
+    }
+
+    fn ok43(r: Applied) {
+        assert!(r.is_ok(), "{}", show(&r));
+    }
+
+    fn rename43(replaced: crate::net::wire::Replaced) -> Entry {
+        Entry::Rename {
+            id: Some(Z43),
+            from: b"src".to_vec(),
+            to: b"f".to_vec(),
+            flags: 0,
+            replaced: Some(replaced),
+        }
+    }
+
+    fn remove43(id: FileId, version: u64, lineage: &[u64]) -> Entry {
+        Entry::Remove {
+            id: Some(id),
+            path: b"f".to_vec(),
+            dir: false,
+            version: Some(ver(version)),
+            lineage: lineage.iter().map(|v| ver(*v)).collect(),
+            last_link: true,
+        }
+    }
+
+    fn preserve43(version: u64) -> Entry {
+        use crate::net::wire::PreservedContent;
+        Entry::Preserve {
+            id: X43,
+            path: conflict(b"f", X43),
+            version: Some(ver(version)),
+            lineage: (1..version).map(ver).collect(),
+            changed: Some((2, 5)),
+            kind: NodeKind::File,
+            attrs: Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            xattrs: Vec::new(),
+            content: PreservedContent::Inline(format!("kept version {version}\n").into_bytes()),
+        }
+    }
+
+    #[test]
+    fn p43_rename_keeps_a_different_local_file_and_announces_it() {
+        use crate::net::wire::Replaced;
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"local x");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(2, 2, &rename43(Replaced::File(Y43))));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"local x".as_slice())
+        );
+        assert_eq!(h.repl.state().index.get(&conflict(b"f", X43)), Some(X43));
+        let p = preserved43(&h);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(matches!(&p[0], Entry::Preserve { id, version: Some(v), .. }
+            if *id == X43 && *v == ver(1)));
+
+        // A rename made onto a free path overwrites nothing either.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"local x");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(2, 2, &rename43(Replaced::Nothing)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"local x".as_slice())
+        );
+        assert_eq!(preserved43(&h).len(), 1);
+    }
+
+    #[test]
+    fn p43_rename_records_and_overwrites_only_the_named_file() {
+        use crate::net::wire::Replaced;
+        let origin = start43(9);
+        put(&origin, b"f", Y43, Some(ver(2)), b"y");
+        put(&origin, b"src", Z43, Some(ver(3)), b"z");
+        origin
+            .repl
+            .prepare_rename(b"src".to_vec(), b"f".to_vec(), 0)
+            .unwrap();
+        let sent = journals43(&origin)
+            .into_iter()
+            .find(|e| matches!(e, Entry::Rename { .. }))
+            .unwrap();
+        assert_eq!(sent, rename43(Replaced::File(Y43)));
+
+        let h = start43(9);
+        put(&h, b"f", Y43, Some(ver(2)), b"y");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(2, 2, &sent));
+        assert_eq!(names_in(h.backing.path()), vec!["f".to_string()]);
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert!(preserved43(&h).is_empty());
+    }
+
+    #[test]
+    fn p43_preserve_restores_a_missing_file() {
+        use crate::net::wire::Replaced;
+        let sender = start43(9);
+        put(&sender, b"f", X43, Some(ver(1)), b"local x");
+        put(&sender, b"src", Z43, Some(ver(3)), b"z");
+        ok43(sender.repl.apply(2, 2, &rename43(Replaced::File(Y43))));
+        let sent = preserved43(&sender);
+        assert_eq!(sent.len(), 1);
+
+        let h = start43(9);
+        put(&h, b"f", Z43, Some(ver(3)), b"z");
+        ok43(h.repl.apply(3, 3, &sent[0]));
+        assert_eq!(tree43(&h), tree43(&sender));
+        assert_eq!(h.repl.state().index.version(&X43), Some(ver(1)));
+        assert!(
+            preserved43(&h).is_empty(),
+            "a receiver does not announce it again"
+        );
+
+        // Missing, and the kept name itself is free.
+        let h = start43(9);
+        ok43(h.repl.apply(2, 2, &preserve43(2)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 2\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_preserve_after_a_deliberate_delete_that_saw_it_stays_deleted() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"kept version 2");
+        h.repl.state().index.take_version(X43, ver(2), &[ver(1)]);
+        h.repl.state().index.set_stamp(X43, 2, 5);
+        // The deleter removed version 2, with a new session version 3.
+        ok43(h.repl.apply_with_deps(
+            3,
+            3,
+            &[(2, 5)],
+            &remove43(X43, 3, &[ver(1), ver(2)].map(|v| v.seq)),
+        ));
+        assert!(read(&h, b"f").is_none());
+        ok43(h.repl.apply(2, 2, &preserve43(2)));
+        assert!(
+            names_in(h.backing.path()).is_empty(),
+            "{:?}",
+            names_in(h.backing.path())
+        );
+        assert!(h.repl.state().index.rec(&X43).is_none());
+        // An older version stays deleted as well.
+        ok43(h.repl.apply(2, 2, &preserve43(1)));
+        assert!(names_in(h.backing.path()).is_empty());
+    }
+
+    #[test]
+    fn p43_preserve_after_an_older_delete_or_one_that_had_not_seen_it_restores_a_conflict_copy() {
+        // The kept content is newer than the deletion.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(1)), b"old");
+        ok43(h.repl.apply(3, 3, &remove43(X43, 2, &[1])));
+        put(&h, b"f", Y43, Some(ver(5)), b"other file");
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"other file".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+        assert_eq!(h.repl.state().index.tombstone(&X43), None);
+
+        // The deletion is numerically newer, but its writer had not seen
+        // the kept version.
+        let h = start43(9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 4, &[1])));
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+        assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
+
+        // The deleter's journal dependencies lack the kept file's last
+        // change, although its version is not older.
+        let h = start43(9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
+        );
+        ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"kept version 3\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn p43_late_remove_and_late_rename_announce_the_kept_files() {
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        let p = preserved43(&h);
+        assert_eq!(p.len(), 1, "{p:?}");
+
+        // The deleting node restores it as a conflict copy.
+        let deleter = start43(9);
+        ok43(
+            deleter
+                .repl
+                .apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])),
+        );
+        ok43(deleter.repl.apply(1, 1, &p[0]));
+        assert_eq!(
+            read(&deleter, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
+
+        // A late rename of a superseded file keeps both.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        put(&h, b"src", Z43, Some(ver(1)), b"z");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[], &rename43(crate::net::wire::Replaced::File(X43))),
+        );
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
+        assert_eq!(preserved43(&h).len(), 1);
+
+        // A late rename onto the very file it replaced, which changed here.
+        let h = start43(9);
+        put(&h, b"f", X43, Some(ver(4)), b"newer x");
+        put(&h, b"src", Z43, Some(ver(1)), b"z");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[], &rename43(crate::net::wire::Replaced::File(X43))),
+        );
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"newer x".as_slice()));
+        let p = preserved43(&h);
+        assert!(
+            p.iter()
+                .any(|e| matches!(e, Entry::Preserve { id, .. } if *id == Z43)),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn p43_two_nodes_preserving_the_same_file_make_no_duplicates_or_loops() {
+        use crate::net::wire::Replaced;
+        let a = start43(9);
+        let b = start43(9);
+        let c = start43(9);
+        for h in [&a, &b] {
+            put(h, b"f", X43, Some(ver(1)), b"local x");
+            put(h, b"src", Z43, Some(ver(3)), b"z");
+            ok43(h.repl.apply(4, 4, &rename43(Replaced::File(Y43))));
+            assert_eq!(preserved43(h).len(), 1);
+        }
+        put(&c, b"f", Z43, Some(ver(3)), b"z");
+        let from_a = preserved43(&a)[0].clone();
+        let from_b = preserved43(&b)[0].clone();
+        for _ in 0..2 {
+            ok43(b.repl.apply(2, 2, &from_a));
+            ok43(a.repl.apply(3, 3, &from_b));
+            ok43(c.repl.apply(2, 2, &from_a));
+            ok43(c.repl.apply(3, 3, &from_b));
+        }
+        for h in [&a, &b, &c] {
+            place(h);
+        }
+        assert_eq!(tree43(&a), tree43(&b));
+        assert_eq!(tree43(&a), tree43(&c));
+        assert_eq!(tree43(&c).len(), 2);
+        assert_eq!(preserved43(&a).len(), 1);
+        assert_eq!(preserved43(&b).len(), 1);
+        assert!(journals43(&c).is_empty(), "{:?}", journals43(&c));
+    }
+
+    #[test]
+    fn p43_protocol_8_rename_and_late_remove_behave_as_before() {
+        use crate::net::wire::{self, Message, Replaced};
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(1)), b"local x");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        // A protocol 8 rename carries no replaced file and overwrites
+        // whatever is at the destination.
+        let msg = Message::JournalEntry {
+            origin: 2,
+            seq: 1,
+            deps: Vec::new(),
+            entry: rename43(Replaced::File(Y43)),
+        };
+        let mut frame = Vec::new();
+        wire::write_frame_at(&mut frame, &msg, 8).unwrap();
+        let Message::JournalEntry { entry, .. } =
+            wire::read_frame_at(&mut frame.as_slice(), wire::MAX_FRAME_LEN, 8).unwrap()
+        else {
+            panic!("not a journal entry");
+        };
+        assert_eq!(entry, rename_entry(Z43, b"src", b"f"));
+        ok43(h.repl.apply(2, 2, &entry));
+        assert_eq!(names_in(h.backing.path()), vec!["f".to_string()]);
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"z".as_slice()));
+
+        // A late remove keeps the file locally and announces nothing.
+        let h = start43(8);
+        put(&h, b"f", X43, Some(ver(2)), b"changed here");
+        h.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
+        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        assert!(journals43(&h).is_empty());
+
+        // Local renames at protocol 8 record no replaced file.
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
+        h.repl
+            .prepare_rename(b"src".to_vec(), b"f".to_vec(), 0)
+            .unwrap();
+        let r = journals43(&h)
+            .into_iter()
+            .find(|e| matches!(e, Entry::Rename { .. }))
+            .unwrap();
+        assert_eq!(r, rename_entry(Z43, b"src", b"f"));
     }
 }
