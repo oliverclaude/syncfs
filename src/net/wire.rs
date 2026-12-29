@@ -29,7 +29,10 @@ use super::protocol::Range;
 use crate::config::NodeId;
 
 pub const MAGIC: [u8; 6] = *b"SYNCFS";
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
+/// The first protocol with the replaced file of a Rename and the Preserve
+/// entry (issue #43).
+pub const PRESERVE_SINCE: u16 = 9;
 /// The preamble of the plain handshake (`Hello`/`Welcome`), which plain
 /// protocol 7 builds speak. Stays 7 when the data protocol moves on.
 pub const PLAIN_PREAMBLE: u16 = 7;
@@ -146,6 +149,45 @@ thread_local! {
     /// Set while a message is written or read at protocol 7 (see
     /// [`since_8`]).
     static AT_7: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while a message is written or read at protocol 7 or 8.
+    static BEFORE_9: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The protocol 7 and 8 rule for fields added in protocol 9: as
+/// since_8, the field is omitted and read back as None.
+mod since_9 {
+    use super::BEFORE_9;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, T: Serialize>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+        if BEFORE_9.with(|a| a.get()) {
+            s.serialize_unit()
+        } else {
+            v.serialize(s)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        if BEFORE_9.with(|a| a.get()) {
+            <()>::deserialize(d)?;
+            Ok(None)
+        } else {
+            Option::<T>::deserialize(d)
+        }
+    }
+}
+
+fn before_9<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_9.with(|a| a.set(self.0));
+        }
+    }
+    let _reset = Reset(BEFORE_9.with(|a| a.replace(true)));
+    f()
 }
 
 /// The protocol 7 rule for fields added in protocol 8 (issue #40): a
@@ -199,10 +241,24 @@ struct Plain7;
 
 impl Dialect for Plain7 {
     fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8> {
-        at_7(|| postcard::to_extend(msg, out).expect("serializing to a Vec cannot fail"))
+        before_9(|| {
+            at_7(|| postcard::to_extend(msg, out).expect("serializing to a Vec cannot fail"))
+        })
     }
     fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError> {
-        at_7(|| decode_payload(payload))
+        before_9(|| at_7(|| decode_payload(payload)))
+    }
+}
+
+/// Protocol 8: protocol 9's trailing fields are omitted.
+struct Plain8;
+
+impl Dialect for Plain8 {
+    fn encode_payload(&self, msg: &Message, out: Vec<u8>) -> Vec<u8> {
+        before_9(|| postcard::to_extend(msg, out).expect("serializing to a Vec cannot fail"))
+    }
+    fn decode_payload(&self, payload: &[u8]) -> Result<Message, WireError> {
+        before_9(|| decode_payload(payload))
     }
 }
 
@@ -228,6 +284,9 @@ pub fn dialect(v: u16) -> Option<&'static dyn Dialect> {
     if v == 7 {
         return Some(&Plain7);
     }
+    if v == 8 {
+        return Some(&Plain8);
+    }
     TEST_DIALECTS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -242,7 +301,7 @@ pub fn dialect(v: u16) -> Option<&'static dyn Dialect> {
 #[doc(hidden)]
 pub fn define_test_dialect(v: u16, d: &'static dyn Dialect) {
     let mut l = TEST_DIALECTS.write().unwrap_or_else(|e| e.into_inner());
-    if v != PROTOCOL_VERSION && v != 7 && !l.iter().any(|(w, _)| *w == v) {
+    if v != PROTOCOL_VERSION && v != 7 && v != 8 && !l.iter().any(|(w, _)| *w == v) {
         l.push((v, d));
     }
 }
@@ -839,6 +898,54 @@ pub struct FileMeta {
     pub attrs: Attrs,
 }
 
+/// What the origin of a protocol 9 Rename replaced at its
+/// destination (issue #43).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub enum Replaced {
+    /// The destination was free at the origin.
+    Nothing,
+    /// The origin replaced this file.
+    File(FileId),
+}
+
+/// How a receiver gets the contents of a Preserve entry (issue #43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub enum PreservedContent {
+    /// The contents of a small regular file, or a symlink's target.
+    Inline(Vec<u8>),
+    /// Pull the whole file by its FileId from node, or another holder.
+    Fetch { node: NodeId },
+}
+
+/// The file a Preserve entry names (issue #43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct PreservedFile {
+    pub id: FileId,
+    /// Where the sender kept it.
+    pub path: Vec<u8>,
+    pub version: Option<Version>,
+    pub lineage: Vec<Version>,
+    /// The journal entry that last changed the kept content.
+    pub changed: Option<(NodeId, u64)>,
+    pub kind: NodeKind,
+    pub attrs: Attrs,
+    pub rdev: u64,
+    pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    pub content: PreservedContent,
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn preserved_strategy() -> proptest::strategy::BoxedStrategy<Box<PreservedFile>> {
+    use proptest::strategy::Strategy;
+    proptest::prelude::any::<PreservedFile>()
+        .prop_map(Box::new)
+        .boxed()
+}
+
 /// One change in a metadata journal. Paths are relative to the mount
 /// root, as the origin saw them when it made the change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -877,6 +984,11 @@ pub enum Entry {
         from: Vec<u8>,
         to: Vec<u8>,
         flags: u32,
+        /// What the origin replaced at to (protocol 9, issue #43). A
+        /// receiver overwrites only that file. None: made before
+        /// protocol 9, or received on an older protocol; applied as before.
+        #[serde(with = "since_9")]
+        replaced: Option<Replaced>,
     },
     /// Mode, owner and times after a change.
     Attr {
@@ -932,6 +1044,12 @@ pub enum Entry {
         from: Vec<u8>,
         to: Vec<u8>,
     },
+    /// A file the sender kept in a conflict (protocol 9, issue #43). A
+    /// receiver that lacks the file restores it; one that has it leaves it.
+    Preserve(
+        #[cfg_attr(test, proptest(strategy = "preserved_strategy()", no_params))]
+        Box<PreservedFile>,
+    ),
 }
 
 /// Orders lock attempts: lower is older and wins conflicts. `counter` is a

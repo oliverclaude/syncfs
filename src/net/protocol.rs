@@ -152,6 +152,11 @@ impl Agreement {
         self.pin = Some(pin);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_target_for_test(&mut self, v: u16) {
+        self.target = v;
+    }
+
     pub fn target(&self) -> u16 {
         self.target
     }

@@ -173,7 +173,12 @@ fn send_loop(weak: Weak<Repl>, peer: NodeId) {
             let batch = st.journal.sendable(sent, room);
             drop(st);
             for (seq, rec) in batch {
-                if !r.net.send(
+                let since = entry_since(&rec.entry);
+                if since > crate::net::protocol::BASELINE && r.net.protocol_target() < since {
+                    // Issue #43: not sent to a cluster below the protocol that has it.
+                    break;
+                }
+                if !r.net.send_at(
                     peer,
                     Message::JournalEntry {
                         origin: r.me,
@@ -181,6 +186,7 @@ fn send_loop(weak: Weak<Repl>, peer: NodeId) {
                         deps: rec.deps,
                         entry: rec.entry,
                     },
+                    since,
                 ) {
                     break;
                 }
@@ -275,7 +281,14 @@ impl Repl {
                 for (origin, entries) in batches {
                     for (seq, rec) in entries {
                         n += 1;
-                        self.net.send(
+                        let since = entry_since(&rec.entry);
+                        if since > crate::net::protocol::BASELINE
+                            && self.net.protocol_target() < since
+                        {
+                            // Issue #43: not sent to a cluster below the protocol that has it.
+                            break;
+                        }
+                        self.net.send_at(
                             from,
                             Message::JournalEntry {
                                 origin,
@@ -283,6 +296,7 @@ impl Repl {
                                 deps: rec.deps,
                                 entry: rec.entry,
                             },
+                            since,
                         );
                     }
                 }
@@ -925,7 +939,9 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             let _ = r.cv.wait_timeout(st, Duration::from_millis(200));
             continue;
         };
+        super::apply::preserve::DEPS_ENTRY.with(|d| d.set(Some((origin, seq))));
         let res = r.apply_with_deps(origin, q.via, &q.deps, &q.entry);
+        super::apply::preserve::DEPS_ENTRY.with(|d| d.set(None));
         let done = |r: &Repl, ok: bool| {
             let mut st = r.state();
             if ok {
@@ -936,7 +952,11 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
             }
             st.applied.insert(origin, seq);
             st.applied_changed = true;
-            if let Some(id) = super::apply::entry_file(&q.entry) {
+            let file = match &q.entry {
+                Entry::Preserve { .. } => None,
+                e => super::apply::entry_file(e),
+            };
+            if let Some(id) = file {
                 // A late entry (issue #54) leaves the stamp: the local
                 // change stays unseen until an entry that saw it arrives.
                 let late = st.index.stamp(&id).is_some_and(|(o, s)| {
@@ -953,6 +973,7 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
                     | Entry::Remove { .. }
                     | Entry::Rename { .. }
                     | Entry::Sideline { .. }
+                    | Entry::Preserve { .. }
             ) {
                 r.placement_gen
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1024,6 +1045,18 @@ fn apply_loop(weak: Weak<Repl>, origin: NodeId) {
                 backoff = (backoff * 2).min(Duration::from_secs(2));
             }
         }
+    }
+}
+
+/// The protocol version an entry needs to be sent.
+fn entry_since(e: &crate::net::wire::Entry) -> u16 {
+    use crate::net::wire::Entry;
+    match e {
+        Entry::Preserve { .. }
+        | Entry::Rename {
+            replaced: Some(_), ..
+        } => crate::net::wire::PRESERVE_SINCE,
+        _ => crate::net::protocol::BASELINE,
     }
 }
 

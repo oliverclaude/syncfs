@@ -1,0 +1,541 @@
+//! Protocol 9: files kept in a conflict are announced with Entry::Preserve
+//! (issue #43). A receiver restores a missing file and never announces a
+//! received Preserve again.
+
+use std::io::{self, Read as _, Write as _};
+
+use crate::config::NodeId;
+use crate::net::wire::{Attrs, Entry, FileId, NodeKind, PreservedContent, Version, PRESERVE_SINCE};
+
+use super::{skip, Applied, DEPS};
+use crate::repl::core::{Repl, State};
+use crate::repl::files::{Deletion, FileRec, LINEAGE};
+use crate::repl::net::ApplyError;
+
+/// Files up to this size carry their contents in the Preserve entry.
+const INLINE_MAX: u64 = 64 * 1024;
+
+/// The FileId conflict name of path, without adding the same suffix twice.
+pub(crate) fn kept_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
+    let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
+    if path.ends_with(&suffix) {
+        path.to_vec()
+    } else {
+        crate::repl::conflict::fileid_conflict_name(path, id)
+    }
+}
+
+/// Whether a file this node deleted comes back for kept content.
+pub(crate) fn restores(
+    d: &Deletion,
+    version: Option<Version>,
+    changed: Option<(NodeId, u64)>,
+) -> bool {
+    if let Some(v) = version.filter(|v| v.seq > 0) {
+        match d.version {
+            Some(del) => {
+                if v > del {
+                    return true;
+                }
+                let included = v == del
+                    || d.lineage.contains(&v)
+                    // Older than everything a full lineage remembers.
+                    || (d.lineage.len() >= LINEAGE && d.lineage.first().is_some_and(|f| v < *f));
+                if !included {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    if let (Some((o, q)), Some(seen)) = (changed, d.seen.as_ref()) {
+        if seen.iter().find(|(n, _)| *n == o).map_or(0, |(_, s)| *s) < q {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) struct Removing {
+    id: FileId,
+    live: bool,
+    known: bool,
+    deletion: Deletion,
+}
+
+impl Repl {
+    /// For a move that overwrites nothing where it was made.
+    pub(crate) fn replaced_nothing(&self) -> Option<crate::net::wire::Replaced> {
+        self.preserve_enabled()
+            .then_some(crate::net::wire::Replaced::Nothing)
+    }
+
+    pub(crate) fn preserve_enabled(&self) -> bool {
+        self.net.protocol_target() >= PRESERVE_SINCE
+    }
+
+    /// A local Remove is being journaled: remembers what this node knew.
+    pub(crate) fn note_local_deletion(
+        &self,
+        st: &mut State,
+        entry: &Entry,
+        deps: &[(NodeId, u64)],
+    ) {
+        if !self.preserve_enabled() {
+            return;
+        }
+        let Entry::Remove {
+            id: Some(id),
+            dir: false,
+            version,
+            lineage,
+            last_link,
+            ..
+        } = entry
+        else {
+            return;
+        };
+        if !*last_link && version.is_none() {
+            return;
+        }
+        let mut seen: Vec<(NodeId, u64)> = deps
+            .iter()
+            .filter(|(n, _)| *n != self.me)
+            .copied()
+            .collect();
+        seen.push((self.me, u64::MAX));
+        st.index.record_deletion(
+            *id,
+            Deletion {
+                version: *version,
+                lineage: lineage.clone(),
+                seen: Some(seen),
+            },
+        );
+    }
+
+    pub(crate) fn before_remote_remove(&self, entry: &Entry) -> Option<Removing> {
+        if !self.preserve_enabled() {
+            return None;
+        }
+        let Entry::Remove {
+            id,
+            path,
+            dir: false,
+            version,
+            lineage,
+            last_link,
+        } = entry
+        else {
+            return None;
+        };
+        let st = self.state();
+        let id = id.or_else(|| st.index.get(path))?;
+        let deletion = Deletion {
+            version: version.or_else(|| st.index.version(&id)),
+            lineage: if version.is_some() {
+                lineage.clone()
+            } else {
+                st.index.lineage(&id)
+            },
+            seen: DEPS.with(|d| d.borrow().clone()),
+        };
+        let live = st.index.rec(&id).is_some();
+        Some(Removing {
+            id,
+            live,
+            known: live || st.index.has_record(&id) || (!*last_link && version.is_none()),
+            deletion,
+        })
+    }
+
+    pub(crate) fn after_remote_remove(&self, r: Removing, result: &Applied) {
+        if matches!(result, Err(ApplyError::Retry(_))) {
+            return;
+        }
+        let mut st = self.state();
+        if st.index.rec(&r.id).is_some() {
+            return;
+        }
+        // An earlier deletion stays as it was recorded.
+        if r.known && !r.live {
+            return;
+        }
+        st.index.record_deletion(r.id, r.deletion);
+    }
+
+    /// Moves the file at path to its FileId conflict name on this node
+    /// only; the caller announces it with Preserve.
+    pub(crate) fn set_aside_local(&self, id: FileId, path: &[u8]) -> io::Result<Vec<u8>> {
+        let name = crate::repl::conflict::fileid_conflict_name(path, id);
+        {
+            let st = self.state();
+            if st.index.get(&name).is_some() || self.backing.exists(&name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} is taken; cannot set {} aside",
+                        String::from_utf8_lossy(&name),
+                        String::from_utf8_lossy(path)
+                    ),
+                ));
+            }
+        }
+        let moved = self.backing.stat(path)?;
+        self.backing.rename(path, &name, libc::RENAME_NOREPLACE)?;
+        self.invalidate_entry(path);
+        self.invalidate_entry(&name);
+        self.note_moved(path, Some(&moved));
+        let mut st = self.state();
+        if st.index.get(path).is_none() {
+            st.index.insert(path, id);
+        }
+        st.index.rename(path, &name);
+        self.cv.notify_all();
+        Ok(name)
+    }
+
+    /// Journals a Preserve for the local file id, unless the same one is
+    /// still in the journal.
+    pub(crate) fn announce_preserved(&self, id: FileId) {
+        if !self.preserve_enabled() {
+            return;
+        }
+        let (path, version, lineage, changed) = {
+            let st = self.state();
+            let Some(rec) = st.index.rec(&id) else {
+                return;
+            };
+            (
+                rec.paths[0].clone(),
+                rec.version,
+                rec.lineage.clone(),
+                rec.stamp,
+            )
+        };
+        let Ok(stat) = self.backing.stat(&path) else {
+            return;
+        };
+        let kind = crate::repl::backing::kind_of(&stat);
+        let content = match kind {
+            NodeKind::File if (stat.st_size as u64) <= INLINE_MAX => {
+                let mut bytes = Vec::new();
+                let read = self
+                    .backing
+                    .open_read(&path)
+                    .and_then(|f| f.take(INLINE_MAX + 1).read_to_end(&mut bytes));
+                match read {
+                    Ok(n) if n as u64 <= INLINE_MAX => PreservedContent::Inline(bytes),
+                    _ => PreservedContent::Fetch { node: self.me },
+                }
+            }
+            NodeKind::File => PreservedContent::Fetch { node: self.me },
+            NodeKind::Symlink => {
+                PreservedContent::Inline(self.backing.readlink(&path).unwrap_or_default())
+            }
+            _ => PreservedContent::Inline(Vec::new()),
+        };
+        let xattrs = if kind == NodeKind::Symlink {
+            Vec::new()
+        } else {
+            self.backing.xattrs(&path).unwrap_or_default()
+        };
+        let entry = Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+            id,
+            path,
+            version,
+            lineage,
+            changed,
+            kind,
+            attrs: crate::repl::backing::attrs_of(&stat),
+            rdev: stat.st_rdev,
+            xattrs,
+            content,
+        }));
+        let mut st = self.state();
+        if st.journal.entries().any(|(_, r)| r.entry == entry) {
+            return;
+        }
+        self.append(&mut st, entry);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn apply_preserve(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
+        let Entry::Preserve(kept) = entry else {
+            unreachable!("apply_preserve takes a Preserve entry");
+        };
+        let crate::net::wire::PreservedFile {
+            id,
+            path,
+            version,
+            lineage,
+            changed,
+            kind,
+            attrs,
+            rdev,
+            xattrs,
+            content,
+        } = kept.as_ref();
+        if !self.preserve_enabled() {
+            return Ok(false);
+        }
+        crate::repl::backing::check(path).map_err(skip)?;
+        if path.is_empty() {
+            return Err(skip(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bad path from peer",
+            )));
+        }
+        let _g = self.hold(*id);
+        let deleted = {
+            let st = self.state();
+            if let Some(rec) = st.index.rec(id) {
+                if rec.paths.iter().any(|p| self.backing.exists(p)) {
+                    // Already here: leave it as it is.
+                    return Ok(false);
+                }
+            }
+            st.index.deletion(id)
+        };
+        let target = if let Some(d) = deleted {
+            if !restores(&d, *version, *changed) {
+                log::info!(
+                    "replication: {id} kept by node {origin} was deleted here after its writer had seen that content; it stays deleted"
+                );
+                return Ok(false);
+            }
+            kept_conflict_name(path, *id)
+        } else {
+            let st = self.state();
+            if st.index.get(path).is_none() && !self.backing.exists(path) {
+                path.clone()
+            } else {
+                kept_conflict_name(path, *id)
+            }
+        };
+        self.restore_kept(&Restore {
+            id: *id,
+            target: &target,
+            version: *version,
+            lineage,
+            changed: *changed,
+            kind: *kind,
+            attrs: *attrs,
+            rdev: *rdev,
+            xattrs,
+            content,
+            sources: [
+                via,
+                origin,
+                match content {
+                    PreservedContent::Fetch { node } => *node,
+                    PreservedContent::Inline(_) => origin,
+                },
+            ],
+        })
+    }
+
+    /// Creates a restored file at r.target. The caller holds r.id.
+    fn restore_kept(&self, r: &Restore<'_>) -> Applied {
+        let id = r.id;
+        let target = r.target;
+        let before: Option<FileRec> = {
+            let st = self.state();
+            let indexed = st.index.get(target);
+            if indexed.is_some_and(|k| k != id) {
+                return Err(skip(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another file has the name of a preserved file",
+                )));
+            }
+            if self.backing.exists(target) {
+                return Err(skip(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the name of a preserved file is taken",
+                )));
+            }
+            st.index.snapshot(&id)
+        };
+        let symlink: &[u8] = match (r.kind, r.content) {
+            (NodeKind::Symlink, PreservedContent::Inline(b)) => b,
+            _ => &[],
+        };
+        if let Err(e) = self
+            .backing
+            .create(target, r.kind, &r.attrs, r.rdev, symlink)
+        {
+            if e.kind() != io::ErrorKind::NotFound || !self.restore_removed_parent(target)? {
+                return Err(skip(e));
+            }
+            self.backing
+                .create(target, r.kind, &r.attrs, r.rdev, symlink)
+                .map_err(skip)?;
+        }
+        self.state().index.restore_preserved(target, id, None, &[]);
+
+        let filled: Result<(), ApplyError> = (|| {
+            match (r.kind, r.content) {
+                (NodeKind::File, PreservedContent::Inline(bytes)) => {
+                    let mut f = self.backing.open_write(target).map_err(ApplyError::Retry)?;
+                    f.write_all(bytes).map_err(ApplyError::Retry)?;
+                    f.sync_all().map_err(ApplyError::Retry)?;
+                }
+                (NodeKind::File, PreservedContent::Fetch { .. }) => {
+                    let mut tried = Vec::new();
+                    let mut last = io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no node has the preserved file {id}"),
+                    );
+                    let mut sources: Vec<NodeId> = r.sources.to_vec();
+                    sources.extend(self.data_peers_up());
+                    for source in sources {
+                        if source == self.me || tried.contains(&source) {
+                            continue;
+                        }
+                        tried.push(source);
+                        match self.copy_from(id, source, crate::repl::fresh::Copy::Missing) {
+                            Ok(v)
+                                if r.version
+                                    .is_none_or(|want| v.is_some_and(|got| got >= want)) =>
+                            {
+                                self.after_restore(r);
+                                return Ok(());
+                            }
+                            Ok(_) => {
+                                last = io::Error::other(format!(
+                                    "node {source} has an older copy of preserved file {id}"
+                                ));
+                            }
+                            Err(e) => last = e,
+                        }
+                        // A failed copy may have changed the record.
+                        let mut st = self.state();
+                        if st.index.rec(&id).is_none() {
+                            st.index.restore_preserved(target, id, None, &[]);
+                        } else {
+                            st.index.forget_version(id);
+                        }
+                        if !self.backing.exists(target) {
+                            drop(st);
+                            self.backing
+                                .create(target, r.kind, &r.attrs, r.rdev, &[])
+                                .map_err(ApplyError::Retry)?;
+                        }
+                    }
+                    return Err(ApplyError::Retry(last));
+                }
+                _ => {}
+            }
+            if r.kind != NodeKind::Symlink && !r.xattrs.is_empty() {
+                self.backing
+                    .replace_xattrs(target, r.xattrs)
+                    .map_err(ApplyError::Retry)?;
+            }
+            {
+                let mut st = self.state();
+                st.index.restore_preserved(target, id, r.version, r.lineage);
+            }
+            self.after_restore(r);
+            Ok(())
+        })();
+
+        if let Err(e) = filled {
+            let _ = self.backing.remove(target, r.kind == NodeKind::Dir);
+            self.state().index.put_snapshot(id, target, before);
+            self.invalidate_entry(target);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    fn after_restore(&self, r: &Restore<'_>) {
+        {
+            let mut st = self.state();
+            if r.kind == NodeKind::Dir {
+                crate::repl::core::note_dir_present(&mut st, r.target);
+            }
+            if let Some((o, q)) = r.changed {
+                st.index.set_stamp(r.id, o, q);
+            } else {
+                st.index.clear_stamp(r.id);
+            }
+        }
+        self.invalidate_entry(r.target);
+        self.placement_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
+        log::info!(
+            "replication: restored preserved file {} at {}",
+            r.id,
+            String::from_utf8_lossy(r.target)
+        );
+    }
+
+    /// Data for a file deleted here: kept as a conflict copy and announced
+    /// if it is newer than the deletion or the deleter had not seen it.
+    /// None: not such a file, or protocol 8. The caller holds id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn data_for_deleted(
+        &self,
+        origin: NodeId,
+        id: FileId,
+        path: &[u8],
+        version: Version,
+        attrs: Option<&Attrs>,
+        lineage: &[Version],
+    ) -> Option<Applied> {
+        if !self.preserve_enabled() {
+            return None;
+        }
+        let d = self.state().index.deletion(&id)?;
+        let current = DEPS_ENTRY.with(|d| d.get());
+        if !restores(&d, Some(version), current) {
+            if origin != self.me {
+                self.discard(origin, id, version);
+            }
+            return Some(Ok(false));
+        }
+        let target = kept_conflict_name(path, id);
+        let r = self.restore_kept(&Restore {
+            id,
+            target: &target,
+            version: Some(version),
+            lineage,
+            changed: current,
+            kind: NodeKind::File,
+            attrs: attrs.copied().unwrap_or(Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            }),
+            rdev: 0,
+            xattrs: &[],
+            content: &PreservedContent::Fetch { node: origin },
+            sources: [origin, origin, origin],
+        });
+        if matches!(r, Ok(true)) {
+            self.announce_preserved(id);
+        }
+        Some(r)
+    }
+}
+
+thread_local! {
+    /// The journal position of the entry this thread is applying.
+    pub(crate) static DEPS_ENTRY: std::cell::Cell<Option<(NodeId, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct Restore<'a> {
+    id: FileId,
+    target: &'a [u8],
+    version: Option<Version>,
+    lineage: &'a [Version],
+    changed: Option<(NodeId, u64)>,
+    kind: NodeKind,
+    attrs: Attrs,
+    rdev: u64,
+    xattrs: &'a [(Vec<u8>, Vec<u8>)],
+    content: &'a PreservedContent,
+    sources: [NodeId; 3],
+}

@@ -400,6 +400,16 @@ impl Repl {
                 None
             }
         };
+        let replaced = (self.preserve_enabled() && !exchange).then(|| {
+            let dest = st
+                .index
+                .get(&to)
+                .or_else(|| self.backing.exists(&to).then(|| FileId::adopted(&to)));
+            match dest {
+                Some(d) => crate::net::wire::Replaced::File(d),
+                None => crate::net::wire::Replaced::Nothing,
+            }
+        });
         if exchange {
             st.index.exchange(&from, &to);
         } else {
@@ -433,6 +443,7 @@ impl Repl {
                 from: from.clone(),
                 to: to.clone(),
                 flags,
+                replaced,
             },
         );
         st.inflight = Some(Inflight {
@@ -735,6 +746,7 @@ impl Repl {
                             from: to.clone(),
                             to: from.clone(),
                             flags: 0,
+                            replaced: self.replaced_nothing(),
                         },
                     );
                     if let Some(d) = displaced_of(&inflight.op) {

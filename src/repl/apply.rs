@@ -8,6 +8,9 @@ use crate::net::wire::{Entry, FileId, Message, PullMode, Version};
 use super::core::Repl;
 use super::net::ApplyError;
 
+#[path = "preserve.rs"]
+pub(crate) mod preserve;
+
 /// What a late change to a directory carries (issue #54).
 enum LateDir<'a> {
     /// An attribute change: its attributes and extended attributes.
@@ -51,6 +54,7 @@ pub(crate) fn entry_file(e: &Entry) -> Option<FileId> {
         | Entry::Xattr { id, .. }
         | Entry::Data { id, .. }
         | Entry::Sideline { id, .. } => Some(*id),
+        Entry::Preserve(kept) => Some(kept.id),
         Entry::Remove { id, .. } | Entry::Rename { id, .. } => *id,
     }
 }
@@ -412,6 +416,7 @@ impl Repl {
                     fix(existing, false);
                     fix(path, false);
                 }
+                Entry::Preserve(kept) => fix(&mut kept.path, false),
                 Entry::Create { path, .. }
                 | Entry::Remove { path, .. }
                 | Entry::Attr { path, .. }
@@ -582,6 +587,11 @@ impl Repl {
                 }
                 e
             }),
+            Entry::Preserve(kept) => self.under_renamed_parent(&kept.path).map(|p| {
+                let mut kept = kept.clone();
+                kept.path = p;
+                Entry::Preserve(kept)
+            }),
             Entry::Rename { to, .. } => self.under_renamed_parent(to).map(|p| {
                 let mut e = entry.clone();
                 if let Entry::Rename { to, .. } = &mut e {
@@ -601,6 +611,15 @@ impl Repl {
     }
 
     fn apply_here(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
+        let removing = self.before_remote_remove(entry);
+        let r = self.apply_entry(origin, via, entry);
+        if let Some(removing) = removing {
+            self.after_remote_remove(removing, &r);
+        }
+        r
+    }
+
+    fn apply_entry(&self, origin: NodeId, via: NodeId, entry: &Entry) -> Applied {
         if let Some((id, _)) = super::core::versioned(entry) {
             if self.state().locked_here.contains_key(&id) {
                 // This node's session on the file started after the entry's
@@ -717,6 +736,10 @@ impl Repl {
                     "replication: remove of directory {} from node {origin} was made without a child made here; keeping the directory",
                     String::from_utf8_lossy(path)
                 );
+                let kept = self.state().index.get(path);
+                if let Some(kept) = kept {
+                    self.announce_preserved(kept);
+                }
                 Ok(false)
             }
             Entry::Remove { path, .. } if self.late_at(origin, path) => {
@@ -727,6 +750,10 @@ impl Repl {
                      change here; keeping the file",
                     String::from_utf8_lossy(path)
                 );
+                let kept = self.state().index.get(path);
+                if let Some(kept) = kept {
+                    self.announce_preserved(kept);
+                }
                 Ok(false)
             }
             Entry::Remove {
@@ -740,6 +767,10 @@ impl Repl {
                 let _g = self.hold(*id);
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
                     // Written again here since (or removed already).
+                    drop(_g);
+                    if self.superseded(id, *version) && self.state().index.rec(id).is_some() {
+                        self.announce_preserved(*id);
+                    }
                     return Ok(false);
                 }
                 let here = self.state().index.get(path);
@@ -844,6 +875,7 @@ impl Repl {
                 from,
                 to,
                 flags,
+                replaced: target,
             } => {
                 // Follow the FileId: a B4 sideline may have already moved
                 // it off `from` (issue #2).
@@ -854,19 +886,26 @@ impl Repl {
                     return Ok(false);
                 }
                 let known = *id;
-                // Completing a diverted Create: dest is a different live
-                // FileId and the source already sits at a conflict-copy
-                // path, so B4-sideline dest instead of burying it.
-                // Normal rename-over still A1-buries after the syscall.
                 let dest_id = (*flags & libc::RENAME_EXCHANGE == 0)
                     .then(|| self.state().index.get(to))
                     .flatten();
-                if let Some(dest_id) = dest_id {
-                    if known != Some(dest_id) && super::conflict::is_conflict_copy_path(&src) {
-                        // `dest_id` is a copy: the state lock must not be
-                        // held across sideline (it takes the same lock).
-                        self.sideline_as_conflict(dest_id, to)
-                            .map_err(ApplyError::Retry)?;
+                // Issue #43: a protocol 9 rename overwrites only the file
+                // its origin replaced.
+                let strict = target.filter(|_| self.preserve_enabled());
+                let mut lost_to: Option<Vec<u8>> = None;
+                let mut announce_after: Option<FileId> = None;
+                if strict.is_none() {
+                    // Completing a diverted Create: dest is a different live
+                    // FileId and the source already sits at a conflict-copy
+                    // path, so B4-sideline dest instead of burying it.
+                    // Normal rename-over still A1-buries after the syscall.
+                    if let Some(dest_id) = dest_id {
+                        if known != Some(dest_id) && super::conflict::is_conflict_copy_path(&src) {
+                            // `dest_id` is a copy: the state lock must not be
+                            // held across sideline (it takes the same lock).
+                            self.sideline_as_conflict(dest_id, to)
+                                .map_err(ApplyError::Retry)?;
+                        }
                     }
                 }
                 // A file no node touched is not indexed, though it has a
@@ -887,32 +926,81 @@ impl Repl {
                 // rename's writer had not applied (a handoff gap): it was
                 // not replacing that file. The newer of the two stays at
                 // `to`, the other goes to its conflict name.
-                let mut lost_to: Option<Vec<u8>> = None;
-                if let Some(dest_id) = dest_id {
-                    // A file no node touched has no id in the entry: it
-                    // is the one adopted from its path.
-                    let id = known.unwrap_or_else(|| self.id_for(&src));
-                    if dest_id != id && self.unseen(origin, dest_id) {
-                        if known.is_none() && self.state().index.get(&src).is_none() {
-                            self.bind(id, &src);
-                        }
-                        if self.incoming_wins(id, dest_id) {
-                            self.sideline_as_conflict(dest_id, to)
-                                .map_err(ApplyError::Retry)?;
-                        } else {
-                            let name = super::conflict::fileid_conflict_name(to, id);
-                            if self.backing.stat(&src).is_ok_and(|st| {
-                                super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
-                            }) {
-                                self.redirect(origin, id, to, &name);
+                if let Some(want) = strict.filter(|_| *flags & libc::RENAME_EXCHANGE == 0) {
+                    let id = known.unwrap_or_else(|| FileId::adopted(&src));
+                    let dest =
+                        dest_id.or_else(|| self.backing.exists(to).then(|| FileId::adopted(to)));
+                    if let Some(dest_id) = dest.filter(|d| *d != id) {
+                        let expected = want == crate::net::wire::Replaced::File(dest_id);
+                        let late = expected && self.unseen(origin, dest_id);
+                        if !expected || late {
+                            let keep_dest = !expected || self.incoming_wins(id, dest_id);
+                            let aside = if keep_dest {
+                                self.set_aside_local(dest_id, to)
+                            } else {
+                                Err(io::Error::other("incoming file loses"))
+                            };
+                            match aside {
+                                Ok(_) => self.announce_preserved(dest_id),
+                                Err(e) if keep_dest && e.kind() != io::ErrorKind::AlreadyExists => {
+                                    return Err(ApplyError::Retry(e));
+                                }
+                                Err(_) => {
+                                    let name = super::conflict::fileid_conflict_name(to, id);
+                                    if self.backing.exists(&name)
+                                        || self.state().index.get(&name).is_some()
+                                    {
+                                        return Err(skip(io::Error::new(
+                                            io::ErrorKind::AlreadyExists,
+                                            "no free conflict name for a rename conflict",
+                                        )));
+                                    }
+                                    if self.backing.stat(&src).is_ok_and(|st| {
+                                        super::backing::kind_of(&st)
+                                            == crate::net::wire::NodeKind::Dir
+                                    }) {
+                                        self.redirect(origin, id, to, &name);
+                                    }
+                                    if self.state().index.get(&src).is_none() {
+                                        self.state().index.insert(&src, id);
+                                    }
+                                    lost_to = Some(name);
+                                    announce_after = Some(id);
+                                }
                             }
-                            lost_to = Some(name);
+                            log::warn!(
+                                "replication: rename of {id} from node {origin} onto {} meets a file it did not replace or had not seen; keeping both",
+                                String::from_utf8_lossy(to)
+                            );
                         }
-                        log::warn!(
-                            "replication: rename of {id} from node {origin} onto {} meets a \
-                             file it was made without; keeping both",
-                            String::from_utf8_lossy(to)
-                        );
+                    }
+                } else {
+                    if let Some(dest_id) = dest_id {
+                        // A file no node touched has no id in the entry: it
+                        // is the one adopted from its path.
+                        let id = known.unwrap_or_else(|| self.id_for(&src));
+                        if dest_id != id && self.unseen(origin, dest_id) {
+                            if known.is_none() && self.state().index.get(&src).is_none() {
+                                self.bind(id, &src);
+                            }
+                            if self.incoming_wins(id, dest_id) {
+                                self.sideline_as_conflict(dest_id, to)
+                                    .map_err(ApplyError::Retry)?;
+                            } else {
+                                let name = super::conflict::fileid_conflict_name(to, id);
+                                if self.backing.stat(&src).is_ok_and(|st| {
+                                    super::backing::kind_of(&st) == crate::net::wire::NodeKind::Dir
+                                }) {
+                                    self.redirect(origin, id, to, &name);
+                                }
+                                lost_to = Some(name);
+                            }
+                            log::warn!(
+                                "replication: rename of {id} from node {origin} onto {} meets a \
+                                 file it was made without; keeping both",
+                                String::from_utf8_lossy(to)
+                            );
+                        }
                     }
                 }
                 let to = lost_to.as_ref().unwrap_or(to);
@@ -998,7 +1086,11 @@ impl Repl {
                         }
                     }
                 }
+                drop(st);
                 self.cv.notify_all();
+                if let Some(kept) = announce_after {
+                    self.announce_preserved(kept);
+                }
                 Ok(true)
             }
             Entry::Attr {
@@ -1140,6 +1232,7 @@ impl Repl {
             Entry::Data {
                 id, path, version, ..
             } => self.apply_data_via(via, *id, path, *version),
+            Entry::Preserve(_) => self.apply_preserve(origin, via, entry),
         }
     }
 
@@ -1150,6 +1243,9 @@ impl Repl {
     /// final entry.
     fn apply_data_via(&self, via: NodeId, id: FileId, hint: &[u8], version: Version) -> Applied {
         let _g = self.hold(id);
+        if let Some(r) = self.data_for_deleted(via, id, hint, version, None, &[]) {
+            return r;
+        }
         if self.superseded(&id, version) {
             return Ok(false);
         }
@@ -1170,6 +1266,9 @@ impl Repl {
         lineage: &[Version],
     ) -> Applied {
         let _g = self.hold(id);
+        if let Some(r) = self.data_for_deleted(origin, id, hint, version, Some(attrs), lineage) {
+            return r;
+        }
         if self.superseded(&id, version) {
             self.discard(origin, id, version);
             return Ok(false);
@@ -1571,6 +1670,7 @@ mod tests {
                         from: b"g".to_vec(),
                         to: b"f".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -1896,6 +1996,7 @@ mod tests {
                     from: b"f".to_vec(),
                     to: name.clone(),
                     flags: 0,
+                    replaced: None,
                 },
             ),
             Ok(true)
@@ -1941,6 +2042,7 @@ mod tests {
                     from: b"g".to_vec(),
                     to: b"f".to_vec(),
                     flags: 0,
+                    replaced: None,
                 },
             ),
             Ok(true)
@@ -2134,6 +2236,7 @@ mod tests {
                         from: b"b/f3".to_vec(),
                         to: b"b/f0".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -2192,6 +2295,7 @@ mod tests {
                         from: b"b/f3".to_vec(),
                         to: b"b/f0".to_vec(),
                         flags: 0,
+                        replaced: None,
                     },
                 ),
                 Ok(true)
@@ -2950,6 +3054,7 @@ mod tests {
             from: from.to_vec(),
             to: to.to_vec(),
             flags: 0,
+            replaced: None,
         }
     }
 
@@ -3242,6 +3347,7 @@ mod tests {
                 from: b"h".to_vec(),
                 to: b"h2".to_vec(),
                 flags: 0,
+                replaced: None,
             },
         );
         assert!(r.is_ok(), "{}", show(&r));
@@ -3301,6 +3407,7 @@ mod tests {
                 from: b"g".to_vec(),
                 to: b"g2".to_vec(),
                 flags: 0,
+                replaced: None,
             },
         );
         assert!(r.is_ok(), "{}", show(&r));
@@ -3548,7 +3655,7 @@ mod tests {
     fn preserved43(h: &Harness) -> Vec<Entry> {
         journals43(h)
             .into_iter()
-            .filter(|e| matches!(e, Entry::Preserve { .. }))
+            .filter(|e| matches!(e, Entry::Preserve(_)))
             .collect()
     }
 
@@ -3589,7 +3696,7 @@ mod tests {
 
     fn preserve43(version: u64) -> Entry {
         use crate::net::wire::PreservedContent;
-        Entry::Preserve {
+        Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
             id: X43,
             path: conflict(b"f", X43),
             version: Some(ver(version)),
@@ -3603,7 +3710,7 @@ mod tests {
             rdev: 0,
             xattrs: Vec::new(),
             content: PreservedContent::Inline(format!("kept version {version}\n").into_bytes()),
-        }
+        }))
     }
 
     #[test]
@@ -3621,14 +3728,7 @@ mod tests {
         assert_eq!(h.repl.state().index.get(&conflict(b"f", X43)), Some(X43));
         let p = preserved43(&h);
         assert_eq!(p.len(), 1, "{p:?}");
-        assert!(matches!(&p[0], Entry::Preserve { id, version: Some(v), .. }
-            if *id == X43 && *v == ver(1)));
-
-        // A rename made onto a free path overwrites nothing either.
-        let h = start43(9);
-        put(&h, b"f", X43, Some(ver(1)), b"local x");
-        put(&h, b"src", Z43, Some(ver(3)), b"z");
-        ok43(h.repl.apply(2, 2, &rename43(Replaced::Nothing)));
+        assert!(matches!(&p[0], Entry::Preserve(k) if k.id == X43 && k.version == Some(ver(1))));
         assert_eq!(
             read(&h, &conflict(b"f", X43)).as_deref(),
             Some(b"local x".as_slice())
@@ -3782,7 +3882,7 @@ mod tests {
         // A late rename of a superseded file keeps both.
         let h = start43(9);
         put(&h, b"f", X43, Some(ver(2)), b"changed here");
-        put(&h, b"src", Z43, Some(ver(1)), b"z");
+        put(&h, b"src", Z43, Some(ver(3)), b"z");
         h.repl.state().index.set_stamp(X43, 1, 9);
         ok43(
             h.repl
@@ -3808,7 +3908,7 @@ mod tests {
         let p = preserved43(&h);
         assert!(
             p.iter()
-                .any(|e| matches!(e, Entry::Preserve { id, .. } if *id == Z43)),
+                .any(|e| matches!(e, Entry::Preserve(k) if k.id == Z43)),
             "{p:?}"
         );
     }

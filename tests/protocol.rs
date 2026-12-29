@@ -49,12 +49,12 @@ fn config(id: NodeId, ports: &[(NodeId, u16)], listen: u16) -> Config {
     resolve(p, &env).unwrap().config
 }
 
-/// A fake protocol 9 for this test process: frames carry a 0xF9 byte
+/// A fake protocol 10 for this test process: frames carry a 0xF9 byte
 /// before the postcard payload, so a frame read at the wrong version fails
 /// to decode (0xF9 starts a varint far past the last variant).
-struct Fake9;
+struct Fake10;
 
-impl Dialect for Fake9 {
+impl Dialect for Fake10 {
     fn encode_payload(&self, msg: &Message, mut out: Vec<u8>) -> Vec<u8> {
         out.push(0xF9);
         out.extend_from_slice(&wire::encode(msg)[4..]);
@@ -68,23 +68,23 @@ impl Dialect for Fake9 {
     }
 }
 
-fn fake_9() {
-    wire::define_test_dialect(9, &Fake9);
+fn fake_10() {
+    wire::define_test_dialect(10, &Fake10);
 }
 
 #[test]
-fn the_fake_9_framing_differs_from_7() {
-    fake_9();
+fn the_fake_10_framing_differs_from_7() {
+    fake_10();
     let m = Message::JournalAck { origin: 1, seq: 2 };
     let mut at8 = Vec::new();
-    wire::write_frame_at(&mut at8, &m, 9).unwrap();
+    wire::write_frame_at(&mut at8, &m, 10).unwrap();
     assert!(wire::read_frame_at(&mut &at8[..], wire::MAX_FRAME_LEN, 7).is_err());
     assert_eq!(
-        wire::read_frame_at(&mut &at8[..], wire::MAX_FRAME_LEN, 9).unwrap(),
+        wire::read_frame_at(&mut &at8[..], wire::MAX_FRAME_LEN, 10).unwrap(),
         m
     );
     let at7 = wire::encode(&m);
-    assert!(wire::read_frame_at(&mut &at7[..], wire::MAX_FRAME_LEN, 9).is_err());
+    assert!(wire::read_frame_at(&mut &at7[..], wire::MAX_FRAME_LEN, 10).is_err());
 }
 
 fn members(n: usize) -> Vec<(NodeId, u16)> {
@@ -101,7 +101,7 @@ fn range(min: u16, max: u16, active: u16) -> Range {
 /// A network whose agreement starts from `own` and `target` (lets tests
 /// pretend a build speaks a newer protocol than this one).
 fn start(cfg: &Config, own: Range, target: u16, flusher: Option<Arc<Flusher>>) -> Network {
-    fake_9();
+    fake_10();
     let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
     let agreement = Arc::new(Mutex::new(Agreement::new(cfg.node_id, &ids, own, target)));
     common::start_network_with(cfg, 0, Some(ProtocolStore { agreement, flusher })).unwrap()
@@ -263,7 +263,7 @@ fn a_new_dialer_falls_back_to_the_plain_handshake_for_a_plain_7_acceptor() {
 #[test]
 fn a_plain_7_dialer_is_turned_away_once_the_target_is_past_7() {
     let m = members(2);
-    let node2 = start(&config(2, &m, m[1].1), range(7, 9, 9), 9, None);
+    let node2 = start(&config(2, &m, m[1].1), range(7, 10, 10), 10, None);
     let mut s = TcpStream::connect(("127.0.0.1", m[1].1)).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     s.write_all(&preamble(PLAIN_PREAMBLE)).unwrap();
@@ -281,11 +281,11 @@ fn a_node_past_7_does_not_fall_back_to_a_plain_7_acceptor() {
     let listener = common::take_listener(m[1].1);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     plain_7_acceptor(listener, Arc::clone(&attempts));
-    let node1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
+    let node1 = start(&config(1, &m, m[0].1), range(7, 10, 10), 10, None);
     assert!(node1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = node1.snapshot().peers[1].last_error.clone().unwrap();
     assert!(
-        err.contains("protocol 7 only") && err.contains("target is 9"),
+        err.contains("protocol 7 only") && err.contains("target is 10"),
         "{err}"
     );
     assert!(
@@ -303,11 +303,11 @@ fn flusher(dir: &std::path::Path) -> Arc<Flusher> {
     Flusher::new(Arc::new(Store::open(dir).unwrap()))
 }
 
-/// Every configured node advertises 9: the first to see it persists 9 and
-/// announces it; every node ends with target 9.
+/// Every configured node advertises 10: the first to see it persists 10 and
+/// announces it; every node ends with target 10.
 #[test]
 fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
-    fake_9();
+    fake_10();
     let m = members(3);
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut flushers = Vec::new();
@@ -316,8 +316,8 @@ fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
             let ids: Vec<NodeId> = m.iter().map(|p| p.0).collect();
             let f = flusher(dirs[i].path());
             let a = protocol::persisted(&f, m[i].0, &ids, None).unwrap();
-            // Pretend this build speaks 7..=9.
-            *a.lock().unwrap() = Agreement::new(m[i].0, &ids, range(7, 9, 7), 7);
+            // Pretend this build speaks 7..=10.
+            *a.lock().unwrap() = Agreement::new(m[i].0, &ids, range(7, 10, 7), 7);
             flushers.push(Arc::clone(&f));
             common::start_network_with(
                 &config(m[i].0, &m, m[i].1),
@@ -332,7 +332,7 @@ fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
         .collect();
     for n in &nets {
         assert!(
-            n.wait_until(WAIT, |_| n.protocol_announced() == 9),
+            n.wait_until(WAIT, |_| n.protocol_announced() == 10),
             "{}",
             n.protocol_target()
         );
@@ -344,7 +344,7 @@ fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
             .get(Table::Meta, protocol::TARGET_KEY)
             .unwrap()
             .map(|b| decode::<u16>(&b).unwrap());
-        assert_eq!(v, Some(9), "node {}", m[i].0);
+        assert_eq!(v, Some(10), "node {}", m[i].0);
     }
     for n in &nets {
         n.shutdown();
@@ -355,7 +355,7 @@ fn the_cluster_moves_on_once_every_node_supports_a_newer_version() {
 #[test]
 fn one_node_that_speaks_only_7_holds_the_cluster() {
     let m = members(3);
-    let owns = [range(7, 9, 7), range(7, 9, 7), range(7, 7, 7)];
+    let owns = [range(7, 10, 7), range(7, 10, 7), range(7, 7, 7)];
     let nets: Vec<Network> = (0..3)
         .map(|i| start(&config(m[i].0, &m, m[i].1), owns[i], 7, None))
         .collect();
@@ -378,12 +378,12 @@ fn one_node_that_speaks_only_7_holds_the_cluster() {
 fn a_node_adopts_the_target_announced_in_heartbeats() {
     let m = members(4);
     let three = &m[..3];
-    // Nodes 1 and 2 already agreed on 9 with node 3; node 3 lost it.
-    let n1 = start(&config(1, three, m[0].1), range(7, 9, 9), 9, None);
-    let n2 = start(&config(2, three, m[1].1), range(7, 9, 9), 9, None);
+    // Nodes 1 and 2 already agreed on 10 with node 3; node 3 lost it.
+    let n1 = start(&config(1, three, m[0].1), range(7, 10, 10), 10, None);
+    let n2 = start(&config(2, three, m[1].1), range(7, 10, 10), 10, None);
     // Node 3 believes the cluster is {1, 2, 3, 4} and never hears node 4.
-    let n3 = start(&config(3, &m, m[2].1), range(7, 9, 7), 7, None);
-    assert!(n3.wait_until(WAIT, |_| n3.protocol_target() == 9));
+    let n3 = start(&config(3, &m, m[2].1), range(7, 10, 7), 7, None);
+    assert!(n3.wait_until(WAIT, |_| n3.protocol_target() == 10));
     for n in [n1, n2, n3] {
         n.shutdown();
     }
@@ -402,13 +402,13 @@ fn peer_of(net: &Network, id: NodeId) -> syncfs::net::PeerStatus {
 #[test]
 fn an_extended_node_below_the_target_is_rejected_with_a_reason() {
     let m = members(2);
-    let n2 = start(&config(2, &m, m[1].1), range(7, 9, 9), 9, None);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 10, 10), 10, None);
     let n1 = start(&config(1, &m, m[0].1), range(7, 7, 7), 7, None);
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 2).last_error.unwrap();
     assert!(
         err.contains("ProtocolBelowTarget")
-            && err.contains("node 1 speaks protocol up to 7; the cluster's protocol target is 9"),
+            && err.contains("node 1 speaks protocol up to 7; the cluster's protocol target is 10"),
         "{err}"
     );
     assert_ne!(n2.snapshot().state_of(1), Some(PeerState::Up));
@@ -424,7 +424,7 @@ fn an_extended_node_below_the_target_is_rejected_with_a_reason() {
     wire::write_frame(&mut s, &Message::HelloExt(hello)).unwrap();
     match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
         Message::Reject(r) => {
-            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 9 })
+            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 10 })
         }
         other => panic!("{other:?}"),
     }
@@ -438,14 +438,14 @@ fn an_extended_node_below_the_target_is_rejected_with_a_reason() {
 #[test]
 fn a_node_that_cannot_speak_the_dialers_target_rejects_it_with_the_reason() {
     let m = members(2);
-    let n1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 10, 10), 10, None);
     let n2 = start(&config(2, &m, m[1].1), range(7, 7, 7), 7, None);
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 2).last_error.unwrap();
     assert!(
         err.contains("rejected by peer")
             && err.contains("ProtocolBelowTarget")
-            && err.contains("node 2 speaks protocol up to 7; node 1's protocol target is 9"),
+            && err.contains("node 2 speaks protocol up to 7; node 1's protocol target is 10"),
         "{err}"
     );
     std::thread::sleep(Duration::from_millis(300));
@@ -455,7 +455,7 @@ fn a_node_that_cannot_speak_the_dialers_target_rejects_it_with_the_reason() {
     n2.shutdown();
 }
 
-/// The reject on the wire: a raw extended dialer whose target (9) is past
+/// The reject on the wire: a raw extended dialer whose target (10) is past
 /// what the node speaks (7) gets `Reject`, not `WelcomeExt`.
 #[test]
 fn the_reject_names_the_dialers_target() {
@@ -467,12 +467,12 @@ fn the_reject_names_the_dialers_target() {
     assert_eq!(read_preamble(&mut s), Some(EXTENDED_PREAMBLE));
     let hello = HelloExt {
         hello: plain_hello(1),
-        protocol: range(7, 9, 9),
+        protocol: range(7, 10, 10),
     };
     wire::write_frame(&mut s, &Message::HelloExt(hello)).unwrap();
     match wire::read_frame(&mut s, HANDSHAKE_MAX_FRAME_LEN).unwrap() {
         Message::Reject(r) => {
-            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 9 });
+            assert_eq!(r.reason, RejectReason::ProtocolBelowTarget { target: 10 });
             assert!(r.detail.contains("speaks protocol up to 7"), "{}", r.detail);
         }
         other => panic!("expected a reject, got {other:?}"),
@@ -488,12 +488,12 @@ fn the_reject_names_the_dialers_target() {
 fn a_dialer_refuses_an_acceptor_that_answers_below_its_target() {
     let m = members(2);
     let listener = common::take_listener(m[1].1);
-    let n1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 10, 10), 10, None);
     let _raw = RawLane::accept(&listener, range(7, 7, 7), Arc::new(AtomicU16::new(7)));
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 2).last_error.unwrap();
     assert!(
-        err.contains("it speaks protocol up to 7; the cluster's protocol target is 9"),
+        err.contains("it speaks protocol up to 7; the cluster's protocol target is 10"),
         "{err}"
     );
     n1.shutdown();
@@ -505,19 +505,19 @@ fn a_dialer_refuses_an_acceptor_that_answers_below_its_target() {
 #[test]
 fn a_connected_peer_that_cannot_speak_the_new_target_is_closed() {
     let m = members(3);
-    // Node 2 is at 9 and only knows node 1; node 3 speaks 7 only.
-    let n2 = start(&config(2, &m[..2], m[1].1), range(7, 9, 9), 9, None);
+    // Node 2 is at 10 and only knows node 1; node 3 speaks 7 only.
+    let n2 = start(&config(2, &m[..2], m[1].1), range(7, 10, 10), 10, None);
     let n3 = start(&config(3, &[m[0], m[2]], m[2].1), range(7, 7, 7), 7, None);
     std::thread::sleep(Duration::from_millis(200));
-    let n1 = start(&config(1, &m, m[0].1), range(7, 9, 7), 7, None);
-    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 9));
+    let n1 = start(&config(1, &m, m[0].1), range(7, 10, 7), 7, None);
+    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 10));
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Up)));
     let p2 = peer_of(&n1, 2);
-    assert_eq!((p2.session_protocol, p2.connects), (Some(9), 1));
+    assert_eq!((p2.session_protocol, p2.connects), (Some(10), 1));
     assert!(n1.wait_until(WAIT, |s| s.state_of(3) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 3).last_error.unwrap();
     assert!(
-        err.contains("protocol up to 7") && err.contains("target is 9"),
+        err.contains("protocol up to 7") && err.contains("target is 10"),
         "{err}"
     );
     // Node 1 closed it without ever writing a marker node 3 cannot read.
@@ -557,9 +557,9 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
 }
 
 /// F-C with real nodes: two data nodes (main connection and bulk lane)
-/// stream to each other on both lanes; the target moves to 9 when node 3
+/// stream to each other on both lanes; the target moves to 10 when node 3
 /// first advertises, and the session switches in place: no reconnect,
-/// nothing lost or reordered. A message that exists only at 9 waits until
+/// nothing lost or reordered. A message that exists only at 10 waits until
 /// the session has switched on every lane.
 #[test]
 fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
@@ -568,22 +568,22 @@ fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
     let mut c2 = config(2, &m, m[1].1);
     c1.mode = Mode::Mount;
     c2.mode = Mode::Mount;
-    let n1 = start(&c1, range(7, 9, 7), 7, None);
-    let n2 = start(&c2, range(7, 9, 7), 7, None);
+    let n1 = start(&c1, range(7, 10, 7), 7, None);
+    let n2 = start(&c2, range(7, 10, 7), 7, None);
     let got1 = collect(&n1);
     let got2 = collect(&n2);
     for (n, peer) in [(&n1, 2), (&n2, 1)] {
         assert!(n.wait_until(WAIT, |_| peer_of(n, peer).bulk_lane));
         assert_eq!(peer_of(n, peer).session_protocol, Some(7));
     }
-    // Only at 9: held while the session is at 7.
+    // Only at 10: held while the session is at 7.
     assert!(n1.send_at(
         2,
         Message::JournalAck {
             origin: 1,
             seq: 800
         },
-        9
+        10
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let senders: Vec<_> = [(n1.clone(), 2), (n2.clone(), 1)]
@@ -594,7 +594,7 @@ fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
                 let mut i = 0u64;
                 while !stop.load(Ordering::SeqCst) {
                     assert!(n.send(peer, block(i)));
-                    assert!(n.send(peer, Message::JournalAck { origin: 9, seq: i }));
+                    assert!(n.send(peer, Message::JournalAck { origin: 10, seq: i }));
                     i += 1;
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -609,13 +609,13 @@ fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
             .unwrap()
             .iter()
             .any(|(_, m)| matches!(m, Message::JournalAck { seq: 800, .. })),
-        "a protocol-9 message went out at 7"
+        "a protocol-10 message went out at 7"
     );
-    // Node 3 advertises 7..=9: both data nodes raise to 9 at about the
+    // Node 3 advertises 7..=10: both data nodes raise to 10 at about the
     // same time and both start switching.
-    let n3 = start(&config(3, &m, m[2].1), range(7, 9, 7), 7, None);
+    let n3 = start(&config(3, &m, m[2].1), range(7, 10, 7), 7, None);
     for (n, peer) in [(&n1, 2), (&n2, 1)] {
-        assert!(n.wait_until(WAIT, |_| peer_of(n, peer).session_protocol == Some(9)));
+        assert!(n.wait_until(WAIT, |_| peer_of(n, peer).session_protocol == Some(10)));
     }
     wait_for("the held message", || {
         got2.lock()
@@ -641,7 +641,7 @@ fn a_live_session_switches_in_place_with_traffic_on_both_lanes() {
         let acks: Vec<u64> = g
             .iter()
             .filter_map(|(_, m)| match m {
-                Message::JournalAck { origin: 9, seq } => Some(*seq),
+                Message::JournalAck { origin: 10, seq } => Some(*seq),
                 _ => None,
             })
             .collect();
@@ -779,10 +779,10 @@ fn raw_pair_at(active: u16) -> (Network, TcpListener, Arc<AtomicU16>, RawLane, R
     let mut c1 = config(1, &m, m[0].1);
     c1.mode = Mode::Mount;
     c1.heartbeat_interval = "200ms".parse().unwrap();
-    let n1 = start(&c1, range(7, 9, 7), 7, None);
+    let n1 = start(&c1, range(7, 10, 7), 7, None);
     let target = Arc::new(AtomicU16::new(active));
-    let main = RawLane::accept(&listener, range(7, 9, active), Arc::clone(&target));
-    let bulk = RawLane::accept(&listener, range(7, 9, active), Arc::clone(&target));
+    let main = RawLane::accept(&listener, range(7, 10, active), Arc::clone(&target));
+    let bulk = RawLane::accept(&listener, range(7, 10, active), Arc::clone(&target));
     assert_eq!((main.lane, bulk.lane), (Lane::Main, Lane::Bulk));
     assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).bulk_lane));
     (n1, listener, target, main, bulk)
@@ -790,8 +790,8 @@ fn raw_pair_at(active: u16) -> (Network, TcpListener, Arc<AtomicU16>, RawLane, R
 
 /// Both sides switch at once: the peer writes its markers on both lanes
 /// before it has read anything from node 1 at the new version, while
-/// node 1 (adopting 9 from the peer's heartbeat) writes its own; traffic
-/// is in flight both ways on both lanes. The session ends at 9 with every
+/// node 1 (adopting 10 from the peer's heartbeat) writes its own; traffic
+/// is in flight both ways on both lanes. The session ends at 10 with every
 /// frame decoded at the version its sender wrote it at.
 #[test]
 fn both_sides_switching_at_once_needs_no_tie_break() {
@@ -803,37 +803,37 @@ fn both_sides_switching_at_once_needs_no_tie_break() {
             origin: 1,
             seq: 800
         },
-        9
+        10
     ));
     for i in 0..50 {
         assert!(n1.send(2, block(i)));
-        assert!(n1.send(2, Message::JournalAck { origin: 9, seq: i }));
+        assert!(n1.send(2, Message::JournalAck { origin: 10, seq: i }));
     }
     main.send(&Message::JournalAck { origin: 2, seq: 1 });
     bulk.send(&block(1));
-    // Announce 9 and switch both lanes without waiting for node 1.
-    target.store(9, Ordering::SeqCst);
+    // Announce 10 and switch both lanes without waiting for node 1.
+    target.store(10, Ordering::SeqCst);
     main.send(&Message::HeartbeatExt(HeartbeatExt {
         seq: 1000,
         up: vec![1, 2],
-        target: 9,
+        target: 10,
     }));
-    main.switch(9);
-    bulk.switch(9);
+    main.switch(10);
+    bulk.switch(10);
     main.send(&Message::JournalAck { origin: 2, seq: 2 });
     bulk.send(&block(2));
     for i in 50..100 {
         assert!(n1.send(2, block(i)));
-        assert!(n1.send(2, Message::JournalAck { origin: 9, seq: i }));
+        assert!(n1.send(2, Message::JournalAck { origin: 10, seq: i }));
     }
-    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(9)));
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(10)));
     wait_for("node 1 got the peer's frames", || {
         got1.lock().unwrap().len() == 4
     });
-    // Node 1's markers: exactly one per lane, then everything at 9.
+    // Node 1's markers: exactly one per lane, then everything at 10.
     for l in [&main, &bulk] {
         wait_for("node 1's marker", || {
-            l.saw(|(_, m)| matches!(m, Message::Switch { version: 9 }))
+            l.saw(|(_, m)| matches!(m, Message::Switch { version: 10 }))
         });
         let r = l.read.lock().unwrap();
         let switches = r
@@ -843,7 +843,7 @@ fn both_sides_switching_at_once_needs_no_tie_break() {
         assert_eq!(switches, 1);
     }
     wait_for("the held message, after the switch", || {
-        main.saw(|(v, m)| *v == 9 && matches!(m, Message::JournalAck { seq: 800, .. }))
+        main.saw(|(v, m)| *v == 10 && matches!(m, Message::JournalAck { seq: 800, .. }))
     });
     wait_for("all blocks", || {
         bulk.read
@@ -867,11 +867,11 @@ fn both_sides_switching_at_once_needs_no_tie_break() {
     assert_eq!(blocks, (0..100).collect::<Vec<_>>());
     let p = peer_of(&n1, 2);
     assert_eq!((p.connects, p.state), (1, PeerState::Up));
-    assert_eq!(n1.protocol_target(), 9);
+    assert_eq!(n1.protocol_target(), 10);
     n1.shutdown();
 }
 
-/// A message that exists only at 9 waits until the session has switched
+/// A message that exists only at 10 waits until the session has switched
 /// on every lane, not just the one it travels on.
 #[test]
 fn a_message_only_at_8_waits_for_every_lane() {
@@ -882,7 +882,7 @@ fn a_message_only_at_8_waits_for_every_lane() {
             origin: 1,
             seq: 800
         },
-        9
+        10
     ));
     assert!(n1.send(
         2,
@@ -892,22 +892,22 @@ fn a_message_only_at_8_waits_for_every_lane() {
         }
     ));
     let held = |l: &RawLane| l.saw(|(_, m)| matches!(m, Message::JournalAck { origin: 1, .. }));
-    target.store(9, Ordering::SeqCst);
+    target.store(10, Ordering::SeqCst);
     main.send(&Message::HeartbeatExt(HeartbeatExt {
         seq: 1000,
         up: vec![1, 2],
-        target: 9,
+        target: 10,
     }));
-    main.switch(9);
+    main.switch(10);
     for l in [&main, &bulk] {
         wait_for("node 1's marker", || {
-            l.saw(|(_, m)| matches!(m, Message::Switch { version: 9 }))
+            l.saw(|(_, m)| matches!(m, Message::Switch { version: 10 }))
         });
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(!held(&main), "released before the bulk lane switched");
     assert_eq!(peer_of(&n1, 2).session_protocol, Some(7));
-    bulk.switch(9);
+    bulk.switch(10);
     let order = || -> Vec<(u16, u64)> {
         main.read
             .lock()
@@ -923,25 +923,25 @@ fn a_message_only_at_8_waits_for_every_lane() {
     let order = order();
     assert_eq!(
         order,
-        [(9, 800), (9, 801)],
+        [(10, 800), (10, 801)],
         "in order, the later one waited too"
     );
     n1.shutdown();
 }
 
 /// A new connection starts at the newer of the two sides' targets: node 1
-/// (target 7) writes at the peer's 9 from its first frame, with no marker.
+/// (target 7) writes at the peer's 10 from its first frame, with no marker.
 #[test]
 fn a_new_connection_starts_at_the_newer_target() {
-    let (n1, _l, _target, main, bulk) = raw_pair_at(9);
+    let (n1, _l, _target, main, bulk) = raw_pair_at(10);
     for l in [&main, &bulk] {
         wait_for("a frame", || !l.read.lock().unwrap().is_empty());
-        assert!(l.read.lock().unwrap().iter().all(|(v, _)| *v == 9));
+        assert!(l.read.lock().unwrap().iter().all(|(v, _)| *v == 10));
         assert!(!l.saw(|(_, m)| matches!(m, Message::Switch { .. })));
     }
-    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(9)));
+    assert!(n1.wait_until(WAIT, |_| peer_of(&n1, 2).session_protocol == Some(10)));
     assert!(
-        n1.wait_until(WAIT, |_| n1.protocol_target() == 9),
+        n1.wait_until(WAIT, |_| n1.protocol_target() == 10),
         "adopted from heartbeats"
     );
     n1.shutdown();
@@ -952,18 +952,18 @@ fn a_new_connection_starts_at_the_newer_target() {
 #[test]
 fn a_lane_dropping_mid_switch_drops_the_session_which_reconnects_at_the_target() {
     let (n1, listener, target, main, bulk) = raw_pair();
-    target.store(9, Ordering::SeqCst);
+    target.store(10, Ordering::SeqCst);
     main.send(&Message::HeartbeatExt(HeartbeatExt {
         seq: 1000,
         up: vec![1, 2],
-        target: 9,
+        target: 10,
     }));
-    main.switch(9);
-    // Mid-switch: node 1 has adopted 9 and switched its side of both lanes;
+    main.switch(10);
+    // Mid-switch: node 1 has adopted 10 and switched its side of both lanes;
     // the peer's bulk lane goes before its own marker.
-    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 9));
+    assert!(n1.wait_until(WAIT, |_| n1.protocol_target() == 10));
     wait_for("node 1's bulk marker", || {
-        bulk.saw(|(_, m)| matches!(m, Message::Switch { version: 9 }))
+        bulk.saw(|(_, m)| matches!(m, Message::Switch { version: 10 }))
     });
     assert_eq!(
         peer_of(&n1, 2).session_protocol,
@@ -975,20 +975,20 @@ fn a_lane_dropping_mid_switch_drops_the_session_which_reconnects_at_the_target()
     let err = peer_of(&n1, 2).last_error.unwrap_or_default();
     assert!(err.contains("bulk lane"), "{err}");
     main.drop_now();
-    let main2 = RawLane::accept(&listener, range(7, 9, 9), Arc::clone(&target));
+    let main2 = RawLane::accept(&listener, range(7, 10, 10), Arc::clone(&target));
     assert_eq!(main2.lane, Lane::Main);
-    assert_eq!(main2.hello.protocol.active, 9, "node 1 kept the target");
-    // Node 1's first frames on the new connection are already at 9.
+    assert_eq!(main2.hello.protocol.active, 10, "node 1 kept the target");
+    // Node 1's first frames on the new connection are already at 10.
     wait_for("a frame on the new connection", || {
         !main2.read.lock().unwrap().is_empty()
     });
-    assert!(main2.read.lock().unwrap().iter().all(|(v, _)| *v == 9));
+    assert!(main2.read.lock().unwrap().iter().all(|(v, _)| *v == 10));
     assert!(!main2.saw(|(_, m)| matches!(m, Message::Switch { .. })));
-    let bulk2 = RawLane::accept(&listener, range(7, 9, 9), Arc::clone(&target));
+    let bulk2 = RawLane::accept(&listener, range(7, 10, 10), Arc::clone(&target));
     assert_eq!(bulk2.lane, Lane::Bulk);
     assert!(n1.wait_until(WAIT, |_| {
         let p = peer_of(&n1, 2);
-        p.state == PeerState::Up && p.connects == 2 && p.bulk_lane && p.session_protocol == Some(9)
+        p.state == PeerState::Up && p.connects == 2 && p.bulk_lane && p.session_protocol == Some(10)
     }));
     n1.shutdown();
 }
@@ -1062,7 +1062,7 @@ fn a_node_refuses_to_start_past_the_protocol_it_speaks() {
 /// Like `start`, with this node pinned at `pin` by an offline downgrade
 /// (#39).
 fn start_pinned(cfg: &Config, own: Range, target: u16, pin: u16) -> Network {
-    fake_9();
+    fake_10();
     let ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
     let mut a = Agreement::new(cfg.node_id, &ids, own, target);
     a.restore_pin(pin);
@@ -1079,13 +1079,13 @@ fn start_pinned(cfg: &Config, own: Range, target: u16, pin: u16) -> Network {
 }
 
 /// #39: a node pinned at 7 by a downgrade advertises nothing newer, so a
-/// cluster whose builds all speak 9 stays at 7.
+/// cluster whose builds all speak 10 stays at 7.
 #[test]
 fn a_pinned_node_holds_the_cluster_at_its_pin() {
     let m = members(3);
-    let n1 = start(&config(1, &m, m[0].1), range(7, 9, 7), 7, None);
-    let n2 = start(&config(2, &m, m[1].1), range(7, 9, 7), 7, None);
-    let n3 = start_pinned(&config(3, &m, m[2].1), range(7, 9, 7), 7, 7);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 10, 7), 7, None);
+    let n2 = start(&config(2, &m, m[1].1), range(7, 10, 7), 7, None);
+    let n3 = start_pinned(&config(3, &m, m[2].1), range(7, 10, 7), 7, 7);
     for n in [&n1, &n2, &n3] {
         assert!(n.wait_until(WAIT, |s| s.reachable == 3));
     }
@@ -1099,13 +1099,13 @@ fn a_pinned_node_holds_the_cluster_at_its_pin() {
     }
 }
 
-/// #39 (every node must be downgraded): a node still at target 9 is
+/// #39 (every node must be downgraded): a node still at target 10 is
 /// turned away by a node pinned at 7, which stays at 7.
 #[test]
 fn a_node_that_was_not_downgraded_is_turned_away_by_a_pinned_node() {
     let m = members(2);
-    let n2 = start_pinned(&config(2, &m, m[1].1), range(7, 9, 7), 7, 7);
-    let n1 = start(&config(1, &m, m[0].1), range(7, 9, 9), 9, None);
+    let n2 = start_pinned(&config(2, &m, m[1].1), range(7, 10, 7), 7, 7);
+    let n1 = start(&config(1, &m, m[0].1), range(7, 10, 10), 10, None);
     assert!(n1.wait_until(WAIT, |s| s.state_of(2) == Some(PeerState::Rejected)));
     let err = peer_of(&n1, 2).last_error.unwrap();
     assert!(err.contains("ProtocolBelowTarget"), "{err}");
@@ -1199,11 +1199,11 @@ const PIN_KEY: &[u8] = b"protocol.pin";
 /// restart with the downgrade setting still set pins again.
 #[test]
 fn the_downgrade_setting_lowers_and_pins_at_every_start() {
-    fake_9();
+    fake_10();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    store_at(&state, 9, &[(2, range(7, 9, 9)), (3, range(7, 9, 9))]);
+    store_at(&state, 10, &[(2, range(7, 10, 10)), (3, range(7, 10, 10))]);
     let m = members(3);
 
     let s = start_node(&daemon_config(&m, &state, "protocol_downgrade_to=7")).unwrap();
@@ -1233,19 +1233,19 @@ fn the_downgrade_setting_lowers_and_pins_at_every_start() {
 /// configured node never advertised or does not speak the version.
 #[test]
 fn the_downgrade_setting_is_refused_when_a_member_cannot_follow() {
-    fake_9();
+    fake_10();
     let m = members(3);
     for (heard, why) in [
-        (vec![(2, range(7, 9, 9))], "never advertised"),
+        (vec![(2, range(7, 10, 10))], "never advertised"),
         (
-            vec![(2, range(7, 9, 9)), (3, range(9, 9, 9))],
+            vec![(2, range(7, 10, 10)), (3, range(10, 10, 10))],
             "do not speak",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
-        store_at(&state, 9, &heard);
+        store_at(&state, 10, &heard);
         let err = start_node(&daemon_config(&m, &state, "protocol_downgrade_to=7"))
             .err()
             .expect("refused")
@@ -1254,7 +1254,7 @@ fn the_downgrade_setting_is_refused_when_a_member_cannot_follow() {
             err.contains("refusing to start: protocol_downgrade_to=7") && err.contains(why),
             "{err}"
         );
-        assert_eq!(stored(&state, protocol::TARGET_KEY), Some(9), "unchanged");
+        assert_eq!(stored(&state, protocol::TARGET_KEY), Some(10), "unchanged");
         assert_eq!(stored(&state, PIN_KEY), None);
     }
 }
@@ -1263,24 +1263,24 @@ fn the_downgrade_setting_is_refused_when_a_member_cannot_follow() {
 /// one this node speaks) and F-E.
 #[test]
 fn the_downgrade_setting_respects_max_protocol() {
-    fake_9();
+    fake_10();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    store_at(&state, 9, &[(2, range(7, 9, 9))]);
+    store_at(&state, 10, &[(2, range(7, 10, 10))]);
     let m = members(2);
-    // Target 9 is already 9, so only the pin would be set; with
-    // max_protocol 7 this node does not speak 9.
+    // Target 10 is already 10, so only the pin would be set; with
+    // max_protocol 7 this node does not speak 10.
     let err = start_node(&daemon_config(
         &m,
         &state,
-        "protocol_downgrade_to=9,max_protocol=7",
+        "protocol_downgrade_to=10,max_protocol=7",
     ))
     .err()
     .expect("refused")
     .to_string();
     assert!(
-        err.contains("protocol_downgrade_to=9") && err.contains("this node speaks only"),
+        err.contains("protocol_downgrade_to=10") && err.contains("this node speaks only"),
         "{err}"
     );
     assert_eq!(stored(&state, PIN_KEY), None);
