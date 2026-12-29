@@ -5177,18 +5177,27 @@ fn overwrite_after_create_is_visible_under_lock() {
     std::thread::sleep(Duration::from_millis(200));
     std::fs::remove_file(&hold).unwrap();
     let seen_by_n1 = writer.join().expect("node 1 writer panicked");
-    assert_eq!(seen_by_n1, "from-node-3\n", "node 1 handoff should see node 3 create");
+    assert_eq!(
+        seen_by_n1, "from-node-3\n",
+        "node 1 handoff should see node 3 create"
+    );
 
     // 6. Locked reads (O_RDWR) on node 3 and node 2 must see node 1's overwrite.
     let mut got3 = String::new();
-    open_rw(&m3.join("f")).unwrap().read_to_string(&mut got3).unwrap();
+    open_rw(&m3.join("f"))
+        .unwrap()
+        .read_to_string(&mut got3)
+        .unwrap();
     assert_eq!(
         got3, "from-node-1\n",
         "stale read under lock on node 3: saw {got3:?}"
     );
 
     let mut got2 = String::new();
-    open_rw(&m2.join("f")).unwrap().read_to_string(&mut got2).unwrap();
+    open_rw(&m2.join("f"))
+        .unwrap()
+        .read_to_string(&mut got2)
+        .unwrap();
     assert_eq!(
         got2, "from-node-1\n",
         "stale read under lock on node 2: saw {got2:?}"

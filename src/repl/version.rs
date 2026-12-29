@@ -452,4 +452,68 @@ mod tests {
         assert_eq!(i.latest, Some(v(5, 2)));
         assert_eq!(i.holders, [1, 2]);
     }
+
+    #[test]
+    fn unannounced_written_release_is_recorded() {
+        // A create binds and writes its file without announcing a version.
+        let mut t = VersionTable::new(2);
+        t.on_release(Outcome {
+            file: F,
+            version: v(1, 3),
+            written: true,
+        });
+        let i = t.get(&F).expect("recorded");
+        assert_eq!(i.latest, Some(v(1, 3)));
+        assert!(!i.pending);
+        assert_eq!(i.holders, [3]);
+        assert!(!t.take_changed().is_empty());
+
+        // Also when the voter knows an older version, announced or not.
+        for pending in [false, true] {
+            let mut t = VersionTable::new(2);
+            t.on_confirm(F, v(1, 1));
+            if !pending {
+                t.on_release(Outcome {
+                    file: F,
+                    version: v(1, 1),
+                    written: true,
+                });
+            }
+            t.on_release(Outcome {
+                file: F,
+                version: v(2, 3),
+                written: true,
+            });
+            let i = t.get(&F).unwrap();
+            assert_eq!(i.latest, Some(v(2, 3)));
+            assert!(!i.pending);
+            assert_eq!(i.holders, [3]);
+        }
+    }
+
+    #[test]
+    fn unannounced_older_or_unwritten_release_is_ignored() {
+        let release = |version, written| Outcome {
+            file: F,
+            version,
+            written,
+        };
+        let mut empty = VersionTable::new(2);
+        empty.on_release(release(v(1, 3), false));
+        assert_eq!(empty.get(&F).and_then(|i| i.latest), None);
+
+        for pending in [false, true] {
+            let mut t = VersionTable::new(2);
+            t.on_confirm(F, v(3, 2));
+            if !pending {
+                t.on_release(release(v(3, 2), true));
+            }
+            let before = t.get(&F).unwrap().clone();
+            t.on_release(release(v(2, 3), true));
+            t.on_release(release(v(3, 1), true));
+            assert_eq!(t.get(&F).unwrap(), &before);
+            t.on_release(release(v(4, 3), false));
+            assert_eq!(t.get(&F).unwrap(), &before);
+        }
+    }
 }
