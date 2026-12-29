@@ -45,6 +45,7 @@ When the receiver has deleted that file:
 - Protocol 9: Entry::Rename gains a trailing field naming the FileId it replaced, or that the destination was free. Receivers overwrite only that file; any other file at the destination is moved to a conflict copy and announced with Preserve.
 - New Entry::Preserve names the file, its version, how to get its contents (inline for small files, fetched by FileId otherwise) and where it was kept. Late removes and renames that keep a file announce it too, as does newer data kept for a locally deleted file.
 - A receiver restores a missing file, leaves a file it already has, and never announces a received Preserve again. If it deleted the file, the stored deletion record decides whether to restore a conflict copy.
+- A removal learned from a peer without its Remove entry records the deleter's lineage too. If restoring fails to fetch content and a peer reports a later deletion that had seen that content, the file stays deleted.
 - While any node is below protocol 9, the cluster keeps the previous behaviour, and connections at 7 and 8 use the old Rename shape.
 
 ## 2026-12-29: #28: option 1, chosen by Claude
