@@ -188,7 +188,21 @@ impl Repl {
                 ));
             }
         }
-        let moved = self.backing.stat(path)?;
+        let moved = match self.backing.stat(path) {
+            Ok(moved) => moved,
+            // Only an index record is here: move that record aside, so
+            // later data for the file still has a place to go.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut st = self.state();
+                if st.index.get(path) != Some(id) {
+                    return Err(e);
+                }
+                st.index.rename(path, &name);
+                self.cv.notify_all();
+                return Ok(name);
+            }
+            Err(e) => return Err(e),
+        };
         self.backing.rename(path, &name, libc::RENAME_NOREPLACE)?;
         self.invalidate_entry(path);
         self.invalidate_entry(&name);
