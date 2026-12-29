@@ -18,6 +18,23 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-29: #28: option 1, chosen by Claude
+
+**Issue:** [#28](https://github.com/oliverclaude/syncfs/issues/28). Status: decided, not yet merged.
+
+**Cause.** A create takes its lock before the file exists, so the version of its first write is never announced to the voters. VersionTable::on_release ignored that written version on release. The next writer chose its own version before the lock handoff applied the creator's write. If the next writer had a lower node number, its write got a lower version and peers discarded it, so later reads under the lock saw the creator's content. This happens without faults too.
+
+**Options.**
+1. Record unannounced written versions in VersionTable::on_release, and bump the session version after the handoff if the local copy is newer.
+2. Announce the create session's version to voters in open_created.
+3. Choose or re-confirm the session version after the lock handoff.
+
+**Chosen by Claude (2026-12-29 06:13 SAST):** option 1.
+
+**What changed.**
+- src/repl/version.rs: VersionTable::on_release records a written outcome as latest (pending false, holder the writer) when latest is none or older.
+- src/lock/manager.rs: after the handoff, a new session whose local copy is at or above the session's version bumps its version above that copy. No protocol change and no extra confirmation round trip.
+
 ## 2026-12-28: #124: option 2, re-check moved marks after the rejoin gate wait. Chosen by Claude (2026-12-28).
 
 **Issue:** [#124](https://github.com/oliverclaude/syncfs/issues/124). Status: decided, not yet merged.

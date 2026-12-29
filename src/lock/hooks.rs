@@ -1013,4 +1013,57 @@ mod tests {
         );
         assert_eq!(own, Ok(()), "the create's own open joins it");
     }
+
+    /// #28: the creator (node 3) crashed before its release, so the voters
+    /// do not know its version. This session announced its version before
+    /// the creator's write was applied here; after the handoff the local
+    /// copy has it. The session must write a newer version.
+    #[test]
+    fn session_version_is_bumped_above_a_newer_local_copy_after_handoff() {
+        let h = start();
+        let id = FileId([0x28; 16]);
+        let key = Key::new(b"f");
+        let creator = Version {
+            seq: 1,
+            node: 3,
+            disk: 30,
+        };
+        {
+            let mut st = h.repl.state();
+            st.index.insert(b"f", id);
+            st.index.take_version(id, creator, &[]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // local: None stands for the version the caller sampled before the
+        // creator's write arrived.
+        let a = loop {
+            match h.locks.acquire_file(
+                &key,
+                Some(FileCtx {
+                    file: id,
+                    local: None,
+                }),
+                false,
+            ) {
+                Ok(a) => break a,
+                Err(LockError::NoQuorum | LockError::Busy(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("acquire failed: {e}"),
+            }
+        };
+        let version = a.version.expect("file session has a version");
+        assert!(
+            version > creator,
+            "session version {version:?} must be above the local copy {creator:?}"
+        );
+        assert_eq!(h.locks.session(&key), Some((id, version)));
+        h.locks.ready(&key);
+        h.locks.mark_written(&key);
+        h.locks.release(&key);
+        let versions = h.locks.versions();
+        let recorded = versions.lock().unwrap().get(&id).cloned().unwrap();
+        assert_eq!(recorded.latest, Some(version));
+        assert!(!recorded.pending);
+    }
 }
