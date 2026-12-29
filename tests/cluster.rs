@@ -5095,3 +5095,102 @@ fn reconnect_wait_check(stop_peers_once: bool) {
         }
     }
 }
+
+/// Issue #28: a higher-numbered node creates a file (its create session's
+/// version is unannounced, so voters drop it in VersionTable::on_release) and
+/// a lower-numbered node overwrites it before applying the creator's Data
+/// entry. Because version::next runs before lock handoff (wait_applied), the
+/// lower-numbered node picks (seq 1, node 1) < (seq 1, node 3); peers discard
+/// the overwrite as superseded and a subsequent locked read sees the stale
+/// creation content.
+#[test]
+fn overwrite_after_create_is_visible_under_lock() {
+    require_fuse!();
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut c = Cluster::build(
+        &[Kind::Mount, Kind::Mount, Kind::Mount],
+        &[
+            "--lock-lease-timeout",
+            "1s",
+            "--lock-wait",
+            "5s",
+            "--freshness-timeout",
+            "2s",
+        ],
+    );
+    let hold = c._tmp.path().join("hold-apply-n1");
+    c.node(1)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.node(2)
+        .env
+        .push(("SYNCFS_TEST_HOLD_APPLY".into(), hold.display().to_string()));
+    c.start_all();
+    c.converge("start");
+    std::thread::sleep(LEASE + Duration::from_millis(100));
+
+    let (m1, m2, m3) = (c.node(1).mnt(), c.node(2).mnt(), c.node(3).mnt());
+
+    // 1. Node 3 creates f and writes v(1, 3), keeping it open so Entry::Create
+    //    replicates to node 1 before Entry::Data is journaled.
+    let mut f3 = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(m3.join("f"))
+        .unwrap();
+    f3.write_all(b"from-node-3\n").unwrap();
+    f3.flush().unwrap();
+
+    // 2. Wait until node 1 has applied Entry::Create (file exists, local_version == None).
+    eventually("node 1 sees created file", || {
+        std::fs::metadata(m1.join("f")).map(|_| ())
+    });
+
+    // 3. Hold apply on node 1, then close on node 3 so Entry::Data v(1, 3) is
+    //    queued on node 1 and LockRelease (with unannounced v(1, 3)) is dropped
+    //    by voters' VersionTable::on_release.
+    std::fs::write(&hold, b"").unwrap();
+    drop(f3);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // 4. Node 1 opens f for writing: acquires lock (voters know nothing,
+    //    local_version is None -> announces v(1, 1)), then blocks on handoff
+    //    waiting for node 3's Entry::Data.
+    let p1 = m1.join("f");
+    let writer = std::thread::spawn(move || {
+        let mut f1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p1)
+            .unwrap();
+        let mut before = String::new();
+        f1.read_to_string(&mut before).unwrap();
+        f1.seek(SeekFrom::Start(0)).unwrap();
+        f1.set_len(0).unwrap();
+        f1.write_all(b"from-node-1\n").unwrap();
+        drop(f1);
+        before
+    });
+
+    // 5. Let node 1 confirm v(1, 1) and enter handoff wait, then release apply.
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_file(&hold).unwrap();
+    let seen_by_n1 = writer.join().expect("node 1 writer panicked");
+    assert_eq!(seen_by_n1, "from-node-3\n", "node 1 handoff should see node 3 create");
+
+    // 6. Locked reads (O_RDWR) on node 3 and node 2 must see node 1's overwrite.
+    let mut got3 = String::new();
+    open_rw(&m3.join("f")).unwrap().read_to_string(&mut got3).unwrap();
+    assert_eq!(
+        got3, "from-node-1\n",
+        "stale read under lock on node 3: saw {got3:?}"
+    );
+
+    let mut got2 = String::new();
+    open_rw(&m2.join("f")).unwrap().read_to_string(&mut got2).unwrap();
+    assert_eq!(
+        got2, "from-node-1\n",
+        "stale read under lock on node 2: saw {got2:?}"
+    );
+}
