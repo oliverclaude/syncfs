@@ -659,4 +659,86 @@ mod tests {
         committed(&a, id, v(8, 1));
         wait_for_holder_bytes(&a);
     }
+    /// Issue #131: the deleter removed the file knowing that version 7 was
+    /// the newest, without having fetched it. Its deletion lineage then
+    /// misses the versions before 7. No node has the old content.
+    #[test]
+    fn p131_missing_content_of_a_deleted_file_does_not_retry_forever() {
+        use crate::net::wire::{Attrs, Entry, NodeKind, PreservedContent, PreservedFile};
+        let mut failures = Vec::new();
+        for preserve in [false, true] {
+            let (a, b) = two();
+            a.net.set_protocol_for_test(9);
+            b.net.set_protocol_for_test(9);
+            let id = FileId([0x71; 16]);
+            let vv = |seq| v(seq, 2);
+            for n in [&a, &b] {
+                std::fs::write(n.backing.path().join("f"), b"version 1").unwrap();
+                let mut st = n.repl.state();
+                st.index.insert(b"f", id);
+                st.index.take_version(id, vv(1), &[]);
+            }
+            b.repl.begin_remove(id, vv(8), Some(vv(7))).unwrap();
+            b.repl.prepare_remove(b"f".to_vec(), false).unwrap();
+            std::fs::remove_file(b.backing.path().join("f")).unwrap();
+            let remove = b
+                .repl
+                .state()
+                .journal
+                .entries()
+                .map(|(_, r)| r.entry.clone())
+                .find(|e| matches!(e, Entry::Remove { .. }))
+                .expect("remove journaled");
+            assert!(a.repl.apply_with_deps(2, 2, &[], &remove).is_ok());
+            assert!(!a.backing.path().join("f").exists());
+            let deletion = a.repl.state().index.deletion(&id).unwrap();
+            assert_eq!(deletion.lineage, vec![vv(1), vv(7)]);
+
+            let entry = if preserve {
+                Entry::Preserve(Box::new(PreservedFile {
+                    id,
+                    path: b"f".to_vec(),
+                    version: Some(vv(2)),
+                    lineage: vec![vv(1)],
+                    changed: None,
+                    kind: NodeKind::File,
+                    attrs: Attrs {
+                        mode: 0o644,
+                        ..Attrs::default()
+                    },
+                    rdev: 0,
+                    xattrs: Vec::new(),
+                    content: PreservedContent::Fetch { node: 2 },
+                }))
+            } else {
+                Entry::Data {
+                    id,
+                    path: b"f".to_vec(),
+                    version: vv(2),
+                    size: 9,
+                    attrs: Attrs::default(),
+                    lineage: vec![vv(1)],
+                }
+            };
+            let r = a.repl.apply(2, 2, &entry);
+            if let Err(e) = r {
+                let why = match e {
+                    crate::repl::net::ApplyError::Retry(e) => format!("retry: {e}"),
+                    crate::repl::net::ApplyError::Skip(e) => format!("skip: {e}"),
+                };
+                failures.push(format!("preserve={preserve}: {why}"));
+            }
+            assert_eq!(
+                std::fs::read_dir(a.backing.path())
+                    .unwrap()
+                    .filter(|e| { e.as_ref().unwrap().file_name() != ".syncfs" })
+                    .count(),
+                0
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "issue #131: entries for a deleted file no node has must end: {failures:?}"
+        );
+    }
 }
