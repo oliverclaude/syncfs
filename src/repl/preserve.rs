@@ -157,9 +157,16 @@ impl Repl {
         if st.index.rec(&r.id).is_some() {
             return;
         }
-        // An earlier deletion stays as it was recorded.
+        // An earlier deletion stays as it was recorded, unless this Remove
+        // is that same deletion, learned earlier without its dependencies.
         if r.known && !r.live {
-            return;
+            let complete = st
+                .index
+                .deletion(&r.id)
+                .is_some_and(|d| d.seen.is_some() || d.version != r.deletion.version);
+            if complete || r.deletion.seen.is_none() {
+                return;
+            }
         }
         st.index.record_deletion(r.id, r.deletion);
     }
@@ -374,6 +381,8 @@ impl Repl {
         }
         self.state().index.restore_preserved(target, id, None, &[]);
 
+        // A peer removed the file, and its deleter had seen this content.
+        let mut covered: Option<Deletion> = None;
         let filled: Result<(), ApplyError> = (|| {
             match (r.kind, r.content) {
                 (NodeKind::File, PreservedContent::Inline(bytes)) => {
@@ -407,7 +416,16 @@ impl Repl {
                                     "node {source} has an older copy of preserved file {id}"
                                 ));
                             }
-                            Err(e) => last = e,
+                            Err(e) => {
+                                if crate::repl::fresh::is_removed(&e) {
+                                    if let Some(d) = self.state().index.deletion(&id) {
+                                        if !restores(&d, r.version, None) {
+                                            covered = Some(d);
+                                        }
+                                    }
+                                }
+                                last = e;
+                            }
                         }
                         // A failed copy may have changed the record.
                         let mut st = self.state();
@@ -442,7 +460,33 @@ impl Repl {
 
         if let Err(e) = filled {
             let _ = self.backing.remove(target, r.kind == NodeKind::Dir);
-            self.state().index.put_snapshot(id, target, before);
+            let mut st = self.state();
+            st.index.put_snapshot(id, target, before);
+            if let Some(d) = covered {
+                // No connected node has the content, and a later deletion
+                // saw it: leave the file deleted instead of retrying forever.
+                let local = st.index.deletion(&id);
+                let replace = match (&local, st.index.rec(&id)) {
+                    (_, Some(_)) => false,
+                    (Some(l), None) => l.version <= d.version,
+                    (None, None) => true,
+                };
+                if replace {
+                    if local.is_none() {
+                        if let Some(v) = d.version {
+                            st.index.bury(id, v);
+                        }
+                    }
+                    st.index.record_deletion(id, d);
+                    drop(st);
+                    self.invalidate_entry(target);
+                    log::info!(
+                        "replication: {id} was deleted at a peer that had seen this content; it stays deleted"
+                    );
+                    return Ok(false);
+                }
+            }
+            drop(st);
             self.invalidate_entry(target);
             return Err(e);
         }
@@ -515,6 +559,8 @@ impl Repl {
         });
         if matches!(r, Ok(true)) {
             self.announce_preserved(id);
+        } else if matches!(r, Ok(false)) && origin != self.me {
+            self.discard(origin, id, version);
         }
         Some(r)
     }

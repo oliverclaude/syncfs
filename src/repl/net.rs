@@ -581,7 +581,16 @@ impl Repl {
                     .map(<[u8]>::to_vec)
                     .map(|p| self.disk_path(&st, file, p)),
                 st.index.version(&file),
-                st.index.lineage(&file),
+                match st.index.deletion(&file) {
+                    Some(d)
+                        if self.preserve_enabled()
+                            && d.version == st.index.version(&file)
+                            && !d.lineage.is_empty() =>
+                    {
+                        d.lineage[d.lineage.len().saturating_sub(super::files::LINEAGE)..].to_vec()
+                    }
+                    _ => st.index.lineage(&file),
+                },
                 st.index.tombstone(&file).is_some(),
             )
         };
