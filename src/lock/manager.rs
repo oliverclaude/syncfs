@@ -296,10 +296,12 @@ pub struct Chain {
     pub head: Box<dyn Fn() -> u64 + Send + Sync>,
     pub wait: Box<WaitFn>,
     /// The version of this node's copy of a file.
-    pub local_version: Box<dyn Fn(&FileId) -> Option<Version> + Send + Sync>,
+    pub local_version: Box<LocalVersionFn>,
 }
 
 /// Waits until this node applied each `(origin, head)`'s journal up to it.
+pub type LocalVersionFn = dyn Fn(&FileId) -> Option<Version> + Send + Sync;
+
 pub type WaitFn = dyn Fn(&[(NodeId, u64)]) -> Applied + Send + Sync;
 
 /// Called after a local hold's lease lapses and the hold is dropped.
