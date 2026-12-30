@@ -891,7 +891,13 @@ the file's record stays in the index as a *tombstone* for 7 days.
 - A peer applies the remove only if its copy is not newer (a write made
   after a freshness fallback wins: the file comes back everywhere). A
   local change the remove's lineage lacks is kept as a conflict copy
-  first.
+  first. That kept copy is named `syncfs-conflict-<file id hex>` at the
+  root of the mount, from the file id only, so every node uses the same
+  name even when the path it knew differs (#146). It carries a marker so
+  placement never moves it back. A kept copy made by an older version at
+  `<path>.syncfs-conflict-<file id hex>` is renamed to the root name once,
+  locally on each node. Conflict copies from rename, link and create
+  conflicts keep the `<path>.syncfs-conflict-<file id hex>` form.
 - Freshness knows removes: a node with a stale copy that opens the file
   for writing learns from the remover that it is gone, removes its copy
   and gets `ENOENT`.

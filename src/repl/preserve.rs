@@ -16,13 +16,11 @@ use crate::repl::net::ApplyError;
 const INLINE_MAX: u64 = 64 * 1024;
 
 /// The FileId conflict name of path, without adding the same suffix twice.
-pub(crate) fn kept_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
+pub(crate) fn kept_conflict_name(_path: &[u8], id: FileId) -> Vec<u8> {
+    // FileId only, at the root, so every node picks the same name even
+    // when the path it knows differs (issue #146, option B).
     let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
-    if path.ends_with(&suffix) {
-        path.to_vec()
-    } else {
-        crate::repl::conflict::fileid_conflict_name(path, id)
-    }
+    suffix[1..].to_vec()
 }
 
 /// Whether a file this node deleted comes back for kept content.
