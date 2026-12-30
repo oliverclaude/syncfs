@@ -1537,8 +1537,10 @@ impl Repl {
                 }
             }
         }
-        self.record_version(id, &path, version, lineage);
+        // Invalidate the kernel page cache before recording the new version so
+        // wait_invalidated() sees this invalidation once local_version matches (#126).
         self.invalidate(&path);
+        self.record_version(id, &path, version, lineage);
         Ok(true)
     }
 
