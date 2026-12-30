@@ -616,6 +616,99 @@ impl Repl {
         result
     }
 
+    /// Connected peers that can hold file contents.
+    fn content_peers_connected(&self) -> Vec<NodeId> {
+        let snap = self.net.snapshot();
+        let mut out = Vec::new();
+        for p in &snap.peers {
+            if p.id == self.me || p.is_self || self.net.session_of(p.id) == 0 {
+                continue;
+            }
+            if p.role.is_none_or(|r| r.data) {
+                out.push(p.id);
+            }
+        }
+        for &p in &self.peers {
+            if p != self.me && !out.contains(&p) && self.net.session_of(p) != 0 {
+                let nondata = snap
+                    .peers
+                    .iter()
+                    .any(|x| x.id == p && x.role.is_some_and(|r| !r.data));
+                if !nondata {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a deleted file can no longer be fetched: its origin
+    /// confirms the deletion and every connected node definitively lacks
+    /// it (issue #131). Any timeout, disconnect or live copy: retry.
+    fn deleted_content_gone(&self, r: &Restore<'_>, before: &Option<FileRec>) -> bool {
+        let Some(local) = before.as_ref() else {
+            return false;
+        };
+        if local.removed_at.is_none() || !local.paths.is_empty() || !self.preserve_enabled() {
+            return false;
+        }
+        let local_deletion = self.state().index.deletion(&r.id);
+        let Some(local_deletion) = local_deletion else {
+            return false;
+        };
+        let origin = r.sources[1];
+        let deleter = local_deletion.version.map(|v| v.node);
+        let mut peers = self.content_peers_connected();
+        let connected: Vec<(NodeId, u64)> =
+            peers.iter().map(|&p| (p, self.net.session_of(p))).collect();
+
+        // The source of the content must be reachable.
+        for source in [origin, r.sources[2]] {
+            if source != self.me && self.net.session_of(source) == 0 {
+                return false;
+            }
+        }
+        for source in r.sources {
+            if source != self.me && self.net.session_of(source) != 0 && !peers.contains(&source) {
+                peers.push(source);
+            }
+        }
+
+        let covers = |v: Option<Version>| match (v, r.version) {
+            (Some(d), Some(c)) => d >= c,
+            _ => true,
+        };
+        let mut confirmed =
+            (origin == self.me || deleter == Some(self.me)) && covers(local_deletion.version);
+        for &peer in &peers {
+            match self.remote_hashes(peer, r.id) {
+                Ok(remote) if remote.removed => {
+                    if (peer == origin || Some(peer) == deleter) && covers(remote.version) {
+                        confirmed = true;
+                    }
+                }
+                Ok(_) => return false,
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|x| x.is::<crate::repl::net::Absent>()) => {}
+                Err(_) => return false,
+            }
+        }
+        if !confirmed {
+            return false;
+        }
+        if connected
+            .iter()
+            .any(|&(p, session)| self.net.session_of(p) != session)
+        {
+            return false;
+        }
+        // A node that connected meanwhile has not been asked.
+        self.content_peers_connected()
+            .iter()
+            .all(|p| peers.contains(p))
+    }
+
     fn restore_kept_inner(&self, r: &Restore<'_>) -> Applied {
         let id = r.id;
         let target = r.target;
@@ -655,6 +748,8 @@ impl Repl {
 
         // A peer removed the file, and its deleter had seen this content.
         let mut covered: Option<Deletion> = None;
+        let mut fetch_failed = false;
+        let mut transient = false;
         let filled: Result<(), ApplyError> = (|| {
             match (r.kind, r.content) {
                 (NodeKind::File, PreservedContent::Inline(bytes)) => {
@@ -689,7 +784,16 @@ impl Repl {
                                 ));
                             }
                             Err(e) => {
-                                if crate::repl::fresh::is_removed(&e) {
+                                let removed = crate::repl::fresh::is_removed(&e);
+                                let absent = e
+                                    .get_ref()
+                                    .is_some_and(|x| x.is::<crate::repl::net::Absent>());
+                                let older_removal = e.kind() == io::ErrorKind::NotFound
+                                    && e.to_string().ends_with("removed at an older version");
+                                if !(removed || absent || older_removal) {
+                                    transient = true;
+                                }
+                                if removed {
                                     if let Some(d) = self.state().index.deletion(&id) {
                                         if !restores(&d, r.version, None) {
                                             covered = Some(d);
@@ -713,6 +817,7 @@ impl Repl {
                                 .map_err(ApplyError::Retry)?;
                         }
                     }
+                    fetch_failed = true;
                     return Err(ApplyError::Retry(last));
                 }
                 _ => {}
@@ -733,8 +838,8 @@ impl Repl {
         if let Err(e) = filled {
             let _ = self.backing.remove(target, r.kind == NodeKind::Dir);
             let mut st = self.state();
-            st.index.put_snapshot(id, target, before);
-            if let Some(d) = covered {
+            st.index.put_snapshot(id, target, before.clone());
+            if let Some(d) = covered.filter(|_| !transient) {
                 // No connected node has the content, and a later deletion
                 // saw it: leave the file deleted instead of retrying forever.
                 let local = st.index.deletion(&id);
@@ -760,6 +865,17 @@ impl Repl {
             }
             drop(st);
             self.invalidate_entry(target);
+            if fetch_failed
+                && !transient
+                && self.deleted_content_gone(r, &before)
+                && self.state().index.deletion(&id).is_some()
+            {
+                log::warn!(
+                    "replication: {id} stays deleted: its content {:?} is gone at every connected node",
+                    r.version
+                );
+                return Ok(false);
+            }
             return Err(e);
         }
         Ok(true)

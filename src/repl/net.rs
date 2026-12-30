@@ -729,7 +729,7 @@ impl Repl {
                     if let Some(why) = why {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
-                            format!("node {peer} {why} {file}"),
+                            Absent(format!("node {peer} {why} {file}")),
                         ));
                     }
                     out.version = version;
@@ -826,6 +826,17 @@ pub(crate) struct RemoteFile {
     /// The file was removed at `version` there.
     pub removed: bool,
 }
+
+/// A peer answered that it has no record of the file.
+#[derive(Debug)]
+pub(crate) struct Absent(pub(crate) String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Absent {}
 
 pub(crate) struct Pulled {
     pub found: bool,
