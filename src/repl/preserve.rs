@@ -26,27 +26,22 @@ pub(crate) fn kept_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
 }
 
 /// Whether a file this node deleted comes back for kept content.
+/// Versioned content: by the deletion's content history only. Journal
+/// stamps decide only where the content or the deletion has no version.
 pub(crate) fn restores(
     d: &Deletion,
     version: Option<Version>,
     changed: Option<(NodeId, u64)>,
 ) -> bool {
-    if let Some(v) = version.filter(|v| v.seq > 0) {
-        match d.version {
-            Some(del) => {
-                if v > del {
-                    return true;
-                }
-                let included = v == del
-                    || d.lineage.contains(&v)
-                    // Older than everything a full lineage remembers.
-                    || (d.lineage.len() >= LINEAGE && d.lineage.first().is_some_and(|f| v < *f));
-                if !included {
-                    return true;
-                }
-            }
-            None => return true,
+    if let (Some(v), Some(del)) = (version.filter(|v| v.seq > 0), d.version) {
+        if v > del {
+            return true;
         }
+        let included = v == del
+            || d.lineage.contains(&v)
+            // Older than everything a full lineage remembers.
+            || (d.lineage.len() >= LINEAGE && d.lineage.first().is_some_and(|f| v < *f));
+        return !included;
     }
     if let (Some((o, q)), Some(seen)) = (changed, d.seen.as_ref()) {
         if seen.iter().find(|(n, _)| *n == o).map_or(0, |(_, s)| *s) < q {
@@ -54,6 +49,38 @@ pub(crate) fn restores(
         }
     }
     false
+}
+
+fn deletion_closure(
+    d: &Deletion,
+    history: &[(Version, Vec<Version>)],
+) -> std::collections::BTreeSet<Version> {
+    let mut seen: std::collections::BTreeSet<Version> = d.lineage.iter().copied().collect();
+    let Some(del) = d.version else {
+        return seen;
+    };
+    seen.insert(del);
+    loop {
+        let before = seen.len();
+        for (v, ancestors) in history {
+            if seen.contains(v) {
+                for a in ancestors {
+                    if *a < del {
+                        seen.insert(*a);
+                    }
+                }
+            }
+        }
+        if seen.len() == before {
+            break;
+        }
+    }
+    seen.remove(&del);
+    seen
+}
+
+fn descends_over(d: &Deletion, v: Version, history: &[(Version, Vec<Version>)]) -> bool {
+    deletion_closure(d, history).contains(&v)
 }
 
 pub(crate) struct Removing {
@@ -64,6 +91,140 @@ pub(crate) struct Removing {
 }
 
 impl Repl {
+    /// Versions and the versions each of them descends from, as recorded
+    /// here or still queued.
+    pub(crate) fn local_history(&self, id: FileId) -> Vec<(Version, Vec<Version>)> {
+        fn add(out: &mut Vec<(Version, Vec<Version>)>, id: FileId, e: &Entry) {
+            match e {
+                Entry::Data {
+                    id: fid,
+                    version,
+                    lineage,
+                    ..
+                }
+                | Entry::Attr {
+                    id: fid,
+                    version,
+                    lineage,
+                    ..
+                } if *fid == id => out.push((*version, lineage.clone())),
+                Entry::Preserve(k) if k.id == id => {
+                    if let Some(v) = k.version {
+                        out.push((v, k.lineage.clone()));
+                    }
+                }
+                Entry::Remove {
+                    id: Some(fid),
+                    version: Some(v),
+                    lineage,
+                    ..
+                } if *fid == id => out.push((*v, lineage.clone())),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        {
+            let st = self.state();
+            if let Some(rec) = st.index.rec(&id) {
+                if let Some(v) = rec.version {
+                    out.push((v, rec.lineage.clone()));
+                }
+            } else if let Some(rec) = st.index.snapshot(&id) {
+                // A tombstone's own lineage may hold a local version the
+                // deleter had not seen; only its deletion record says what
+                // the deleter knew.
+                if let Some(d) = rec.deletion {
+                    if let Some(v) = d.version {
+                        out.push((v, d.lineage));
+                    }
+                }
+            }
+            for (_, r) in st.journal.entries() {
+                add(&mut out, id, &r.entry);
+            }
+            for e in st.relay.all_entries() {
+                add(&mut out, id, e);
+            }
+        }
+        {
+            let inbox = crate::repl::core::lock(&self.inbox);
+            for ib in inbox.values() {
+                for q in ib.queue.values() {
+                    add(&mut out, id, &q.entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the deletion saw version, or the content is to come back.
+    /// When the deletion's lineage is incomplete, look for the missing
+    /// ancestry in local and queued entries, then at peers.
+    pub(crate) fn should_restore(
+        &self,
+        id: FileId,
+        d: &Deletion,
+        version: Option<Version>,
+        changed: Option<(NodeId, u64)>,
+    ) -> bool {
+        if !restores(d, version, changed) {
+            return false;
+        }
+        let (Some(v), Some(del)) = (version.filter(|v| v.seq > 0), d.version) else {
+            return true;
+        };
+        if v > del {
+            return true;
+        }
+        let mut history = self.local_history(id);
+        if descends_over(d, v, &history) {
+            return false;
+        }
+        let mut peers = self.data_peers_up();
+        for &peer in &self.peers {
+            if peer != self.me && !peers.contains(&peer) && self.net.session_of(peer) != 0 {
+                peers.push(peer);
+            }
+        }
+        for peer in peers {
+            match self.remote_hashes(peer, id) {
+                Ok(remote) => {
+                    if let Some(rv) = remote.version {
+                        history.push((rv, remote.lineage));
+                    }
+                    if descends_over(d, v, &history) {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("replication: history of {id} from node {peer}: {e}");
+                }
+            }
+        }
+        true
+    }
+
+    /// Completes a deletion whose deleter knew only the newest version,
+    /// without asking peers.
+    pub(crate) fn complete_deletion(&self, id: FileId, d: &Deletion) -> Deletion {
+        let history = self.local_history(id);
+        let mut out = d.clone();
+        let mut seen = deletion_closure(d, &history);
+        if let Some(del) = d.version {
+            seen.retain(|v| *v < del);
+        }
+        let mut lineage: Vec<Version> = seen.into_iter().collect();
+        lineage.sort();
+        if lineage.len() > LINEAGE {
+            // Keep the newest ones, as a recorded lineage does.
+            lineage.drain(..lineage.len() - LINEAGE);
+        }
+        if lineage.len() >= out.lineage.len() {
+            out.lineage = lineage;
+        }
+        out
+    }
+
     /// For a move that overwrites nothing where it was made.
     pub(crate) fn replaced_nothing(&self) -> Option<crate::net::wire::Replaced> {
         self.preserve_enabled()
@@ -216,6 +377,90 @@ impl Repl {
         Ok(name)
     }
 
+    /// Keeps a live file across a deletion under the same FileId, at the
+    /// conflict name every node derives from the deleted path. The caller
+    /// holds id. Returns whether the file is now marked.
+    pub(crate) fn keep_across_delete(
+        &self,
+        id: FileId,
+        deleted_path: &[u8],
+        d: Deletion,
+    ) -> io::Result<()> {
+        let target = kept_conflict_name(deleted_path, id);
+        let source = {
+            let st = self.state();
+            let Some(rec) = st.index.rec(&id) else {
+                return Ok(());
+            };
+            if rec.paths.contains(&target) {
+                target.clone()
+            } else if rec.paths.iter().any(|p| p.as_slice() == deleted_path) {
+                deleted_path.to_vec()
+            } else {
+                rec.paths[0].clone()
+            }
+        };
+        if source != target {
+            // Already at another conflict name of its own: stay there if
+            // it was kept across an earlier deletion.
+            let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
+            let already = source.ends_with(&suffix) && self.state().index.kept_after(&id).is_some();
+            if !already {
+                {
+                    let st = self.state();
+                    if st.index.get(&target).is_some_and(|k| k != id)
+                        || self.backing.exists(&target)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "{} is taken; cannot keep the deleted file there",
+                                String::from_utf8_lossy(&target)
+                            ),
+                        ));
+                    }
+                }
+                match self.backing.stat(&source) {
+                    Ok(moved) => {
+                        self.backing
+                            .rename(&source, &target, libc::RENAME_NOREPLACE)?;
+                        self.invalidate_entry(&source);
+                        self.invalidate_entry(&target);
+                        self.note_moved(&source, Some(&moved));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let mut st = self.state();
+                // Add the new name first, so the record survives.
+                st.index.insert(&target, id);
+                if st.index.get(&source) == Some(id) {
+                    st.index.remove_path(&source);
+                }
+                self.cv.notify_all();
+            }
+        }
+        self.state().index.mark_kept_after(id, d);
+        Ok(())
+    }
+
+    pub(crate) fn keep_or_mark(
+        &self,
+        id: FileId,
+        deleted_path: &[u8],
+        d: Deletion,
+    ) -> io::Result<()> {
+        match self.keep_across_delete(id, deleted_path, d.clone()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Keep the content rather than lose it.
+                log::warn!("replication: {e}");
+                self.state().index.mark_kept_after(id, d);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     /// Journals a Preserve for the local file id, unless the same one is
     /// still in the journal.
     pub(crate) fn announce_preserved(&self, id: FileId) {
@@ -319,8 +564,70 @@ impl Repl {
             }
             st.index.deletion(id)
         };
+        if *kind == NodeKind::Dir {
+            let suffix = crate::repl::conflict::fileid_conflict_name(b"", *id);
+            // A directory deliberately kept aside by a create or rename
+            // conflict is announced under its own conflict name.
+            if !path.ends_with(&suffix) {
+                let existing = self
+                    .backing
+                    .stat(path)
+                    .ok()
+                    .map(|s| crate::repl::backing::kind_of(&s));
+                match existing {
+                    Some(NodeKind::Dir) => {
+                        let leftover = kept_conflict_name(path, *id);
+                        drop(_g);
+                        self.clean_empty_conflict_dir(&leftover, *id, path);
+                        return Ok(false);
+                    }
+                    Some(_) => {
+                        log::warn!(
+                            "replication: cannot restore directory {} from node {origin}: another kind of file has that path",
+                            String::from_utf8_lossy(path)
+                        );
+                        return Ok(false);
+                    }
+                    None => {
+                        if let Some(d) = &deleted {
+                            if !self.should_restore(*id, d, *version, *changed) {
+                                return Ok(false);
+                            }
+                        }
+                        if self.state().index.get(path).is_some_and(|k| k != *id) {
+                            log::warn!(
+                                "replication: cannot restore directory {} from node {origin}: another file is indexed there",
+                                String::from_utf8_lossy(path)
+                            );
+                            return Ok(false);
+                        }
+                        let restored = self.restore_kept(&Restore {
+                            id: *id,
+                            target: path,
+                            version: *version,
+                            lineage,
+                            changed: *changed,
+                            kind: *kind,
+                            attrs: *attrs,
+                            rdev: *rdev,
+                            xattrs,
+                            content,
+                            sources: [via, origin, origin],
+                        });
+                        if matches!(restored, Ok(true)) {
+                            let mut st = self.state();
+                            if st.removed_dirs.remove(path).is_some() {
+                                st.removed_dirs_changed = true;
+                            }
+                        }
+                        return restored;
+                    }
+                }
+            }
+        }
+
         let target = if let Some(d) = deleted {
-            if !restores(&d, *version, *changed) {
+            if !self.should_restore(*id, &d, *version, *changed) {
                 log::info!(
                     "replication: {id} kept by node {origin} was deleted here after its writer had seen that content; it stays deleted"
                 );
@@ -359,6 +666,112 @@ impl Repl {
 
     /// Creates a restored file at r.target. The caller holds r.id.
     fn restore_kept(&self, r: &Restore<'_>) -> Applied {
+        let deleted = if r.kind != NodeKind::Dir {
+            self.state().index.deletion(&r.id)
+        } else {
+            None
+        };
+        let result = self.restore_kept_inner(r);
+        if let (Ok(true), Some(d)) = (&result, deleted) {
+            self.state().index.mark_kept_after(r.id, d);
+        }
+        result
+    }
+
+    /// Connected peers that can hold file contents.
+    fn content_peers_connected(&self) -> Vec<NodeId> {
+        let snap = self.net.snapshot();
+        let mut out = Vec::new();
+        for p in &snap.peers {
+            if p.id == self.me || p.is_self || self.net.session_of(p.id) == 0 {
+                continue;
+            }
+            if p.role.is_none_or(|r| r.data) {
+                out.push(p.id);
+            }
+        }
+        for &p in &self.peers {
+            if p != self.me && !out.contains(&p) && self.net.session_of(p) != 0 {
+                let nondata = snap
+                    .peers
+                    .iter()
+                    .any(|x| x.id == p && x.role.is_some_and(|r| !r.data));
+                if !nondata {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a deleted file can no longer be fetched: its origin
+    /// confirms the deletion and every connected node definitively lacks
+    /// it (issue #131). Any timeout, disconnect or live copy: retry.
+    fn deleted_content_gone(&self, r: &Restore<'_>, before: &Option<FileRec>) -> bool {
+        let Some(local) = before.as_ref() else {
+            return false;
+        };
+        if local.removed_at.is_none() || !local.paths.is_empty() || !self.preserve_enabled() {
+            return false;
+        }
+        let local_deletion = self.state().index.deletion(&r.id);
+        let Some(local_deletion) = local_deletion else {
+            return false;
+        };
+        let origin = r.sources[1];
+        let deleter = local_deletion.version.map(|v| v.node);
+        let mut peers = self.content_peers_connected();
+        let connected: Vec<(NodeId, u64)> =
+            peers.iter().map(|&p| (p, self.net.session_of(p))).collect();
+
+        // The source of the content must be reachable.
+        for source in [origin, r.sources[2]] {
+            if source != self.me && self.net.session_of(source) == 0 {
+                return false;
+            }
+        }
+        for source in r.sources {
+            if source != self.me && self.net.session_of(source) != 0 && !peers.contains(&source) {
+                peers.push(source);
+            }
+        }
+
+        let covers = |v: Option<Version>| match (v, r.version) {
+            (Some(d), Some(c)) => d >= c,
+            _ => true,
+        };
+        let mut confirmed =
+            (origin == self.me || deleter == Some(self.me)) && covers(local_deletion.version);
+        for &peer in &peers {
+            match self.remote_hashes(peer, r.id) {
+                Ok(remote) if remote.removed => {
+                    if (peer == origin || Some(peer) == deleter) && covers(remote.version) {
+                        confirmed = true;
+                    }
+                }
+                Ok(_) => return false,
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|x| x.is::<crate::repl::net::Absent>()) => {}
+                Err(_) => return false,
+            }
+        }
+        if !confirmed {
+            return false;
+        }
+        if connected
+            .iter()
+            .any(|&(p, session)| self.net.session_of(p) != session)
+        {
+            return false;
+        }
+        // A node that connected meanwhile has not been asked.
+        self.content_peers_connected()
+            .iter()
+            .all(|p| peers.contains(p))
+    }
+
+    fn restore_kept_inner(&self, r: &Restore<'_>) -> Applied {
         let id = r.id;
         let target = r.target;
         let before: Option<FileRec> = {
@@ -397,6 +810,8 @@ impl Repl {
 
         // A peer removed the file, and its deleter had seen this content.
         let mut covered: Option<Deletion> = None;
+        let mut fetch_failed = false;
+        let mut transient = false;
         let filled: Result<(), ApplyError> = (|| {
             match (r.kind, r.content) {
                 (NodeKind::File, PreservedContent::Inline(bytes)) => {
@@ -431,7 +846,16 @@ impl Repl {
                                 ));
                             }
                             Err(e) => {
-                                if crate::repl::fresh::is_removed(&e) {
+                                let removed = crate::repl::fresh::is_removed(&e);
+                                let absent = e
+                                    .get_ref()
+                                    .is_some_and(|x| x.is::<crate::repl::net::Absent>());
+                                let older_removal = e.kind() == io::ErrorKind::NotFound
+                                    && e.to_string().ends_with("removed at an older version");
+                                if !(removed || absent || older_removal) {
+                                    transient = true;
+                                }
+                                if removed {
                                     if let Some(d) = self.state().index.deletion(&id) {
                                         if !restores(&d, r.version, None) {
                                             covered = Some(d);
@@ -455,6 +879,7 @@ impl Repl {
                                 .map_err(ApplyError::Retry)?;
                         }
                     }
+                    fetch_failed = true;
                     return Err(ApplyError::Retry(last));
                 }
                 _ => {}
@@ -475,8 +900,8 @@ impl Repl {
         if let Err(e) = filled {
             let _ = self.backing.remove(target, r.kind == NodeKind::Dir);
             let mut st = self.state();
-            st.index.put_snapshot(id, target, before);
-            if let Some(d) = covered {
+            st.index.put_snapshot(id, target, before.clone());
+            if let Some(d) = covered.filter(|_| !transient) {
                 // No connected node has the content, and a later deletion
                 // saw it: leave the file deleted instead of retrying forever.
                 let local = st.index.deletion(&id);
@@ -502,6 +927,17 @@ impl Repl {
             }
             drop(st);
             self.invalidate_entry(target);
+            if fetch_failed
+                && !transient
+                && self.deleted_content_gone(r, &before)
+                && self.state().index.deletion(&id).is_some()
+            {
+                log::warn!(
+                    "replication: {id} stays deleted: its content {:?} is gone at every connected node",
+                    r.version
+                );
+                return Ok(false);
+            }
             return Err(e);
         }
         Ok(true)
@@ -548,7 +984,7 @@ impl Repl {
         }
         let d = self.state().index.deletion(&id)?;
         let current = DEPS_ENTRY.with(|d| d.get());
-        if !restores(&d, Some(version), current) {
+        if !self.should_restore(id, &d, Some(version), current) {
             if origin != self.me {
                 self.discard(origin, id, version);
             }

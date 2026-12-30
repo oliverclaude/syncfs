@@ -160,6 +160,10 @@ impl RelayLog {
             .collect()
     }
 
+    pub fn all_entries(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.entries.values().map(|r| &r.entry)
+    }
+
     pub fn contains(&self, origin: NodeId, seq: u64) -> bool {
         self.entries.contains_key(&(origin, seq))
     }

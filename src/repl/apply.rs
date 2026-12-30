@@ -367,6 +367,30 @@ impl Repl {
         Ok(true)
     }
 
+    /// Protocol 9: a versioned removal of a versioned file is decided by
+    /// content history. A path that holds another file keeps the previous
+    /// behaviour (issue #141 is separate).
+    fn content_decides_remove(
+        &self,
+        id: Option<FileId>,
+        path: &[u8],
+        dir: bool,
+        version: Option<Version>,
+        last_link: bool,
+    ) -> bool {
+        let Some(id) = id else { return false };
+        if dir || version.is_none_or(|v| v.seq == 0) {
+            return false;
+        }
+        let st = self.state();
+        if st.index.get(path).is_some_and(|k| k != id) {
+            return false;
+        }
+        st.index.rec(&id).is_some_and(|r| {
+            r.version.is_some_and(|v| v.seq > 0) && (last_link || r.paths.len() <= 1)
+        })
+    }
+
     /// Whether the file at `path` here had a change `origin`'s entry
     /// being applied was made without (see [`Repl::unseen`]).
     fn late_at(&self, origin: NodeId, path: &[u8]) -> bool {
@@ -742,7 +766,17 @@ impl Repl {
                 }
                 Ok(false)
             }
-            Entry::Remove { path, .. } if self.late_at(origin, path) => {
+            Entry::Remove {
+                id,
+                path,
+                dir,
+                version,
+                lineage,
+                last_link,
+            } if !(self.preserve_enabled()
+                && self.content_decides_remove(*id, path, *dir, *version, *last_link))
+                && self.late_at(origin, path) =>
+            {
                 // Issue #54: the file here was changed after what the
                 // remover saw (a handoff gap): the newer change stays.
                 log::warn!(
@@ -752,7 +786,35 @@ impl Repl {
                 );
                 let kept = self.state().index.get(path);
                 if let Some(kept) = kept {
-                    self.announce_preserved(kept);
+                    let mismatch = id.is_some_and(|named| named != kept);
+                    let is_dir = self.backing.stat(path).is_ok_and(|s| {
+                        super::backing::kind_of(&s) == crate::net::wire::NodeKind::Dir
+                    });
+                    let links = self.state().index.rec(&kept).map_or(0, |r| r.paths.len());
+                    if self.preserve_enabled()
+                        && !*dir
+                        && !is_dir
+                        && !mismatch
+                        && (*last_link || links <= 1)
+                    {
+                        let _g = self.hold(kept);
+                        let d = super::files::Deletion {
+                            version: *version,
+                            lineage: lineage.clone(),
+                            seen: DEPS.with(|d| d.borrow().clone()),
+                        };
+                        let previously = self.state().index.kept_after(&kept);
+                        self.keep_or_mark(kept, path, d.clone())
+                            .map_err(ApplyError::Retry)?;
+                        drop(_g);
+                        if previously.is_none()
+                            || previously.as_ref().map(|p| p.version) != Some(d.version)
+                        {
+                            self.announce_preserved(kept);
+                        }
+                    } else {
+                        self.announce_preserved(kept);
+                    }
                 }
                 Ok(false)
             }
@@ -762,9 +824,50 @@ impl Repl {
                 dir: false,
                 version: Some(version),
                 lineage,
-                ..
+                last_link,
             } => {
                 let _g = self.hold(*id);
+                if self.preserve_enabled()
+                    && self.content_decides_remove(
+                        Some(*id),
+                        path,
+                        false,
+                        Some(*version),
+                        *last_link,
+                    )
+                {
+                    let (lv, stamp) = {
+                        let st = self.state();
+                        let rec = st.index.rec(id).expect("content rule has a live file");
+                        (rec.version, rec.stamp)
+                    };
+                    let d = super::files::Deletion {
+                        version: Some(*version),
+                        lineage: lineage.clone(),
+                        seen: DEPS.with(|d| d.borrow().clone()),
+                    };
+                    if self.should_restore(*id, &d, lv, stamp) {
+                        log::warn!(
+                            "replication: remove of {} from node {origin} was made without the change here; keeping the file",
+                            String::from_utf8_lossy(path)
+                        );
+                        let previously = self.state().index.kept_after(id);
+                        match self.keep_across_delete(*id, path, d.clone()) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                // Keep the content rather than lose it.
+                                log::warn!("replication: {e}");
+                                self.state().index.mark_kept_after(*id, d.clone());
+                            }
+                            Err(e) => return Err(ApplyError::Retry(e)),
+                        }
+                        drop(_g);
+                        if previously.as_ref().map(|p| p.version) != Some(d.version) {
+                            self.announce_preserved(*id);
+                        }
+                        return Ok(false);
+                    }
+                }
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
                     // Written again here since (or removed already).
                     drop(_g);
@@ -773,12 +876,21 @@ impl Repl {
                     }
                     return Ok(false);
                 }
+                let decided_by_content = self.preserve_enabled()
+                    && self.content_decides_remove(
+                        Some(*id),
+                        path,
+                        false,
+                        Some(*version),
+                        *last_link,
+                    );
                 let here = self.state().index.get(path);
                 match here {
                     Some(k) if k != *id => {}
                     _ => self.bind(*id, path),
                 }
-                self.remove_local(*id, *version, lineage).map_err(skip)?;
+                self.remove_applied(*id, *version, lineage, decided_by_content)
+                    .map_err(skip)?;
                 Ok(true)
             }
             Entry::Remove {
@@ -2425,7 +2537,7 @@ mod tests {
             path: b"f".to_vec(),
             dir: false,
             version: Some(ver(3)),
-            lineage: Vec::new(),
+            lineage: vec![ver(2)],
             last_link: true,
         };
         assert!(
@@ -3842,14 +3954,33 @@ mod tests {
         );
         assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
 
-        // The deleter's journal dependencies lack the kept file's last
-        // change, although its version is not older.
+        // The deletion saw this content version. A newer journal stamp
+        // alone does not bring versioned content back (issue #137).
         let h = start43(9);
         ok43(
             h.repl
                 .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
         );
         ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)),
+            None,
+            "{:?}",
+            names_in(h.backing.path())
+        );
+
+        // For a versionless file the journal stamps still decide.
+        let h = start43(9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
+        );
+        let mut e = preserve43(3);
+        if let Entry::Preserve(k) = &mut e {
+            k.version = None;
+            k.lineage.clear();
+        }
+        ok43(h.repl.apply(2, 2, &e));
         assert_eq!(
             read(&h, &conflict(b"f", X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
@@ -3862,7 +3993,10 @@ mod tests {
         put(&h, b"f", X43, Some(ver(2)), b"changed here");
         h.repl.state().index.set_stamp(X43, 1, 9);
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
-        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
         let p = preserved43(&h);
         assert_eq!(p.len(), 1, "{p:?}");
 
@@ -4071,5 +4205,265 @@ mod tests {
             drop(st);
             assert!(preserved43(&h).is_empty());
         }
+    }
+    // ---- Preserve follow-ups ----
+
+    fn followup_deliver(from: &Harness, origin: u16, to: &Harness) {
+        for e in journals43(from) {
+            let r = to.repl.apply(origin, origin, &e);
+            assert!(
+                !matches!(r, Err(ApplyError::Retry(_))),
+                "delivering {e:?}: {}",
+                show(&r)
+            );
+        }
+    }
+
+    /// Issue #134: a directory kept through a late rmdir must not leave an
+    /// empty conflict directory on a node that made its own directory.
+    #[test]
+    fn p134_kept_directory_leaves_no_empty_conflict_directory() {
+        let keeper = start43(9);
+        let child = Y43;
+        let dir = |id: FileId, path: &[u8], kind: NodeKind| Entry::Create {
+            id,
+            path: path.to_vec(),
+            kind,
+            attrs: Attrs {
+                mode: 0o755,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            target: Vec::new(),
+        };
+        std::fs::create_dir(keeper.backing.path().join("c")).unwrap();
+        keeper.repl.state().index.insert(b"c", X43);
+        put(&keeper, b"c/child", child, Some(ver(1)), b"child");
+        keeper.repl.state().index.set_stamp(child, 1, 9);
+        ok43(keeper.repl.apply_with_deps(
+            3,
+            3,
+            &[],
+            &Entry::Remove {
+                id: Some(X43),
+                path: b"c".to_vec(),
+                dir: true,
+                version: None,
+                lineage: Vec::new(),
+                last_link: true,
+            },
+        ));
+        assert!(keeper.backing.path().join("c/child").exists());
+
+        let receiver = start43(9);
+        ok43(receiver.repl.apply(3, 3, &dir(Z43, b"c", NodeKind::Dir)));
+        followup_deliver(&keeper, 2, &receiver);
+        place(&receiver);
+        assert_eq!(
+            names_in(receiver.backing.path()),
+            vec!["c".to_string()],
+            "issue #134: preserving a directory left an empty conflict directory"
+        );
+        assert_eq!(receiver.repl.state().index.get(b"c"), Some(Z43));
+    }
+
+    /// Issue #135: after announcing a kept file, the keeper learns of the
+    /// removal and saves the contents as a separate conflict copy. Every
+    /// node must end with the same files.
+    #[test]
+    fn p135_restored_file_follows_the_keeper_to_its_conflict_copy() {
+        let keeper = start43(9);
+        put(&keeper, b"f", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        let other = start43(9);
+        put(&other, b"f", X43, Some(ver(1)), b"old");
+
+        let remove = remove43(X43, 3, &[1]);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        ok43(other.repl.apply_with_deps(3, 3, &[], &remove));
+        let announced = preserved43(&keeper);
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        ok43(other.repl.apply(2, 2, &announced[0]));
+        place(&keeper);
+        place(&other);
+
+        // The keeper's freshness check learns that the file was removed.
+        let delivered = journal_len(&keeper);
+        keeper.repl.remove_local(X43, ver(3), &[ver(1)]).unwrap();
+        for e in journals43(&keeper).into_iter().skip(delivered) {
+            match &e {
+                // The separate conflict copy reached the other nodes in the
+                // soak. Supply its bytes directly: these nodes are not
+                // connected.
+                Entry::Data {
+                    id, path, version, ..
+                } if *id != X43 => {
+                    let name = String::from_utf8(path.clone()).unwrap();
+                    let bytes = std::fs::read(keeper.backing.path().join(&name)).unwrap();
+                    std::fs::write(other.backing.path().join(&name), bytes).unwrap();
+                    other.repl.state().index.take_version(*id, *version, &[]);
+                }
+                _ => ok43(other.repl.apply(2, 2, &e)),
+            }
+        }
+        place(&keeper);
+        place(&other);
+        assert_eq!(
+            tree43(&other),
+            tree43(&keeper),
+            "issue #135: the restored file remained after the keeper replaced it"
+        );
+        assert!(tree43(&keeper).values().any(|b| b == b"kept"));
+    }
+
+    /// Issue #136: unseen content survives a concurrent unlink, but as a
+    /// conflict copy; the name the user deleted stays free.
+    #[test]
+    fn p136_unseen_content_does_not_return_to_the_unlinked_name() {
+        let keeper = start43(9);
+        put(&keeper, b"f", X43, Some(ver(2)), b"unseen change");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        let deleter = start43(9);
+        put(&deleter, b"f", X43, Some(ver(1)), b"old");
+
+        let remove = remove43(X43, 3, &[1]);
+        ok43(deleter.repl.apply_with_deps(3, 3, &[], &remove));
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        followup_deliver(&keeper, 2, &deleter);
+        place(&keeper);
+        place(&deleter);
+
+        for (who, h) in [("deleter", &deleter), ("keeper", &keeper)] {
+            let names = names_in(h.backing.path());
+            assert!(
+                tree43(h).values().any(|b| b == b"unseen change"),
+                "issue #136: {who} lost the unseen content: {names:?}"
+            );
+        }
+        assert!(
+            !deleter.backing.path().join("f").exists(),
+            "issue #136: the deleted name returned on the deleting node: {:?}",
+            names_in(deleter.backing.path())
+        );
+        assert!(
+            !keeper.backing.path().join("f").exists(),
+            "issue #136: the deleted name remained on the keeping node: {:?}",
+            names_in(keeper.backing.path())
+        );
+    }
+
+    /// Issue #137: both the keeper and the other node have content that the
+    /// deletion includes. Only the keeper's journal stamp is unseen.
+    #[test]
+    fn p137_delete_of_seen_content_applies_on_every_node() {
+        let keeper = start43(9);
+        put(&keeper, b"f", X43, Some(ver(1)), b"seen by deleter");
+        keeper.repl.state().index.set_stamp(X43, 2, 828);
+        let other = start43(9);
+        put(&other, b"f", X43, Some(ver(1)), b"seen by deleter");
+        let learned = start43(9);
+        put(&learned, b"f", X43, Some(ver(1)), b"seen by deleter");
+        learned.repl.remove_local(X43, ver(2), &[ver(1)]).unwrap();
+
+        let remove = remove43(X43, 2, &[1]);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[(2, 798)], &remove));
+        let announced = preserved43(&keeper);
+        // The other node still has the file when the announcement comes,
+        // and only then receives the deletion.
+        for e in &announced {
+            ok43(other.repl.apply(2, 2, e));
+            ok43(learned.repl.apply(2, 2, e));
+        }
+        ok43(other.repl.apply_with_deps(3, 3, &[(2, 798)], &remove));
+        place(&keeper);
+        place(&other);
+        place(&learned);
+
+        assert_eq!(
+            names_in(keeper.backing.path()),
+            names_in(other.backing.path()),
+            "issue #137: only the keeper retained the deleted file"
+        );
+        assert_eq!(tree43(&keeper), tree43(&learned));
+        assert!(
+            names_in(keeper.backing.path()).is_empty(),
+            "issue #137: content the deleter had seen was kept: {:?}",
+            names_in(keeper.backing.path())
+        );
+    }
+    /// Issue #134: only empty leftover conflict directories are removed.
+    #[test]
+    fn p134_only_empty_leftover_conflict_directories_are_removed() {
+        let h = start43(9);
+        let root = h.backing.path();
+        for d in ["c", "keep"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        h.repl.state().index.insert(b"c", Z43);
+        h.repl.state().index.insert(b"keep", FileId([0x44; 16]));
+        let c = conflict(b"c", X43);
+        let keep = conflict(b"keep", Y43);
+        for (p, id) in [(&c, X43), (&keep, Y43)] {
+            h.repl
+                .backing
+                .create(
+                    p,
+                    NodeKind::Dir,
+                    &Attrs {
+                        mode: 0o755,
+                        ..Attrs::default()
+                    },
+                    0,
+                    &[],
+                )
+                .unwrap();
+            h.repl.state().index.insert(p, id);
+        }
+        std::fs::write(
+            root.join(String::from_utf8(keep.clone()).unwrap())
+                .join("child"),
+            b"child",
+        )
+        .unwrap();
+        place(&h);
+        assert!(
+            !root.join(String::from_utf8(c).unwrap()).exists(),
+            "issue #134: empty leftover conflict directory remains"
+        );
+        assert!(root
+            .join(String::from_utf8(keep).unwrap())
+            .join("child")
+            .exists());
+        assert!(root.join("c").is_dir());
+    }
+
+    /// Issue #135: a file kept across one deletion is removed everywhere
+    /// when the keeper learns of a later deletion that saw its content.
+    #[test]
+    fn p135_later_removal_learned_by_freshness_reaches_other_nodes() {
+        let keeper = start43(9);
+        put(&keeper, b"f", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        let other = start43(9);
+        put(&other, b"f", X43, Some(ver(1)), b"old");
+        let remove = remove43(X43, 3, &[1]);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        ok43(other.repl.apply_with_deps(3, 3, &[], &remove));
+        followup_deliver(&keeper, 2, &other);
+
+        let delivered = journal_len(&keeper);
+        keeper
+            .repl
+            .remove_local(X43, ver(5), &[ver(1), ver(2), ver(3), ver(4)])
+            .unwrap();
+        for e in journals43(&keeper).into_iter().skip(delivered) {
+            ok43(other.repl.apply(2, 2, &e));
+        }
+        assert!(names_in(keeper.backing.path()).is_empty());
+        assert!(
+            names_in(other.backing.path()).is_empty(),
+            "issue #135: the later removal did not reach the other node: {:?}",
+            names_in(other.backing.path())
+        );
     }
 }

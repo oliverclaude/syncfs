@@ -594,6 +594,18 @@ impl Repl {
                 st.index.tombstone(&file).is_some(),
             )
         };
+        // A deletion made without fetching the newest version lacks that
+        // version's ancestry. Send what this node knows of it in the same
+        // field (issue #131).
+        let lineage = if self.preserve_enabled() && removed {
+            let d = self.state().index.deletion(&file);
+            match d {
+                Some(d) if d.version == version => self.complete_deletion(file, &d).lineage,
+                _ => lineage,
+            }
+        } else {
+            lineage
+        };
         let creating = {
             let st = self.state();
             self.create_in_flight(&st, file)
@@ -717,7 +729,7 @@ impl Repl {
                     if let Some(why) = why {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
-                            format!("node {peer} {why} {file}"),
+                            Absent(format!("node {peer} {why} {file}")),
                         ));
                     }
                     out.version = version;
@@ -814,6 +826,17 @@ pub(crate) struct RemoteFile {
     /// The file was removed at `version` there.
     pub removed: bool,
 }
+
+/// A peer answered that it has no record of the file.
+#[derive(Debug)]
+pub(crate) struct Absent(pub(crate) String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Absent {}
 
 pub(crate) struct Pulled {
     pub found: bool,

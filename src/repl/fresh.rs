@@ -294,7 +294,12 @@ impl Repl {
         let local = self.local_version(&id);
         if remote.removed {
             if let Some(v) = remote.version.filter(|v| local.is_none_or(|l| *v > l)) {
-                self.remove_local(id, v, &remote.lineage)?;
+                if how == Copy::Missing {
+                    // Fetching a placeholder: the restoring caller decides.
+                    self.remove_local_inner(id, v, &remote.lineage, true)?;
+                } else {
+                    self.remove_local(id, v, &remote.lineage)?;
+                }
                 return Err(io::Error::new(io::ErrorKind::NotFound, Removed));
             }
             return Err(io::Error::new(
@@ -360,15 +365,107 @@ impl Repl {
         Ok(remote.version)
     }
 
-    /// `id` was removed at `version` (by a peer): removes the local copy
-    /// and keeps a tombstone. The caller holds `id`.
+    /// A removal learned by freshness: keeps unseen content as a conflict copy, or removes the file.
     pub(crate) fn remove_local(
         &self,
         id: FileId,
         version: Version,
         lineage: &[Version],
     ) -> io::Result<()> {
-        self.keep_if_diverged(id, version, lineage)?;
+        if self.preserve_enabled() && version.seq > 0 {
+            let local = {
+                let st = self.state();
+                st.index.rec(&id).map(|r| {
+                    (
+                        r.paths.clone(),
+                        r.version,
+                        r.stamp,
+                        r.kept_after.as_deref().cloned(),
+                    )
+                })
+            };
+            if let Some((paths, lv, stamp, kept)) = local {
+                let is_file = paths.iter().any(|p| {
+                    self.backing
+                        .stat(p)
+                        .is_ok_and(|s| super::backing::kind_of(&s) != NodeKind::Dir)
+                });
+                if is_file && lv.is_some_and(|v| v.seq > 0) {
+                    // Already kept across this deletion or a later one.
+                    if kept
+                        .as_ref()
+                        .and_then(|d| d.version)
+                        .is_some_and(|v| version <= v)
+                    {
+                        return Ok(());
+                    }
+                    let d = super::files::Deletion {
+                        version: Some(version),
+                        lineage: lineage.to_vec(),
+                        seen: None,
+                    };
+                    if self.should_restore(id, &d, lv, stamp) {
+                        self.keep_or_mark(id, &paths[0], d)?;
+                        self.announce_preserved(id);
+                        self.flusher.flush_now()?;
+                        return Ok(());
+                    }
+                    let broadcast = kept.is_some();
+                    let completed = if broadcast {
+                        self.complete_deletion(id, &d)
+                    } else {
+                        d
+                    };
+                    self.remove_local_inner(id, version, lineage, false)?;
+                    if broadcast {
+                        // Other nodes restored this file too, under the same FileId (issue #135).
+                        let mut st = self.state();
+                        let seq = self.append(
+                            &mut st,
+                            Entry::Remove {
+                                id: Some(id),
+                                path: paths[0].clone(),
+                                dir: false,
+                                version: Some(version),
+                                lineage: completed.lineage,
+                                last_link: true,
+                            },
+                        );
+                        st.awaiting.insert(seq, (id, version));
+                        st.holders.entry((id, version)).or_default().insert(self.me);
+                        drop(st);
+                        self.flusher.flush_now()?;
+                        self.cv.notify_all();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.remove_local_inner(id, version, lineage, true)
+    }
+
+    /// Applies a removal received as a journal entry, which already
+    /// reaches the other nodes: it is not announced again.
+    pub(crate) fn remove_applied(
+        &self,
+        id: FileId,
+        version: Version,
+        lineage: &[Version],
+        decided_by_content: bool,
+    ) -> io::Result<()> {
+        self.remove_local_inner(id, version, lineage, !decided_by_content)
+    }
+
+    fn remove_local_inner(
+        &self,
+        id: FileId,
+        version: Version,
+        lineage: &[Version],
+        save_diverged: bool,
+    ) -> io::Result<()> {
+        if save_diverged {
+            self.keep_if_diverged(id, version, lineage)?;
+        }
         let paths = self
             .state()
             .index
