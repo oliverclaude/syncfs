@@ -4605,7 +4605,11 @@ mod tests {
             n.shutdown();
         }
 
-        assert!(matches!(applied, Ok(true)), "apply_data failed: {}", show(&applied));
+        assert!(
+            matches!(applied, Ok(true)),
+            "apply_data failed: {}",
+            show(&applied)
+        );
         assert_eq!(
             observed,
             Some(Some(v1)),

@@ -1088,10 +1088,10 @@ mod tests {
     /// `Ok`, leaving FUSE to write locally with no lock and no session.
     #[test]
     fn issue_139_ensure_after_lease_lapse_must_not_succeed_without_session() {
-        use std::os::fd::AsFd;
         use crate::fs::hooks::WriteHooks;
         use crate::fs::inode::Inode;
         use fuser::FileType;
+        use std::os::fd::AsFd;
 
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| crate::net::membership::test_listener())
@@ -1236,11 +1236,11 @@ mod tests {
     /// locker on the surviving quorum gets `known = []` and starts at v1.
     #[test]
     fn issue_142_created_file_version_must_be_known_to_quorum_if_release_is_lost() {
-        use std::os::fd::AsFd;
-        use std::os::unix::ffi::OsStrExt;
         use crate::fs::hooks::WriteHooks;
         use crate::fs::inode::Inode;
         use fuser::FileType;
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
 
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| crate::net::membership::test_listener())
@@ -1363,7 +1363,14 @@ mod tests {
 
         // Node 2 acquires /f3 on the surviving quorum {n2, n3}.
         let acquired = managers[1]
-            .acquire_file(&key, Some(FileCtx { file: id, local: None }), false)
+            .acquire_file(
+                &key,
+                Some(FileCtx {
+                    file: id,
+                    local: None,
+                }),
+                false,
+            )
             .unwrap();
 
         repl.shutdown();

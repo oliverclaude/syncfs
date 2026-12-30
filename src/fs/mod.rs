@@ -369,9 +369,7 @@ impl<H: WriteHooks> SyncFs<H> {
                 || inode_gen_before.is_some_and(|g| self.inodes.moved_gen(ino) != g)
         };
         let moved = match *op {
-            Mutation::Remove { parent, name, .. } => {
-                self.inodes.is_moved_from(parent.ino(), name)
-            }
+            Mutation::Remove { parent, name, .. } => self.inodes.is_moved_from(parent.ino(), name),
             Mutation::Rename {
                 parent,
                 name,

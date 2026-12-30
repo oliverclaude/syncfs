@@ -248,7 +248,10 @@ impl InodeTable {
                 inner.moved_from.clear();
             }
         }
-        let entry = inner.moved_from.entry((d, name.to_os_string())).or_insert(0);
+        let entry = inner
+            .moved_from
+            .entry((d, name.to_os_string()))
+            .or_insert(0);
         *entry = (*entry).max(until);
     }
 
@@ -380,10 +383,7 @@ mod tests {
     /// moved inode passes `take_moved` and opens the file under its new path.
     #[test]
     fn issue_8_moved_mark_survives_concurrent_open_until_entry_invalidated() {
-        let dir = std::env::temp_dir().join(format!(
-            "syncfs-inode-test-8-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("syncfs-inode-test-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("a"), b"x").unwrap();
