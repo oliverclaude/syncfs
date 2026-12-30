@@ -118,7 +118,68 @@ impl Repl {
         pass
     }
 
+    /// Removes an empty leftover directory that an earlier Preserve made
+    /// at a conflict name, when the original path holds a directory.
+    pub(crate) fn clean_empty_conflict_dir(&self, sidecar: &[u8], x: FileId, live: &[u8]) -> bool {
+        if !self.preserve_enabled() {
+            return false;
+        }
+        let Some(_held) = self.try_hold_both(x, None) else {
+            return false;
+        };
+        let mut st = self.state();
+        let Some(rec) = st.index.rec(&x) else {
+            return false;
+        };
+        if rec.paths.len() != 1
+            || rec.paths[0].as_slice() != sidecar
+            || rec.version.is_some_and(|v| v.seq > 0)
+            || st.inflight.is_some()
+            || st.locked_here.contains_key(&x)
+            || st.sessions.contains_key(&x)
+        {
+            // Versioned empty conflict directories keep losing attribute
+            // changes (issue #54).
+            return false;
+        }
+        let mut prefix = sidecar.to_vec();
+        prefix.push(b'/');
+        if st
+            .redirects
+            .values()
+            .any(|(id, p)| *id == x || p.as_slice() == sidecar)
+            || st.index.paths().any(|p| p.starts_with(&prefix))
+        {
+            return false;
+        }
+        let is_dir = |p: &[u8]| {
+            self.backing
+                .stat(p)
+                .is_ok_and(|s| super::backing::kind_of(&s) == NodeKind::Dir)
+        };
+        if !is_dir(sidecar) || !is_dir(live) {
+            return false;
+        }
+        // Removed from the disk only if empty.
+        if self.backing.remove(sidecar, true).is_err() {
+            return false;
+        }
+        st.index.remove_path(sidecar);
+        st.dirty.forget(x);
+        drop(st);
+        self.invalidate_entry(sidecar);
+        self.cv.notify_all();
+        log::info!(
+            "replication: removed empty leftover conflict directory {}",
+            String::from_utf8_lossy(sidecar)
+        );
+        true
+    }
+
     fn place_one(&self, sidecar: &[u8], x: FileId, live: &[u8]) -> Outcome {
+        if self.clean_empty_conflict_dir(sidecar, x, live) {
+            return Outcome::Moved(1);
+        }
         let occupant = self.state().index.get(live);
         if occupant == Some(x) {
             return Outcome::Done;

@@ -564,6 +564,68 @@ impl Repl {
             }
             st.index.deletion(id)
         };
+        if *kind == NodeKind::Dir {
+            let suffix = crate::repl::conflict::fileid_conflict_name(b"", *id);
+            // A directory deliberately kept aside by a create or rename
+            // conflict is announced under its own conflict name.
+            if !path.ends_with(&suffix) {
+                let existing = self
+                    .backing
+                    .stat(path)
+                    .ok()
+                    .map(|s| crate::repl::backing::kind_of(&s));
+                match existing {
+                    Some(NodeKind::Dir) => {
+                        let leftover = kept_conflict_name(path, *id);
+                        drop(_g);
+                        self.clean_empty_conflict_dir(&leftover, *id, path);
+                        return Ok(false);
+                    }
+                    Some(_) => {
+                        log::warn!(
+                            "replication: cannot restore directory {} from node {origin}: another kind of file has that path",
+                            String::from_utf8_lossy(path)
+                        );
+                        return Ok(false);
+                    }
+                    None => {
+                        if let Some(d) = &deleted {
+                            if !self.should_restore(*id, d, *version, *changed) {
+                                return Ok(false);
+                            }
+                        }
+                        if self.state().index.get(path).is_some_and(|k| k != *id) {
+                            log::warn!(
+                                "replication: cannot restore directory {} from node {origin}: another file is indexed there",
+                                String::from_utf8_lossy(path)
+                            );
+                            return Ok(false);
+                        }
+                        let restored = self.restore_kept(&Restore {
+                            id: *id,
+                            target: path,
+                            version: *version,
+                            lineage,
+                            changed: *changed,
+                            kind: *kind,
+                            attrs: *attrs,
+                            rdev: *rdev,
+                            xattrs,
+                            content,
+                            sources: [via, origin, origin],
+                        });
+                        if matches!(restored, Ok(true)) {
+                            let mut st = self.state();
+                            if st.removed_dirs.remove(path).is_some() {
+                                st.removed_dirs_changed = true;
+                            }
+                        }
+                        return restored;
+                    }
+                }
+            }
+        }
+
         let target = if let Some(d) = deleted {
             if !self.should_restore(*id, &d, *version, *changed) {
                 log::info!(
