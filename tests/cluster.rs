@@ -5211,3 +5211,113 @@ fn overwrite_after_create_is_visible_under_lock() {
         "stale read under lock on node 2: saw {got2:?}"
     );
 }
+
+
+/// Issue #140: the soak opens files without O_CLOEXEC. A node restarted
+/// while such a descriptor is open inherits it, so the writer's close does
+/// not release the handle. A later rename then moves the still-held path
+/// lock to the destination. After the application closes and renames, no
+/// write session and no path lock should remain.
+#[test]
+fn p140_restarted_node_does_not_keep_a_closed_writers_lock_after_rename() {
+    require_fuse!();
+    use std::os::fd::AsRawFd;
+    use Kind::Mount;
+    let mut c = Cluster::new(&[Mount, Mount, Mount]);
+    c.converge("start");
+    let m1 = c.node(1).mnt();
+    std::fs::write(m1.join("f0"), b"hello").unwrap();
+    c.converge("created");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(m1.join("f0"))
+        .unwrap();
+    // Same as tests/soak.rs openat: no O_CLOEXEC.
+    let fd = f.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+        0
+    );
+    use std::io::Write;
+    (&f).write_all(b"world").unwrap();
+
+    c.node(3).stop();
+    c.node(3).start();
+    c.converge("node 3 restarted");
+
+    drop(f);
+    std::fs::rename(m1.join("f0"), m1.join("f1")).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+
+    let st = c.node(1).status("replication").unwrap();
+    let sessions = st["open_sessions"].as_u64().unwrap_or(0);
+    assert_eq!(
+        sessions, 0,
+        "issue #140: write session still open after close and rename: {st}"
+    );
+    assert_eq!(st["in_sync"], true, "issue #140: node 1 not in sync: {st}");
+}
+
+
+/// Issue #147 upgrade: a conflict copy listed in the rebuild tree, then
+/// gone on every peer before it is copied, must not stay as a zero-filled
+/// placeholder on the upgraded node.
+#[test]
+fn p147_upgrade_rebuild_does_not_leave_an_unfetched_conflict_copy() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    c.node(2).signal(libc::SIGSTOP);
+    std::fs::write(c.node(1).mnt().join("f"), b"from node 1\n").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    c.node(1).kill();
+    c.node(2).signal(libc::SIGCONT);
+    let m2 = c.node(2).mnt();
+    eventually("write on node 2", || {
+        std::fs::write(m2.join("f"), b"from node 2\n")
+    });
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+
+    let conflicts = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("syncfs-conflict"))
+            .collect()
+    };
+    let before = conflicts(&c.node(1).backing());
+    assert!(!before.is_empty(), "setup did not make a conflict copy");
+
+    c.node(3).stop();
+    c.node(3).kind = Mount;
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_REBUILD_DELAY_MS".into(), "2500".into()));
+    c.node(3).start();
+    // Remove the conflict copies while the upgraded node is still copying.
+    for n in [1u16, 2] {
+        for name in conflicts(&c.node(n).backing()) {
+            let _ = std::fs::remove_file(c.node(n).backing().join(name));
+        }
+    }
+    eventually("rebuild finishes", || {
+        let r = c.node(3).status("replication").unwrap();
+        (r["rebuild"]["active"] == false)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still rebuilding"))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let left = conflicts(&c.node(3).backing());
+    let peers: Vec<_> = [1u16, 2]
+        .into_iter()
+        .map(|n| conflicts(&c.node(n).backing()))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "issue #147: upgraded node kept conflict copy {left:?}; peers {peers:?}"
+    );
+}

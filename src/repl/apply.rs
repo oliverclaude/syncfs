@@ -4616,4 +4616,81 @@ mod tests {
             "issue #126: apply_data recorded v2 before calling invalidate(&path)"
         );
     }
+
+    fn p146_walk(root: &std::path::Path) -> Vec<String> {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let p = e.path();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                if rel == ".syncfs" {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Issue #146. The node that still has the file learns of the deletion
+    /// from a Remove whose path is not the path the file has here, so it
+    /// keeps the file under the conflict name of the Remove path. A node
+    /// that had already deleted the file restores it from a Preserve or
+    /// Data that names the path the keeper had, so it uses that path's
+    /// conflict name.
+    #[test]
+    fn p146_kept_file_gets_one_conflict_name_when_local_path_differs() {
+        use crate::net::wire::PreservedContent;
+        let remove = Entry::Remove {
+            id: Some(X43),
+            path: b"f3".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: vec![ver(1)],
+            last_link: true,
+        };
+
+        let keeper = start43(9);
+        put(&keeper, b"b/f1", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        let keeper_names = p146_walk(keeper.backing.path());
+        eprintln!("keeper {keeper_names:?}");
+
+        let other = start43(9);
+        put(&other, b"f3", X43, Some(ver(1)), b"old");
+        ok43(other.repl.apply_with_deps(3, 3, &[], &remove));
+        eprintln!("other after remove {:?}", p146_walk(other.backing.path()));
+        std::fs::create_dir_all(other.backing.path().join("b")).unwrap();
+        let preserve = Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+            id: X43,
+            path: b"b/f1".to_vec(),
+            version: Some(ver(2)),
+            lineage: vec![ver(1)],
+            changed: Some((1, 9)),
+            kind: NodeKind::File,
+            attrs: Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            xattrs: Vec::new(),
+            content: PreservedContent::Inline(b"kept".to_vec()),
+        }));
+        ok43(other.repl.apply(1, 1, &preserve));
+        let other_names = p146_walk(other.backing.path());
+        eprintln!("other {other_names:?}");
+        let kc: Vec<_> = keeper_names.iter().filter(|n| n.contains("syncfs-conflict")).cloned().collect();
+        let oc: Vec<_> = other_names.iter().filter(|n| n.contains("syncfs-conflict")).cloned().collect();
+        assert_eq!(kc, oc, "issue #146: kept file has different conflict names");
+    }
+
+
 }
