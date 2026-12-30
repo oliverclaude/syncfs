@@ -1878,6 +1878,11 @@ mod tests {
         }
     }
 
+    /// Kept across a deletion: named from the FileId only (#146 B).
+    fn kept_name(id: FileId) -> Vec<u8> {
+        super::preserve::kept_conflict_name(b"", id)
+    }
+
     fn conflict(path: &[u8], id: FileId) -> Vec<u8> {
         super::super::conflict::fileid_conflict_name(path, id)
     }
@@ -3941,7 +3946,7 @@ mod tests {
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(read(&h, b"f").as_deref(), Some(b"other file".as_slice()));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
         assert_eq!(h.repl.state().index.tombstone(&X43), None);
@@ -3952,7 +3957,7 @@ mod tests {
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 4, &[1])));
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
         assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
@@ -3966,7 +3971,7 @@ mod tests {
         );
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)),
+            read(&h, &kept_name(X43)),
             None,
             "{:?}",
             names_in(h.backing.path())
@@ -3985,7 +3990,7 @@ mod tests {
         }
         ok43(h.repl.apply(2, 2, &e));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
     }
@@ -3997,7 +4002,7 @@ mod tests {
         h.repl.state().index.set_stamp(X43, 1, 9);
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"changed here".as_slice())
         );
         let p = preserved43(&h);
@@ -4012,7 +4017,7 @@ mod tests {
         );
         ok43(deleter.repl.apply(1, 1, &p[0]));
         assert_eq!(
-            read(&deleter, &conflict(b"f", X43)).as_deref(),
+            read(&deleter, &kept_name(X43)).as_deref(),
             Some(b"changed here".as_slice())
         );
 
@@ -4161,7 +4166,7 @@ mod tests {
         // Version 4 is not in that deleter's lineage, nor is newer version 7.
         ok43(h.repl.apply(2, 2, &preserve43(4)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 4\n".as_slice())
         );
     }
@@ -4687,10 +4692,16 @@ mod tests {
         ok43(other.repl.apply(1, 1, &preserve));
         let other_names = p146_walk(other.backing.path());
         eprintln!("other {other_names:?}");
-        let kc: Vec<_> = keeper_names.iter().filter(|n| n.contains("syncfs-conflict")).cloned().collect();
-        let oc: Vec<_> = other_names.iter().filter(|n| n.contains("syncfs-conflict")).cloned().collect();
+        let kc: Vec<_> = keeper_names
+            .iter()
+            .filter(|n| n.contains("syncfs-conflict"))
+            .cloned()
+            .collect();
+        let oc: Vec<_> = other_names
+            .iter()
+            .filter(|n| n.contains("syncfs-conflict"))
+            .cloned()
+            .collect();
         assert_eq!(kc, oc, "issue #146: kept file has different conflict names");
     }
-
-
 }

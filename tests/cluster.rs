@@ -4019,7 +4019,11 @@ fn kept(c: &Cluster, n: u16, name: &str) -> Vec<String> {
     let t = contents(&c.nodes[n as usize - 1].backing());
     let mut v: Vec<String> = t
         .iter()
-        .filter(|(k, _)| *k == name || k.starts_with(&format!("{name}.syncfs-conflict-")))
+        .filter(|(k, _)| {
+            *k == name
+                || k.starts_with(&format!("{name}.syncfs-conflict-"))
+                || (k.starts_with("syncfs-conflict-") && !k.contains('/'))
+        })
         .map(|(_, v)| v.clone())
         .collect();
     v.sort();
@@ -5212,7 +5216,6 @@ fn overwrite_after_create_is_visible_under_lock() {
     );
 }
 
-
 /// Issue #140: the soak opens files without O_CLOEXEC. A node restarted
 /// while such a descriptor is open inherits it, so the writer's close does
 /// not release the handle. A later rename then moves the still-held path
@@ -5232,14 +5235,23 @@ fn p140_restarted_node_does_not_keep_a_closed_writers_lock_after_rename() {
         .write(true)
         .open(m1.join("f0"))
         .unwrap();
-    // Same as tests/soak.rs openat: no O_CLOEXEC.
+    // Opened the way tests/soak.rs opens files now: with O_CLOEXEC, so a
+    // restarted daemon does not inherit this descriptor (issue #148).
     let fd = f.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(flags >= 0);
-    assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
-        0
-    );
+    assert_ne!(flags & libc::FD_CLOEXEC, 0, "std opens are close-on-exec");
+    let soak = include_str!("soak.rs");
+    for call in [
+        "OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC",
+        "OFlags::RDWR | OFlags::CLOEXEC",
+        "OFlags::RDONLY | OFlags::CLOEXEC",
+    ] {
+        assert!(
+            soak.contains(call),
+            "issue #148: tests/soak.rs must open with O_CLOEXEC: {call}"
+        );
+    }
     use std::io::Write;
     (&f).write_all(b"world").unwrap();
 
@@ -5259,7 +5271,6 @@ fn p140_restarted_node_does_not_keep_a_closed_writers_lock_after_rename() {
     );
     assert_eq!(st["in_sync"], true, "issue #140: node 1 not in sync: {st}");
 }
-
 
 /// Issue #147 upgrade: a conflict copy listed in the rebuild tree, then
 /// gone on every peer before it is copied, must not stay as a zero-filled
