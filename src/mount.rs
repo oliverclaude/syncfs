@@ -293,7 +293,7 @@ pub fn run(cfg: &Config, kernel_flags: &[String], base: reload::Base) -> anyhow:
                 // for the data invalidations (see `Repl::set_inval_barrier`)
                 // without waiting behind a directory one.
                 let (entries_tx, entries_rx) =
-                    std::sync::mpsc::channel::<(u64, std::ffi::OsString)>();
+                    std::sync::mpsc::channel::<(u64, std::ffi::OsString, u64)>();
                 let (inodes_tx, inodes_rx) = std::sync::mpsc::channel::<u64>();
                 // (queued, done) inode invalidations.
                 let progress = Arc::new((
@@ -301,14 +301,16 @@ pub fn run(cfg: &Config, kernel_flags: &[String], base: reload::Base) -> anyhow:
                     std::sync::Condvar::new(),
                 ));
                 let notifier = s.session.notifier();
+                let entry_done = Arc::clone(&inodes);
                 let spawned = std::thread::Builder::new()
                     .name("syncfs-inval-e".into())
                     .spawn(move || {
-                        for (ino, name) in entries_rx {
+                        for (ino, name, seq) in entries_rx {
                             wait_test_inval();
                             if let Err(e) = notifier.inval_entry(fuser::INodeNo(ino), &name) {
                                 log::debug!("invalidating entry {name:?} of inode {ino}: {e}");
                             }
+                            entry_done.finish_entry_inval(seq);
                         }
                     });
                 let notifier = s.session.notifier();
@@ -334,9 +336,13 @@ pub fn run(cfg: &Config, kernel_flags: &[String], base: reload::Base) -> anyhow:
                 }
                 let dirs = Arc::clone(&inodes);
                 let moved = Arc::clone(&inodes);
+                let entries_tx = std::sync::Mutex::new(entries_tx);
                 repl.set_entry_invalidator(Box::new(move |st, name| {
-                    if let Some(ino) = dirs.live_number(st) {
-                        let _ = entries_tx.send((ino, name.to_os_string()));
+                    // Sequence and send under the same lock so syncfs-inval-e
+                    // processes sequence numbers in strict FIFO order (#8).
+                    let tx = crate::repl::core::lock(&entries_tx);
+                    if let Some((ino, seq)) = dirs.queue_entry_inval(st) {
+                        let _ = tx.send((ino, name.to_os_string(), seq));
                     }
                 }));
                 let queued = Arc::clone(&progress);

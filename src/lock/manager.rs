@@ -119,6 +119,10 @@ pub enum LockError {
     /// `freshness_timeout` (see [`super::handoff`]).
     #[error("the previous holder's changes did not arrive in time")]
     HandoffTimeout,
+    /// The lock lease lapsed while the file was open; the caller must
+    /// reopen the file instead of continuing to write (#139).
+    #[error("lock lease lapsed")]
+    Lapsed,
 }
 
 impl LockError {
@@ -126,6 +130,7 @@ impl LockError {
         match self {
             LockError::NoQuorum | LockError::Shutdown => Errno::EROFS,
             LockError::Busy(_) | LockError::HandoffTimeout => Errno::EBUSY,
+            LockError::Lapsed => Errno::EIO,
         }
     }
 }
@@ -231,11 +236,19 @@ struct Counters {
     preempted: u64,
 }
 
+/// In-flight quorum confirmation of a newly chosen session version on an
+/// already-held lock (create join or post-handoff bump, issue #142).
+struct VersionConfirm {
+    acks: BTreeSet<NodeId>,
+    denies: BTreeSet<NodeId>,
+}
+
 struct State {
     clock: u64,
     next_req: u64,
     voter: Voter,
     pending: HashMap<u64, Pending>,
+    version_confirms: HashMap<u64, VersionConfirm>,
     held: BTreeMap<Key, Held>,
     /// Keys a local thread is acquiring right now; others wait for it.
     acquiring: HashSet<Key>,
@@ -360,6 +373,7 @@ impl LockManager {
                 next_req: 0,
                 voter,
                 pending: HashMap::new(),
+                version_confirms: HashMap::new(),
                 held: BTreeMap::new(),
                 acquiring: HashSet::new(),
                 counters: Counters::default(),
@@ -596,12 +610,61 @@ impl LockManager {
         self.inner.acquire(key, true, true, None, false).map(|_| ())
     }
 
-    /// Ok if this node holds `key` with a valid lease, re-acquiring it
-    /// (without taking a reference) if it lapsed or is not held.
+    /// Ok if this node currently holds `key` with a valid lease.
+    ///
+    /// Once a lease lapses (for example across a network split longer than
+    /// `lock_lease_timeout`), another node may have taken the lock and
+    /// modified the file, so this never silently re-acquires the lock: it
+    /// returns `NoQuorum` (`EROFS`) while quorum is still lost, or `Lapsed`
+    /// (`EIO`) once quorum is back, requiring the caller to reopen (#139).
     pub fn ensure(&self, key: &Key) -> Result<(), LockError> {
-        self.inner
-            .acquire(key, false, false, None, false)
-            .map(|_| ())
+        let mut st = lock(&self.inner.st);
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) {
+                return Err(LockError::Shutdown);
+            }
+            match st.held.get(key) {
+                Some(h) if !h.ready => {
+                    st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(h) if h.valid_until > Instant::now() => return Ok(()),
+                _ => {
+                    return Err(if !self.inner.have_quorum() {
+                        LockError::NoQuorum
+                    } else {
+                        LockError::Lapsed
+                    });
+                }
+            }
+        }
+    }
+
+    /// Like [`ensure`](Self::ensure), without waiting for `ready` — used by
+    /// the session setup path itself to verify the lease did not lapse while
+    /// checking freshness (#139).
+    pub fn check_valid(&self, key: &Key) -> Result<(), LockError> {
+        if self.inner.stop.load(Ordering::SeqCst) {
+            return Err(LockError::Shutdown);
+        }
+        let st = lock(&self.inner.st);
+        if st
+            .held
+            .get(key)
+            .is_some_and(|h| h.valid_until > Instant::now())
+        {
+            return Ok(());
+        }
+        drop(st);
+        Err(if !self.inner.have_quorum() {
+            LockError::NoQuorum
+        } else {
+            LockError::Lapsed
+        })
+    }
+
+    /// Whether `key` is currently in `held` (even if its lease has lapsed).
+    pub fn is_held(&self, key: &Key) -> bool {
+        lock(&self.inner.st).held.contains_key(key)
     }
 
     /// Drops one reference; the last one releases the lock everywhere.
@@ -924,11 +987,13 @@ impl Inner {
                 self.step(st, req, step, q);
             }
             Message::LockConfirmed { req, .. } => {
-                let Some(p) = st.pending.get_mut(&req) else {
-                    return;
-                };
-                let step = p.attempt.on_confirmed(from);
-                self.step(st, req, step, q);
+                if let Some(p) = st.pending.get_mut(&req) {
+                    let step = p.attempt.on_confirmed(from);
+                    self.step(st, req, step, q);
+                } else if let Some(vc) = st.version_confirms.get_mut(&req) {
+                    vc.acks.insert(from);
+                    self.cv.notify_all();
+                }
             }
             Message::LockDeny {
                 req,
@@ -939,6 +1004,9 @@ impl Inner {
                 if let Some(p) = st.pending.get_mut(&req) {
                     let step = p.attempt.on_deny(from, reason, holder);
                     self.step(st, req, step, q);
+                } else if let Some(vc) = st.version_confirms.get_mut(&req) {
+                    vc.denies.insert(from);
+                    self.cv.notify_all();
                 }
                 // A refused renewal needs nothing: the lease just runs out.
             }
@@ -1049,7 +1117,8 @@ impl Inner {
                     st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                if h.valid_until > Instant::now() || (reserved && h.reserved > 0) {
+                let valid = h.valid_until > Instant::now();
+                if valid || (reserved && h.reserved > 0) {
                     if add_ref {
                         h.refs += 1;
                     }
@@ -1057,21 +1126,57 @@ impl Inner {
                         h.reserved += 1;
                     }
                     let mut new_session = false;
+                    let mut to_confirm = None;
                     if let (None, Some(ctx)) = (h.file, file) {
                         // Held without a file so far (e.g. it was just
-                        // created): a session starts, its version
-                        // unannounced. The caller checks freshness.
+                        // created): start a session and confirm its version
+                        // with a quorum before returning (#142).
+                        let v = version::next(ctx.local, &h.known, me, disk);
                         h.file = Some(ctx.file);
-                        h.version = Some(version::next(ctx.local, &h.known, me, disk));
+                        h.version = Some(v);
                         h.ready = false;
                         new_session = true;
+                        if valid {
+                            to_confirm = Some((h.ballot, ctx.file, v));
+                        }
                     }
-                    return Ok(Acquired {
+                    let acquired = Acquired {
                         known: h.known.clone(),
                         version: h.version,
                         new_session,
                         handoff_gap: Vec::new(),
-                    });
+                    };
+                    if let Some((ballot, f, v)) = to_confirm {
+                        drop(st);
+                        if let Err(e) = self.confirm_version(key, ballot, f, v, deadline) {
+                            if !reserved {
+                                let mut st = lock(&self.st);
+                                let mut out = Vec::new();
+                                if let Some(h) = st.held.get_mut(key) {
+                                    if h.file == Some(f) && h.version == Some(v) {
+                                        h.file = None;
+                                        h.version = None;
+                                    }
+                                    if add_ref {
+                                        h.refs = h.refs.saturating_sub(1);
+                                    }
+                                    if h.refs == 0 {
+                                        out = self.drop_held(&mut st, key, 0);
+                                    } else {
+                                        h.ready = true;
+                                    }
+                                }
+                                drop(st);
+                                self.cv.notify_all();
+                                self.send(out);
+                                return Err(e);
+                            }
+                            // Reserved create whose voters disappeared mid-create
+                            // (#69): keep the hold so the FUSE create finishes;
+                            // any write still fails in ensure().
+                        }
+                    }
+                    return Ok(acquired);
                 }
                 if let (Some(f), v) = (h.file, h.version) {
                     file = Some(FileCtx {
@@ -1195,11 +1300,35 @@ impl Inner {
         ) {
             if let Some(local) = (c.local_version)(&ctx.file).filter(|l| *l >= session) {
                 let bumped = version::next(Some(local), &acquired.known, self.s.me, self.s.disk);
-                let mut st = lock(&self.st);
-                if let Some(h) = st.held.get_mut(key) {
-                    if h.file == Some(ctx.file) && h.version == Some(session) {
-                        h.version = Some(bumped);
-                        acquired.version = Some(bumped);
+                let mut to_confirm = None;
+                {
+                    let mut st = lock(&self.st);
+                    if let Some(h) = st.held.get_mut(key) {
+                        if h.file == Some(ctx.file) && h.version == Some(session) {
+                            h.version = Some(bumped);
+                            acquired.version = Some(bumped);
+                            to_confirm = Some(h.ballot);
+                        }
+                    }
+                }
+                if let Some(ballot) = to_confirm {
+                    if let Err(e) = self.confirm_version(key, ballot, ctx.file, bumped, deadline) {
+                        let mut st = lock(&self.st);
+                        let mut out = Vec::new();
+                        if let Some(h) = st.held.get_mut(key) {
+                            if add_ref {
+                                h.refs = h.refs.saturating_sub(1);
+                            }
+                            if h.refs == 0 {
+                                out = self.drop_held(&mut st, key, 0);
+                            } else {
+                                h.ready = true;
+                            }
+                        }
+                        drop(st);
+                        self.cv.notify_all();
+                        self.send(out);
+                        return Err(e);
                     }
                 }
             }
@@ -1219,6 +1348,80 @@ impl Inner {
     /// Runs attempts with one ballot until one succeeds or the deadline
     /// passes. Returns the successful request, until when the lock is
     /// valid, the voters' version entries and the announced version.
+    /// Confirms `(file, version)` on an already-held `(key, ballot)` with a
+    /// quorum of voters using the existing `LockConfirm` / `LockConfirmed`
+    /// messages (no wire protocol change, issue #142).
+    fn confirm_version(
+        &self,
+        key: &Key,
+        ballot: Ballot,
+        file: FileId,
+        version: Version,
+        deadline: Instant,
+    ) -> Result<(), LockError> {
+        let (req, sent, lease, quorum, members, out) = {
+            let mut st = lock(&self.st);
+            let req = st.req();
+            let sent = Instant::now();
+            let lease = self.s.lease();
+            let quorum = self.s.quorum();
+            let members = self.s.members.len();
+            st.version_confirms.insert(
+                req,
+                VersionConfirm {
+                    acks: BTreeSet::new(),
+                    denies: BTreeSet::new(),
+                },
+            );
+            let mut q = Queue::new();
+            self.broadcast(&mut q, |_| Message::LockConfirm {
+                req,
+                key: key.as_bytes().to_vec(),
+                ballot,
+                lease_ms: ms(lease),
+                version: Some((file, version)),
+            });
+            let out = self.pump(&mut st, q);
+            (req, sent, lease, quorum, members, out)
+        };
+        self.send(out);
+        let mut st = lock(&self.st);
+        loop {
+            if let Some(vc) = st.version_confirms.get(&req) {
+                if vc.acks.len() >= quorum {
+                    st.version_confirms.remove(&req);
+                    if let Some(h) = st.held.get_mut(key).filter(|h| h.ballot == ballot) {
+                        let extend = lease.saturating_sub(margin_for(lease));
+                        h.valid_until = h.valid_until.max(sent + extend);
+                    }
+                    return Ok(());
+                }
+                if vc.denies.len() > members - quorum {
+                    st.version_confirms.remove(&req);
+                    return Err(LockError::Lapsed);
+                }
+            }
+            if self.stop.load(Ordering::SeqCst) {
+                st.version_confirms.remove(&req);
+                return Err(LockError::Shutdown);
+            }
+            if !self.have_quorum() {
+                st.version_confirms.remove(&req);
+                return Err(LockError::NoQuorum);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                st.version_confirms.remove(&req);
+                return Err(LockError::NoQuorum);
+            }
+            st = self
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn attempts<'a>(
         &'a self,

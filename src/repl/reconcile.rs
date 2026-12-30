@@ -152,9 +152,9 @@ impl Repl {
         );
         let moved = self.backing.stat(from).ok();
         self.backing.rename(from, to, 0)?;
+        self.note_moved(from, moved.as_ref());
         self.invalidate_entry(from);
         self.invalidate_entry(to);
-        self.note_moved(from, moved.as_ref());
         let mut st = self.state();
         st.index.rename(from, to);
         self.append(

@@ -366,9 +366,9 @@ impl Repl {
     }
 
     fn after_move(&self, from: &[u8], moved: Option<&rustix::fs::Stat>, to: &[u8]) {
+        self.note_moved(from, moved);
         self.invalidate_entry(from);
         self.invalidate_entry(to);
-        self.note_moved(from, moved);
     }
 }
 

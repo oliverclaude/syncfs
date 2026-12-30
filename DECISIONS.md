@@ -18,6 +18,27 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-30: #8, #126, #139, #142: Stale locked reads and rename races, Q1 A, Q2 A and Q3 A chosen by Claude
+
+**Issues:** [#8](https://github.com/oliverclaude/syncfs/issues/8), [#126](https://github.com/oliverclaude/syncfs/issues/126), [#139](https://github.com/oliverclaude/syncfs/issues/139), [#142](https://github.com/oliverclaude/syncfs/issues/142). Status: decided, not yet merged. Decided 2026-12-30 07:19 SAST. Applies to protocol 9; no protocol change.
+
+**Q1 (#139): writing to an open file after its lock lease lapses.**
+- A. Return an error (`EIO`, `LockError::Lapsed`) on the next write once the lease has lapsed (or `EROFS` while quorum is still lost), requiring the program to reopen the file. Never silently re-acquire the lock and drop the write. Also re-check the lease after `acquire_content` / `ensure_fresh`. Normal connected writes, which renew every `lease / 3`, are unaffected.
+- B. Re-acquire the lock with a fresh session, check freshness, and allow the write to continue on the existing file handle.
+- **Chosen by Claude: A.**
+
+**Q2 (#142): announcing a newly created file's version to voters.**
+- A. After a create (and on the rare join and post-handoff bump paths), confirm the new version with a quorum round before returning, reusing the existing `LockConfirm` / `LockConfirmed` messages (+1 RTT on create only, no protocol change).
+- B. Keep the version unannounced until release and rely on peers to discover it from journal handoff.
+- **Chosen by Claude: A.**
+
+**Q3 (#8): clearing the rename moved mark on cached FUSE names.**
+- A. Keep the moved mark until the kernel has actually dropped the old name (sequence-counter based, cleared when `syncfs-inval-e` finishes `inval_entry` or when the inode is forgotten), so every concurrent open through the old name gets `ESTALE` and re-looks up, not just the first one. Also preserve `#124` rejoin-gate detection with a per-inode `moved_gen` counter.
+- B. Keep the one-shot `take_moved` clear and rely on `inval_entry` winning the race.
+- **Chosen by Claude: A.**
+
+**#126: plain fix.** Swap `record_version` and `invalidate` in `apply_data` so page-cache invalidation is queued before the new version is recorded, matching `copy_from`.
+
 ## 2026-12-30: #131, #134, #135, #136, #137: Preserve follow-ups, D1 A, D2 A and D3 A chosen by Claude
 
 **Issues:** [#131](https://github.com/oliverclaude/syncfs/issues/131), [#134](https://github.com/oliverclaude/syncfs/issues/134), [#135](https://github.com/oliverclaude/syncfs/issues/135), [#136](https://github.com/oliverclaude/syncfs/issues/136), [#137](https://github.com/oliverclaude/syncfs/issues/137). Status: decided, not yet merged. Decided 2026-12-30 05:39 SAST. Applies to protocol 9; no protocol change.

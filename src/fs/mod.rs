@@ -329,7 +329,7 @@ impl<H: WriteHooks> SyncFs<H> {
             .map_err(errno)?;
         let inode = self.inodes.lookup(fd, &st);
         // The kernel's entry for the name is fresh now.
-        self.inodes.take_moved_from(parent.ino, name);
+        self.inodes.clear_moved_from(parent.ino, name);
         Ok((Arc::clone(&inode), to_attr(inode.ino, &st)))
     }
 
@@ -358,11 +358,18 @@ impl<H: WriteHooks> SyncFs<H> {
     /// After the lock and rejoin wait in hooks.before: whether replication
     /// renamed the target away while this operation waited (issue #124).
     /// ESTALE makes the kernel look the name up again.
-    fn moved_after_gate(&self, op: &Mutation<'_>, recheck_inode: bool) -> Res<()> {
+    fn moved_after_gate(
+        &self,
+        op: &Mutation<'_>,
+        recheck_inode: bool,
+        inode_gen_before: Option<u64>,
+    ) -> Res<()> {
+        let inode_moved = |ino: u64| {
+            self.inodes.is_moved(ino)
+                || inode_gen_before.is_some_and(|g| self.inodes.moved_gen(ino) != g)
+        };
         let moved = match *op {
-            Mutation::Remove { parent, name, .. } => {
-                self.inodes.take_moved_from(parent.ino(), name)
-            }
+            Mutation::Remove { parent, name, .. } => self.inodes.is_moved_from(parent.ino(), name),
             Mutation::Rename {
                 parent,
                 name,
@@ -370,15 +377,15 @@ impl<H: WriteHooks> SyncFs<H> {
                 new_name,
                 flags,
             } => {
-                self.inodes.take_moved_from(parent.ino(), name)
+                self.inodes.is_moved_from(parent.ino(), name)
                     || ((flags & libc::RENAME_EXCHANGE) != 0
-                        && self.inodes.take_moved_from(new_parent.ino(), new_name))
+                        && self.inodes.is_moved_from(new_parent.ino(), new_name))
             }
             // By inode: a path-based setattr or xattr reached this inode
             // through a name. With a file handle the caller opened the
             // file, and a renamed open file is still that file.
-            Mutation::SetAttr { node, .. } if recheck_inode => self.inodes.take_moved(node.ino()),
-            Mutation::Xattr { node, .. } => self.inodes.take_moved(node.ino()),
+            Mutation::SetAttr { node, .. } if recheck_inode => inode_moved(node.ino()),
+            Mutation::Xattr { node, .. } => inode_moved(node.ino()),
             _ => false,
         };
         if moved {
@@ -398,10 +405,17 @@ impl<H: WriteHooks> SyncFs<H> {
         recheck_inode: bool,
         apply: impl FnOnce() -> Res<T>,
     ) -> Res<T> {
+        let inode_gen_before = match op {
+            Mutation::SetAttr { node, .. } if recheck_inode => {
+                Some(self.inodes.moved_gen(node.ino()))
+            }
+            Mutation::Xattr { node, .. } => Some(self.inodes.moved_gen(node.ino())),
+            _ => None,
+        };
         let _guard = self.hooks.before(&op)?;
         // before() may have waited in the rejoin gate while a peer's rename
         // was applied. Re-check the moved marks set then (issue #124).
-        self.moved_after_gate(&op, recheck_inode)?;
+        self.moved_after_gate(&op, recheck_inode, inode_gen_before)?;
         let namespace = matches!(
             op,
             Mutation::Create { .. } | Mutation::Rename { .. } | Mutation::Remove { .. }
@@ -531,10 +545,11 @@ impl<H: WriteHooks> SyncFs<H> {
     fn open_inode(&self, inode: Arc<Inode>, flags: i32) -> Res<u64> {
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
         if writable {
+            let gen_before = self.inodes.moved_gen(inode.ino);
             self.hooks.open_write(self.node(&inode))?;
             // open_write may have waited in the rejoin gate while a peer's
-            // rename was applied (issue #124).
-            if self.inodes.take_moved(inode.ino) {
+            // rename was applied (issue #124, #8).
+            if self.inodes.is_moved(inode.ino) || self.inodes.moved_gen(inode.ino) != gen_before {
                 self.hooks.release_write(self.node(&inode));
                 log::debug!(
                     "open: inode {} was renamed by a peer while waiting (ESTALE)",
@@ -900,7 +915,7 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
             .and_then(|p| {
                 // As in open: the kernel's entry may still name the file a
                 // peer renamed away.
-                if self.inodes.take_moved_from(p.ino, name) {
+                if self.inodes.is_moved_from(p.ino, name) {
                     log::debug!("unlink: {name:?} was renamed away by a peer (ESTALE)");
                     return Err(Errno::ESTALE);
                 }
@@ -976,9 +991,9 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
             // As in unlink: the kernel's entry may still name the file a
             // peer renamed away. Also after a lock wait, if the handoff
             // replaced the source (see `ClusterHooks::before`).
-            if self.inodes.take_moved_from(p.ino, name)
+            if self.inodes.is_moved_from(p.ino, name)
                 || ((flags.bits() & libc::RENAME_EXCHANGE) != 0
-                    && self.inodes.take_moved_from(np.ino, newname))
+                    && self.inodes.is_moved_from(np.ino, newname))
             {
                 log::debug!("rename: {name:?} was renamed away by a peer (ESTALE)");
                 return Err(Errno::ESTALE);
@@ -1051,7 +1066,7 @@ impl<H: WriteHooks> Filesystem for SyncFs<H> {
                 // Replication renamed the file after the kernel looked it
                 // up: the kernel may have reached it through its old name.
                 // ESTALE makes it look the name up again and retry once.
-                if self.inodes.take_moved(inode.ino) {
+                if self.inodes.is_moved(inode.ino) {
                     log::debug!("open: inode {} was renamed by a peer (ESTALE)", inode.ino);
                     return Err(Errno::ESTALE);
                 }
