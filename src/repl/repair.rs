@@ -741,4 +741,94 @@ mod tests {
             "issue #131: entries for a deleted file no node has must end: {failures:?}"
         );
     }
+    /// Issue #131/#137: inline content is available, but the deleter had
+    /// seen an intermediate version through a later one. The missing
+    /// ancestry comes from a later queued entry or from a peer.
+    #[test]
+    fn p137_missing_deletion_history_is_filled_in_before_restoring() {
+        use crate::net::wire::{Attrs, Entry, NodeKind, PreservedContent, PreservedFile};
+        let mut restored = Vec::new();
+        for from_peer in [false, true] {
+            let (a, b) = two();
+            a.net.set_protocol_for_test(9);
+            b.net.set_protocol_for_test(9);
+            let id = FileId([0x72; 16]);
+            let vv = |seq| v(seq, 2);
+            let history = vec![vv(1), vv(2), vv(3), vv(4), vv(5), vv(6)];
+            for n in [&a, &b] {
+                std::fs::write(n.backing.path().join("f"), b"old").unwrap();
+                let mut st = n.repl.state();
+                st.index.insert(b"f", id);
+                if from_peer && n.repl.me == 2 {
+                    st.index.take_version(id, vv(7), &history);
+                } else {
+                    st.index.take_version(id, vv(1), &[]);
+                }
+            }
+            // The deleter had a stale copy, as in 0x5 r3.
+            {
+                let mut st = a.repl.state();
+                st.index.bury(id, vv(8));
+                st.index.record_deletion(
+                    id,
+                    crate::repl::files::Deletion {
+                        version: Some(vv(8)),
+                        lineage: vec![vv(1), vv(7)],
+                        seen: None,
+                    },
+                );
+            }
+            std::fs::remove_file(a.backing.path().join("f")).unwrap();
+            if !from_peer {
+                // Let the peer also know only the stale deletion history.
+                let mut st = b.repl.state();
+                st.index.take_version(id, vv(1), &[]);
+                st.index.forget_version(id);
+                st.index.take_version(id, vv(1), &[]);
+                drop(st);
+                crate::repl::core::lock(&a.repl.inbox)
+                    .entry(2)
+                    .or_default()
+                    .insert(
+                        2,
+                        1000,
+                        crate::repl::relay::Queued {
+                            deps: Vec::new(),
+                            via: 2,
+                            entry: Entry::Data {
+                                id,
+                                path: b"f".to_vec(),
+                                version: vv(7),
+                                size: 3,
+                                attrs: Attrs::default(),
+                                lineage: history.clone(),
+                            },
+                        },
+                    );
+            }
+            let entry = Entry::Preserve(Box::new(PreservedFile {
+                id,
+                path: b"f".to_vec(),
+                version: Some(vv(2)),
+                lineage: vec![vv(1)],
+                changed: None,
+                kind: NodeKind::File,
+                attrs: Attrs {
+                    mode: 0o644,
+                    ..Attrs::default()
+                },
+                rdev: 0,
+                xattrs: Vec::new(),
+                content: PreservedContent::Inline(b"version 2".to_vec()),
+            }));
+            assert!(a.repl.apply(2, 2, &entry).is_ok());
+            if a.repl.state().index.rec(&id).is_some() {
+                restored.push(if from_peer { "peer" } else { "queued" });
+            }
+        }
+        assert!(
+            restored.is_empty(),
+            "restored content whose history shows the deletion saw it: {restored:?}"
+        );
+    }
 }

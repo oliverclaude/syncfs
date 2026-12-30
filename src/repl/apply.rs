@@ -4257,4 +4257,79 @@ mod tests {
             names_in(keeper.backing.path())
         );
     }
+    /// Issue #134: only empty leftover conflict directories are removed.
+    #[test]
+    fn p134_only_empty_leftover_conflict_directories_are_removed() {
+        let h = start43(9);
+        let root = h.backing.path();
+        for d in ["c", "keep"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        h.repl.state().index.insert(b"c", Z43);
+        h.repl.state().index.insert(b"keep", FileId([0x44; 16]));
+        let c = conflict(b"c", X43);
+        let keep = conflict(b"keep", Y43);
+        for (p, id) in [(&c, X43), (&keep, Y43)] {
+            h.repl
+                .backing
+                .create(
+                    p,
+                    NodeKind::Dir,
+                    &Attrs {
+                        mode: 0o755,
+                        ..Attrs::default()
+                    },
+                    0,
+                    &[],
+                )
+                .unwrap();
+            h.repl.state().index.insert(p, id);
+        }
+        std::fs::write(
+            root.join(String::from_utf8(keep.clone()).unwrap())
+                .join("child"),
+            b"child",
+        )
+        .unwrap();
+        place(&h);
+        assert!(
+            !root.join(String::from_utf8(c).unwrap()).exists(),
+            "issue #134: empty leftover conflict directory remains"
+        );
+        assert!(root
+            .join(String::from_utf8(keep).unwrap())
+            .join("child")
+            .exists());
+        assert!(root.join("c").is_dir());
+    }
+
+    /// Issue #135: a file kept across one deletion is removed everywhere
+    /// when the keeper learns of a later deletion that saw its content.
+    #[test]
+    fn p135_later_removal_learned_by_freshness_reaches_other_nodes() {
+        let keeper = start43(9);
+        put(&keeper, b"f", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        let other = start43(9);
+        put(&other, b"f", X43, Some(ver(1)), b"old");
+        let remove = remove43(X43, 3, &[1]);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        ok43(other.repl.apply_with_deps(3, 3, &[], &remove));
+        followup_deliver(&keeper, 2, &other);
+
+        let delivered = journal_len(&keeper);
+        keeper
+            .repl
+            .remove_local(X43, ver(5), &[ver(1), ver(2), ver(3), ver(4)])
+            .unwrap();
+        for e in journals43(&keeper).into_iter().skip(delivered) {
+            ok43(other.repl.apply(2, 2, &e));
+        }
+        assert!(names_in(keeper.backing.path()).is_empty());
+        assert!(
+            names_in(other.backing.path()).is_empty(),
+            "issue #135: the later removal did not reach the other node: {:?}",
+            names_in(other.backing.path())
+        );
+    }
 }
