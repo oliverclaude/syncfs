@@ -4466,4 +4466,147 @@ mod tests {
             names_in(other.backing.path())
         );
     }
+
+    /// Issue #126: `apply_data` records the new version before queueing
+    /// `invalidate(&path)`, racing `ensure_fresh` + `wait_invalidated`.
+    #[test]
+    fn issue_126_apply_data_invalidates_before_recording_version() {
+        let listeners: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| crate::net::membership::test_listener())
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(crate::net::membership::test_port)
+            .collect();
+        let peers: Vec<Peer> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, &port)| Peer {
+                id: i as u16 + 1,
+                address: format!("127.0.0.1:{port}"),
+            })
+            .collect();
+        let states: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let backings: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let cfgs: Vec<Config> = (0..2)
+            .map(|i| {
+                let p = PartialConfig {
+                    node_id: Some(i as u16 + 1),
+                    mode: Some(Mode::Daemon),
+                    cluster_name: Some("test".into()),
+                    listen: Some(format!("127.0.0.1:{}", ports[i]).parse().unwrap()),
+                    peers: Some(peers.clone()),
+                    state_dir: Some(states[i].path().to_path_buf()),
+                    heartbeat_interval: Some("100ms".parse().unwrap()),
+                    lock_lease_timeout: Some("1s".parse().unwrap()),
+                    lock_wait: Some("2s".parse().unwrap()),
+                    ..Default::default()
+                };
+                resolve(
+                    p,
+                    &Environment {
+                        is_root: false,
+                        home: Some("/tmp".into()),
+                        xdg_state_home: None,
+                        cwd: "/".into(),
+                    },
+                )
+                .unwrap()
+                .config
+            })
+            .collect();
+        let nets: Vec<Network> = cfgs
+            .iter()
+            .zip(listeners)
+            .map(|(c, l)| crate::net::membership::start_on(c, l))
+            .collect();
+        let locks: Vec<LockManager> = cfgs
+            .iter()
+            .zip(&nets)
+            .map(|(c, n)| LockManager::start(Settings::from_config(c), n.clone()))
+            .collect();
+        let repls: Vec<Arc<Repl>> = cfgs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let store = Store::open(states[i].path()).unwrap();
+                let flusher = Flusher::new(Arc::new(store));
+                Repl::start(
+                    c,
+                    backings[i].path(),
+                    i as u64 + 1,
+                    flusher,
+                    nets[i].clone(),
+                    locks[i].clone(),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        for n in &nets {
+            assert!(n.wait_until(std::time::Duration::from_secs(5), |s| s.reachable == 2));
+        }
+
+        let id = FileId([0x26; 16]);
+        let v1 = Version {
+            seq: 1,
+            node: 1,
+            disk: 1,
+        };
+        let v2 = Version {
+            seq: 2,
+            node: 1,
+            disk: 1,
+        };
+        // Both nodes start at v1; node 1 has v2 on disk with dirty block 0.
+        std::fs::write(backings[0].path().join("f"), b"new-bytes").unwrap();
+        std::fs::write(backings[1].path().join("f"), b"old-bytes").unwrap();
+        {
+            let mut st1 = repls[0].state();
+            st1.index.insert(b"f", id);
+            st1.index.take_version(id, v2, &[v1]);
+            st1.dirty.mark(id, v2, 0, 1);
+            let mut st2 = repls[1].state();
+            st2.index.insert(b"f", id);
+            st2.index.take_version(id, v1, &[]);
+        }
+
+        // Observe node 2's local_version at the exact moment invalidate() runs.
+        let seen_at_inval = Arc::new(std::sync::Mutex::new(None::<Option<Version>>));
+        let seen_cb = Arc::clone(&seen_at_inval);
+        let r2_weak = Arc::downgrade(&repls[1]);
+        repls[1].set_invalidator(Box::new(move |_| {
+            if let Some(r2) = r2_weak.upgrade() {
+                *seen_cb.lock().unwrap() = Some(r2.local_version(&id));
+            }
+        }));
+
+        let entry = Entry::Data {
+            id,
+            path: b"f".to_vec(),
+            version: v2,
+            size: 9,
+            attrs: Attrs::default(),
+            lineage: vec![v1],
+        };
+        let applied = repls[1].apply(1, 1, &entry);
+        let observed = *seen_at_inval.lock().unwrap();
+
+        for r in &repls {
+            r.shutdown();
+        }
+        for l in &locks {
+            l.shutdown();
+        }
+        for n in &nets {
+            n.shutdown();
+        }
+
+        assert!(matches!(applied, Ok(true)), "apply_data failed: {}", show(&applied));
+        assert_eq!(
+            observed,
+            Some(Some(v1)),
+            "issue #126: apply_data recorded v2 before calling invalidate(&path)"
+        );
+    }
 }

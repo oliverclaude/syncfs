@@ -1066,4 +1066,304 @@ mod tests {
         assert_eq!(recorded.latest, Some(version));
         assert!(!recorded.pending);
     }
+
+    /// Issue #139: when a lease lapses (e.g. while `ensure_fresh` waits or
+    /// between `open` and `write`), `drop_held` removes the key from
+    /// `st.held`. A subsequent `content_change` calls `locks.ensure(key)`,
+    /// which re-acquires with `refs == 0`, immediately drops it, and returns
+    /// `Ok`, leaving FUSE to write locally with no lock and no session.
+    #[test]
+    fn issue_139_ensure_after_lease_lapse_must_not_succeed_without_session() {
+        use std::os::fd::AsFd;
+        use crate::fs::hooks::WriteHooks;
+        use crate::fs::inode::Inode;
+        use fuser::FileType;
+
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| crate::net::membership::test_listener())
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(crate::net::membership::test_port)
+            .collect();
+        let peers: Vec<Peer> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, &port)| Peer {
+                id: i as u16 + 1,
+                address: format!("127.0.0.1:{port}"),
+            })
+            .collect();
+        let states: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let cfgs: Vec<Config> = (0..3)
+            .map(|i| {
+                let p = PartialConfig {
+                    node_id: Some(i as u16 + 1),
+                    mode: Some(Mode::Daemon),
+                    cluster_name: Some("test".into()),
+                    listen: Some(format!("127.0.0.1:{}", ports[i]).parse().unwrap()),
+                    peers: Some(peers.clone()),
+                    state_dir: Some(states[i].path().to_path_buf()),
+                    heartbeat_interval: Some("100ms".parse().unwrap()),
+                    lock_lease_timeout: Some("1s".parse().unwrap()),
+                    lock_wait: Some("2s".parse().unwrap()),
+                    ..Default::default()
+                };
+                resolve(
+                    p,
+                    &Environment {
+                        is_root: false,
+                        home: Some("/tmp".into()),
+                        xdg_state_home: None,
+                        cwd: "/".into(),
+                    },
+                )
+                .unwrap()
+                .config
+            })
+            .collect();
+        let nets: Vec<Network> = cfgs
+            .iter()
+            .zip(listeners)
+            .map(|(c, l)| crate::net::membership::start_on(c, l))
+            .collect();
+        let managers: Vec<LockManager> = cfgs
+            .iter()
+            .zip(&nets)
+            .map(|(c, n)| LockManager::start(Settings::from_config(c), n.clone()))
+            .collect();
+        for n in &nets {
+            assert!(n.wait_until(Duration::from_secs(10), |s| s.reachable == 3));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while managers
+            .iter()
+            .any(|m| m.provider().render()["grants_after_ms"] != 0)
+        {
+            assert!(Instant::now() < deadline, "grace not over");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let backing = tempfile::tempdir().unwrap();
+        let store = Store::open(states[0].path()).unwrap();
+        let flusher = Flusher::new(Arc::new(store));
+        let repl = Repl::start(
+            &cfgs[0],
+            backing.path(),
+            1,
+            flusher,
+            nets[0].clone(),
+            managers[0].clone(),
+            None,
+        )
+        .unwrap();
+        let hooks = ClusterHooks::new(managers[0].clone(), Arc::clone(&repl));
+
+        std::fs::write(backing.path().join("f"), b"init").unwrap();
+        let file = std::fs::File::open(backing.path().join("f")).unwrap();
+        let node = Inode {
+            ino: 2,
+            fd: file.as_fd().try_clone_to_owned().unwrap(),
+            kind: FileType::RegularFile,
+            key: Default::default(),
+        };
+        let nref = || crate::fs::hooks::NodeRef::new(&node, backing.path());
+        let id = repl.id_for(b"f");
+        let key = Key::new(b"f");
+
+        hooks.open_write(nref()).unwrap();
+        assert!(managers[0].is_valid(&key));
+
+        // Stop nodes 2 and 3 so node 1's 1s lease lapses and drop_held removes /f.
+        managers[1].shutdown();
+        nets[1].shutdown();
+        managers[2].shutdown();
+        nets[2].shutdown();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!managers[0].is_valid(&key), "lease should have lapsed");
+
+        // Bring node 2 back so node 1 regains quorum before the write arrives.
+        let net2_back = Network::start(&cfgs[1]).unwrap();
+        let mgr2_back = LockManager::start(Settings::from_config(&cfgs[1]), net2_back.clone());
+        assert!(nets[0].wait_until(Duration::from_secs(10), |s| s.reachable >= 2));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mgr2_back.provider().render()["grants_after_ms"] != 0 {
+            assert!(Instant::now() < deadline, "restarted voter grace not over");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Now a write hits the open fd. It must either fail or leave a valid
+        // lock AND an active replication session.
+        let change = hooks.content_change(nref());
+        let held_after = managers[0].is_valid(&key);
+        let session_after = managers[0].session(&key);
+        let repl_in_session = repl.in_session(&id);
+
+        let change_ok = change.is_ok();
+        drop(change);
+        repl.shutdown();
+        managers[0].shutdown();
+        nets[0].shutdown();
+        mgr2_back.shutdown();
+        net2_back.shutdown();
+
+        if change_ok {
+            assert!(
+                held_after && session_after.is_some() && repl_in_session,
+                "issue #139: content_change returned Ok after lease lapse without holding a lock                  or replication session (held={held_after}, session={session_after:?},                  repl_in_session={repl_in_session})"
+            );
+        }
+    }
+
+    /// Issue #142: `reserve_create` sends `LockConfirm(version: None)`, and
+    /// `open_created` upgrades `h.file`/`h.version` locally without
+    /// announcing to voters. If the creator is partitioned before
+    /// `LockRelease` reaches the quorum and the lease expires, the next
+    /// locker on the surviving quorum gets `known = []` and starts at v1.
+    #[test]
+    fn issue_142_created_file_version_must_be_known_to_quorum_if_release_is_lost() {
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+        use crate::fs::hooks::WriteHooks;
+        use crate::fs::inode::Inode;
+        use fuser::FileType;
+
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| crate::net::membership::test_listener())
+            .collect();
+        let ports: Vec<u16> = listeners
+            .iter()
+            .map(crate::net::membership::test_port)
+            .collect();
+        let peers: Vec<Peer> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, &port)| Peer {
+                id: i as u16 + 1,
+                address: format!("127.0.0.1:{port}"),
+            })
+            .collect();
+        let states: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let cfgs: Vec<Config> = (0..3)
+            .map(|i| {
+                let p = PartialConfig {
+                    node_id: Some(i as u16 + 1),
+                    mode: Some(Mode::Daemon),
+                    cluster_name: Some("test".into()),
+                    listen: Some(format!("127.0.0.1:{}", ports[i]).parse().unwrap()),
+                    peers: Some(peers.clone()),
+                    state_dir: Some(states[i].path().to_path_buf()),
+                    heartbeat_interval: Some("100ms".parse().unwrap()),
+                    lock_lease_timeout: Some("1s".parse().unwrap()),
+                    lock_wait: Some("2s".parse().unwrap()),
+                    ..Default::default()
+                };
+                resolve(
+                    p,
+                    &Environment {
+                        is_root: false,
+                        home: Some("/tmp".into()),
+                        xdg_state_home: None,
+                        cwd: "/".into(),
+                    },
+                )
+                .unwrap()
+                .config
+            })
+            .collect();
+        let nets: Vec<Network> = cfgs
+            .iter()
+            .zip(listeners)
+            .map(|(c, l)| crate::net::membership::start_on(c, l))
+            .collect();
+        let managers: Vec<LockManager> = cfgs
+            .iter()
+            .zip(&nets)
+            .map(|(c, n)| LockManager::start(Settings::from_config(c), n.clone()))
+            .collect();
+        for n in &nets {
+            assert!(n.wait_until(Duration::from_secs(10), |s| s.reachable == 3));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while managers
+            .iter()
+            .any(|m| m.provider().render()["grants_after_ms"] != 0)
+        {
+            assert!(Instant::now() < deadline, "grace not over");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let backing = tempfile::tempdir().unwrap();
+        let store = Store::open(states[0].path()).unwrap();
+        let flusher = Flusher::new(Arc::new(store));
+        let repl = Repl::start(
+            &cfgs[0],
+            backing.path(),
+            1,
+            flusher,
+            nets[0].clone(),
+            managers[0].clone(),
+            None,
+        )
+        .unwrap();
+        let hooks = ClusterHooks::new(managers[0].clone(), Arc::clone(&repl));
+
+        std::fs::write(backing.path().join("f3"), b"").unwrap();
+        let open_dir = |p: &std::path::Path| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let parent = Inode {
+            ino: 1,
+            fd: open_dir(backing.path()),
+            kind: FileType::Directory,
+            key: Default::default(),
+        };
+        let file = std::fs::File::open(backing.path().join("f3")).unwrap();
+        let node = Inode {
+            ino: 2,
+            fd: file.as_fd().try_clone_to_owned().unwrap(),
+            kind: FileType::RegularFile,
+            key: Default::default(),
+        };
+        let pref = || crate::fs::hooks::NodeRef::new(&parent, backing.path());
+        let nref = || crate::fs::hooks::NodeRef::new(&node, backing.path());
+        let id = repl.id_for(b"f3");
+        let key = Key::new(b"f3");
+
+        // Node 1 creates f3 via reserve_create -> open_created -> write (v1).
+        let reserved = hooks
+            .reserve_create(pref(), std::ffi::OsStr::from_bytes(b"f3"))
+            .unwrap();
+        hooks.open_created(nref()).unwrap();
+        let _g = hooks.content_change(nref()).unwrap();
+        drop(reserved);
+
+        // Cut node 1 off before LockRelease reaches {n2, n3}, then let the 1s lease expire.
+        nets[0].shutdown();
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // Node 2 acquires /f3 on the surviving quorum {n2, n3}.
+        let acquired = managers[1]
+            .acquire_file(&key, Some(FileCtx { file: id, local: None }), false)
+            .unwrap();
+
+        repl.shutdown();
+        managers[0].shutdown();
+        managers[1].shutdown();
+        nets[1].shutdown();
+        managers[2].shutdown();
+        nets[2].shutdown();
+
+        assert!(
+            !acquired.known.is_empty() && acquired.version.is_some_and(|v| v.seq >= 2),
+            "issue #142: surviving quorum did not know node 1's created file version v1              (known={:?}, next_version={:?})",
+            acquired.known,
+            acquired.version
+        );
+    }
 }

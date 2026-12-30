@@ -307,4 +307,35 @@ mod tests {
         assert_eq!(t.assigned_count(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Issue #8: `mark_moved` is cleared on the first `take_moved` call even
+    /// while the asynchronous `inval_entry` notification has not yet purged
+    /// the kernel's stale dentry, so a second concurrent `open()` on the
+    /// moved inode passes `take_moved` and opens the file under its new path.
+    #[test]
+    fn issue_8_moved_mark_survives_concurrent_open_until_entry_invalidated() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncfs-inode-test-8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"x").unwrap();
+
+        let (rfd, rst) = path_fd(&dir);
+        let t = InodeTable::new(rfd, &rst);
+        let (fa, sa) = path_fd(&dir.join("a"));
+        let a = t.lookup(fa, &sa);
+
+        t.mark_moved(Some(&sa), &rst, std::ffi::OsStr::new("a"));
+        assert!(
+            t.take_moved(a.ino),
+            "first open after peer rename must get ESTALE"
+        );
+        assert!(
+            t.take_moved(a.ino),
+            "issue #8: second concurrent open before async inval_entry completes must also get ESTALE"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
