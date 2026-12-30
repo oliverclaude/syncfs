@@ -147,6 +147,10 @@ impl Repl {
         if busy(&x) || y.as_ref().is_some_and(busy) {
             return Outcome::Deferred("one of the files is locked or in a session here");
         }
+        if st.index.kept_after(&x).is_some() {
+            // Kept across a deletion: the deleted name stays free (#136).
+            return Outcome::Done;
+        }
         let known = |id: &FileId| st.index.version(id).filter(|v| v.seq > 0);
         let Some(vx) = known(&x) else {
             return Outcome::Waiting("the conflict copy's version is unknown");

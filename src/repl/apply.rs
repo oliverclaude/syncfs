@@ -771,8 +771,8 @@ impl Repl {
                 path,
                 dir,
                 version,
+                lineage,
                 last_link,
-                ..
             } if !(self.preserve_enabled()
                 && self.content_decides_remove(*id, path, *dir, *version, *last_link))
                 && self.late_at(origin, path) =>
@@ -786,7 +786,35 @@ impl Repl {
                 );
                 let kept = self.state().index.get(path);
                 if let Some(kept) = kept {
-                    self.announce_preserved(kept);
+                    let mismatch = id.is_some_and(|named| named != kept);
+                    let is_dir = self.backing.stat(path).is_ok_and(|s| {
+                        super::backing::kind_of(&s) == crate::net::wire::NodeKind::Dir
+                    });
+                    let links = self.state().index.rec(&kept).map_or(0, |r| r.paths.len());
+                    if self.preserve_enabled()
+                        && !*dir
+                        && !is_dir
+                        && !mismatch
+                        && (*last_link || links <= 1)
+                    {
+                        let _g = self.hold(kept);
+                        let d = super::files::Deletion {
+                            version: *version,
+                            lineage: lineage.clone(),
+                            seen: DEPS.with(|d| d.borrow().clone()),
+                        };
+                        let previously = self.state().index.kept_after(&kept);
+                        self.keep_or_mark(kept, path, d.clone())
+                            .map_err(ApplyError::Retry)?;
+                        drop(_g);
+                        if previously.is_none()
+                            || previously.as_ref().map(|p| p.version) != Some(d.version)
+                        {
+                            self.announce_preserved(kept);
+                        }
+                    } else {
+                        self.announce_preserved(kept);
+                    }
                 }
                 Ok(false)
             }
@@ -823,8 +851,20 @@ impl Repl {
                             "replication: remove of {} from node {origin} was made without the change here; keeping the file",
                             String::from_utf8_lossy(path)
                         );
+                        let previously = self.state().index.kept_after(id);
+                        match self.keep_across_delete(*id, path, d.clone()) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                // Keep the content rather than lose it.
+                                log::warn!("replication: {e}");
+                                self.state().index.mark_kept_after(*id, d.clone());
+                            }
+                            Err(e) => return Err(ApplyError::Retry(e)),
+                        }
                         drop(_g);
-                        self.announce_preserved(*id);
+                        if previously.as_ref().map(|p| p.version) != Some(d.version) {
+                            self.announce_preserved(*id);
+                        }
                         return Ok(false);
                     }
                 }
@@ -836,12 +876,21 @@ impl Repl {
                     }
                     return Ok(false);
                 }
+                let decided_by_content = self.preserve_enabled()
+                    && self.content_decides_remove(
+                        Some(*id),
+                        path,
+                        false,
+                        Some(*version),
+                        *last_link,
+                    );
                 let here = self.state().index.get(path);
                 match here {
                     Some(k) if k != *id => {}
                     _ => self.bind(*id, path),
                 }
-                self.remove_local(*id, *version, lineage).map_err(skip)?;
+                self.remove_applied(*id, *version, lineage, decided_by_content)
+                    .map_err(skip)?;
                 Ok(true)
             }
             Entry::Remove {
@@ -2488,7 +2537,7 @@ mod tests {
             path: b"f".to_vec(),
             dir: false,
             version: Some(ver(3)),
-            lineage: Vec::new(),
+            lineage: vec![ver(2)],
             last_link: true,
         };
         assert!(
@@ -3944,7 +3993,10 @@ mod tests {
         put(&h, b"f", X43, Some(ver(2)), b"changed here");
         h.repl.state().index.set_stamp(X43, 1, 9);
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
-        assert_eq!(read(&h, b"f").as_deref(), Some(b"changed here".as_slice()));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)).as_deref(),
+            Some(b"changed here".as_slice())
+        );
         let p = preserved43(&h);
         assert_eq!(p.len(), 1, "{p:?}");
 

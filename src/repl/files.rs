@@ -139,6 +139,20 @@ pub struct FileRec {
     pub stamp: Option<(crate::config::NodeId, u64)>,
     /// What the writer of the deletion knew (protocol 9, issue #43).
     pub deletion: Option<Box<Deletion>>,
+    /// For a live file kept across a deletion: that deletion. Placement
+    /// does not move such a file back to the deleted name (issue #136).
+    pub kept_after: Option<Box<Deletion>>,
+}
+
+/// The record format before files kept across a deletion were marked.
+#[derive(Deserialize)]
+struct FileRecV3 {
+    paths: Vec<Vec<u8>>,
+    version: Option<Version>,
+    lineage: Vec<Version>,
+    removed_at: Option<u64>,
+    stamp: Option<(crate::config::NodeId, u64)>,
+    deletion: Option<Box<Deletion>>,
 }
 
 /// What the deleter of a file knew when it deleted it (issue #43).
@@ -238,6 +252,16 @@ impl Index {
             };
             let rec: FileRec = if let Ok(r) = decode(&v) {
                 r
+            } else if let Ok(old) = decode::<FileRecV3>(&v) {
+                FileRec {
+                    paths: old.paths,
+                    version: old.version,
+                    lineage: old.lineage,
+                    removed_at: old.removed_at,
+                    stamp: old.stamp,
+                    deletion: old.deletion,
+                    kept_after: None,
+                }
             } else if let Ok(old) = decode::<FileRecV2>(&v) {
                 FileRec {
                     paths: old.paths,
@@ -246,6 +270,7 @@ impl Index {
                     removed_at: old.removed_at,
                     stamp: old.stamp,
                     deletion: None,
+                    kept_after: None,
                 }
             } else if let Ok(old) = decode::<FileRecV1>(&v) {
                 FileRec {
@@ -426,6 +451,7 @@ impl Index {
         }
         r.removed_at = Some(now_secs());
         r.deletion = None;
+        r.kept_after = None;
         self.changed.insert(id);
     }
 
@@ -500,6 +526,38 @@ impl Index {
             r.lineage = lineage[lineage.len().saturating_sub(LINEAGE)..].to_vec();
             r.deletion = None;
             self.changed.insert(id);
+        }
+    }
+
+    /// The deletion a live file was kept across, if it was.
+    pub fn kept_after(&self, id: &FileId) -> Option<Deletion> {
+        self.rec(id)?.kept_after.as_deref().cloned()
+    }
+
+    pub fn mark_kept_after(&mut self, id: FileId, d: Deletion) {
+        if let Some(r) = self.files.get_mut(&id) {
+            if !r.paths.is_empty() && r.kept_after.as_deref() != Some(&d) {
+                r.kept_after = Some(Box::new(d));
+                self.changed.insert(id);
+            }
+        }
+    }
+
+    fn markers(&self) -> Vec<(FileId, Box<Deletion>)> {
+        self.files
+            .iter()
+            .filter_map(|(id, r)| r.kept_after.clone().map(|d| (*id, d)))
+            .collect()
+    }
+
+    fn restore_markers(&mut self, markers: Vec<(FileId, Box<Deletion>)>) {
+        for (id, d) in markers {
+            if let Some(r) = self.files.get_mut(&id) {
+                if !r.paths.is_empty() && r.kept_after.as_ref() != Some(&d) {
+                    r.kept_after = Some(d);
+                    self.changed.insert(id);
+                }
+            }
         }
     }
 
@@ -602,6 +660,18 @@ impl Index {
     /// `from` (and everything below) was renamed to `to`, replacing
     /// whatever was there.
     pub fn rename(&mut self, from: &[u8], to: &[u8]) {
+        let markers = self.markers();
+        self.rename_inner(from, to);
+        self.restore_markers(markers);
+    }
+
+    pub fn exchange(&mut self, a: &[u8], b: &[u8]) {
+        let markers = self.markers();
+        self.exchange_inner(a, b);
+        self.restore_markers(markers);
+    }
+
+    fn rename_inner(&mut self, from: &[u8], to: &[u8]) {
         if from == to {
             return;
         }
@@ -642,7 +712,7 @@ impl Index {
     }
 
     /// `a` and `b` swapped places (`RENAME_EXCHANGE`).
-    pub fn exchange(&mut self, a: &[u8], b: &[u8]) {
+    fn exchange_inner(&mut self, a: &[u8], b: &[u8]) {
         let sa = self.subtree(a);
         let sb = self.subtree(b);
         let mut versions = self.versions_of(&sa);

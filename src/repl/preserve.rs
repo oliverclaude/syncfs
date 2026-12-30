@@ -377,6 +377,90 @@ impl Repl {
         Ok(name)
     }
 
+    /// Keeps a live file across a deletion under the same FileId, at the
+    /// conflict name every node derives from the deleted path. The caller
+    /// holds id. Returns whether the file is now marked.
+    pub(crate) fn keep_across_delete(
+        &self,
+        id: FileId,
+        deleted_path: &[u8],
+        d: Deletion,
+    ) -> io::Result<()> {
+        let target = kept_conflict_name(deleted_path, id);
+        let source = {
+            let st = self.state();
+            let Some(rec) = st.index.rec(&id) else {
+                return Ok(());
+            };
+            if rec.paths.contains(&target) {
+                target.clone()
+            } else if rec.paths.iter().any(|p| p.as_slice() == deleted_path) {
+                deleted_path.to_vec()
+            } else {
+                rec.paths[0].clone()
+            }
+        };
+        if source != target {
+            // Already at another conflict name of its own: stay there if
+            // it was kept across an earlier deletion.
+            let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
+            let already = source.ends_with(&suffix) && self.state().index.kept_after(&id).is_some();
+            if !already {
+                {
+                    let st = self.state();
+                    if st.index.get(&target).is_some_and(|k| k != id)
+                        || self.backing.exists(&target)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "{} is taken; cannot keep the deleted file there",
+                                String::from_utf8_lossy(&target)
+                            ),
+                        ));
+                    }
+                }
+                match self.backing.stat(&source) {
+                    Ok(moved) => {
+                        self.backing
+                            .rename(&source, &target, libc::RENAME_NOREPLACE)?;
+                        self.invalidate_entry(&source);
+                        self.invalidate_entry(&target);
+                        self.note_moved(&source, Some(&moved));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let mut st = self.state();
+                // Add the new name first, so the record survives.
+                st.index.insert(&target, id);
+                if st.index.get(&source) == Some(id) {
+                    st.index.remove_path(&source);
+                }
+                self.cv.notify_all();
+            }
+        }
+        self.state().index.mark_kept_after(id, d);
+        Ok(())
+    }
+
+    pub(crate) fn keep_or_mark(
+        &self,
+        id: FileId,
+        deleted_path: &[u8],
+        d: Deletion,
+    ) -> io::Result<()> {
+        match self.keep_across_delete(id, deleted_path, d.clone()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Keep the content rather than lose it.
+                log::warn!("replication: {e}");
+                self.state().index.mark_kept_after(id, d);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     /// Journals a Preserve for the local file id, unless the same one is
     /// still in the journal.
     pub(crate) fn announce_preserved(&self, id: FileId) {
@@ -520,6 +604,19 @@ impl Repl {
 
     /// Creates a restored file at r.target. The caller holds r.id.
     fn restore_kept(&self, r: &Restore<'_>) -> Applied {
+        let deleted = if r.kind != NodeKind::Dir {
+            self.state().index.deletion(&r.id)
+        } else {
+            None
+        };
+        let result = self.restore_kept_inner(r);
+        if let (Ok(true), Some(d)) = (&result, deleted) {
+            self.state().index.mark_kept_after(r.id, d);
+        }
+        result
+    }
+
+    fn restore_kept_inner(&self, r: &Restore<'_>) -> Applied {
         let id = r.id;
         let target = r.target;
         let before: Option<FileRec> = {
