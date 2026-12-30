@@ -18,6 +18,24 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-30: #140, #146, #147, #148: kept conflict names and rebuild placeholders, #146 B and #147 A chosen by Claude
+
+**Issues:** [#140](https://github.com/oliverclaude/syncfs/issues/140), [#146](https://github.com/oliverclaude/syncfs/issues/146), [#147](https://github.com/oliverclaude/syncfs/issues/147), [#148](https://github.com/oliverclaude/syncfs/issues/148). Status: decided, not yet merged. Decided 2026-12-30 12:25 SAST. No protocol change.
+
+**#146: kept copies of one file ending up under different conflict names.**
+- A. Carry the keeper's chosen name in the Preserve entry. Does not cover restores from Data, and adding a field is a protocol change.
+- B. Name kept conflict copies from the FileId only (`syncfs-conflict-<file id hex>` at the root). Keep the `kept_after` marker so placement never moves them back. Existing old-style kept copies are renamed once, locally, the same way on every node.
+- C. Restorers rename later. Extra visible rename; depends on Preserve carrying the keeper's name.
+- **Chosen by Claude: B.**
+
+**#147: leftover conflict copies after partition and upgrade soaks.**
+- A. Fix the known parts now and file a new issue for the two unexplained partition cases (0x2 r1, 0x7 r1).
+- **Chosen by Claude: A.** The unexplained cases are #149.
+
+**#147 upgrade: plain fix.** A rebuild placeholder is deleted only when every data peer is connected and says the file is absent or removed.
+
+**#148 / #140: plain fix.** The soak harness opens files with `O_CLOEXEC`, so a restarted daemon does not inherit an open descriptor and keep its lock.
+
 ## 2026-12-30: #8, #126, #139, #142: Stale locked reads and rename races, Q1 A, Q2 A and Q3 A chosen by Claude
 
 **Issues:** [#8](https://github.com/oliverclaude/syncfs/issues/8), [#126](https://github.com/oliverclaude/syncfs/issues/126), [#139](https://github.com/oliverclaude/syncfs/issues/139), [#142](https://github.com/oliverclaude/syncfs/issues/142). Status: decided, not yet merged. Decided 2026-12-30 07:19 SAST. Applies to protocol 9; no protocol change.
