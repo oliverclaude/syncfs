@@ -119,6 +119,10 @@ pub enum LockError {
     /// `freshness_timeout` (see [`super::handoff`]).
     #[error("the previous holder's changes did not arrive in time")]
     HandoffTimeout,
+    /// The lock lease lapsed while the file was open; the caller must
+    /// reopen the file instead of continuing to write (#139).
+    #[error("lock lease lapsed")]
+    Lapsed,
 }
 
 impl LockError {
@@ -126,6 +130,7 @@ impl LockError {
         match self {
             LockError::NoQuorum | LockError::Shutdown => Errno::EROFS,
             LockError::Busy(_) | LockError::HandoffTimeout => Errno::EBUSY,
+            LockError::Lapsed => Errno::EIO,
         }
     }
 }
@@ -596,12 +601,61 @@ impl LockManager {
         self.inner.acquire(key, true, true, None, false).map(|_| ())
     }
 
-    /// Ok if this node holds `key` with a valid lease, re-acquiring it
-    /// (without taking a reference) if it lapsed or is not held.
+    /// Ok if this node currently holds `key` with a valid lease.
+    ///
+    /// Once a lease lapses (for example across a network split longer than
+    /// `lock_lease_timeout`), another node may have taken the lock and
+    /// modified the file, so this never silently re-acquires the lock: it
+    /// returns `NoQuorum` (`EROFS`) while quorum is still lost, or `Lapsed`
+    /// (`EIO`) once quorum is back, requiring the caller to reopen (#139).
     pub fn ensure(&self, key: &Key) -> Result<(), LockError> {
-        self.inner
-            .acquire(key, false, false, None, false)
-            .map(|_| ())
+        let mut st = lock(&self.inner.st);
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) {
+                return Err(LockError::Shutdown);
+            }
+            match st.held.get(key) {
+                Some(h) if !h.ready => {
+                    st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(h) if h.valid_until > Instant::now() => return Ok(()),
+                _ => {
+                    return Err(if !self.inner.have_quorum() {
+                        LockError::NoQuorum
+                    } else {
+                        LockError::Lapsed
+                    });
+                }
+            }
+        }
+    }
+
+    /// Like [`ensure`](Self::ensure), without waiting for `ready` — used by
+    /// the session setup path itself to verify the lease did not lapse while
+    /// checking freshness (#139).
+    pub fn check_valid(&self, key: &Key) -> Result<(), LockError> {
+        if self.inner.stop.load(Ordering::SeqCst) {
+            return Err(LockError::Shutdown);
+        }
+        let st = lock(&self.inner.st);
+        if st
+            .held
+            .get(key)
+            .is_some_and(|h| h.valid_until > Instant::now())
+        {
+            return Ok(());
+        }
+        drop(st);
+        Err(if !self.inner.have_quorum() {
+            LockError::NoQuorum
+        } else {
+            LockError::Lapsed
+        })
+    }
+
+    /// Whether `key` is currently in `held` (even if its lease has lapsed).
+    pub fn is_held(&self, key: &Key) -> bool {
+        lock(&self.inner.st).held.contains_key(key)
     }
 
     /// Drops one reference; the last one releases the lock everywhere.

@@ -248,6 +248,20 @@ impl ClusterHooks {
             }
         }
         self.repl.wait_invalidated();
+        // Re-check the lease after waiting for freshness/invalidation (#139).
+        // Skip for `created` (#69): `open_created` may join a lapsed reserved
+        // hold so the FUSE create finishes cleanly; any write still fails in
+        // `ensure()`.
+        if !created {
+            if let Err(e) = self.locks.check_valid(key) {
+                log::debug!("locks: {key}: lease lapsed during session setup: {e}");
+                if self.locks.is_held(key) {
+                    release(&self.locks, &self.repl, key);
+                }
+                self.locks.ready(key);
+                return Err(e.errno());
+            }
+        }
         self.locks.ready(key);
         Ok(())
     }
