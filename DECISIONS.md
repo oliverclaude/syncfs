@@ -18,6 +18,30 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2026-12-30: #131, #134, #135, #136, #137: Preserve follow-ups, D1 A, D2 A and D3 A chosen by Claude
+
+**Issues:** [#131](https://github.com/oliverclaude/syncfs/issues/131), [#134](https://github.com/oliverclaude/syncfs/issues/134), [#135](https://github.com/oliverclaude/syncfs/issues/135), [#136](https://github.com/oliverclaude/syncfs/issues/136), [#137](https://github.com/oliverclaude/syncfs/issues/137). Status: decided, not yet merged. Decided 2026-12-30 05:39 SAST. Applies to protocol 9; no protocol change.
+
+**D1 (#131, #137): whether the deleter saw the content.**
+- A. One content-version rule on keepers and receivers, filling in missing deletion history from peers or later queued entries. Stamps are used only for versionless files.
+- B. Keep the previous OR rule and make all nodes restore whenever one node kept the content.
+- C. Keep divergent rules but have a refusing receiver tell the keeper to delete.
+- **Chosen by Claude: A.**
+
+**D2 (#135, #136): where content kept across a deletion lives.**
+- A. Keep the FileId, move the kept content to the same conflict name on every node, and save a marker so placement never moves it back to the deleted name. Later removals replicate, with no duplicate conflict copies.
+- B. Delete the original FileId everywhere and replicate one separate conflict file with a deterministic new FileId.
+- C. Allow the restored content to return to the free original name, and only broadcast later removals.
+- **Chosen by Claude: A.**
+
+**D3 (#131): missing content that no connected node has.**
+- A. Stop with a warning when the origin confirms the deletion and all connected nodes definitively lack the content. Keep retrying on timeouts or disconnects.
+- B. Stop only when complete lineage proves the deletion covered the content; otherwise retry indefinitely.
+- C. Move the entry to a separate persistent pending list and continue with later entries.
+- **Chosen by Claude: A.**
+
+**#134: plain fix.** No directory is preserved as a conflict copy. A preserved directory reuses an existing directory at its path or is recreated there if missing. Only empty leftover conflict directories are removed. Intentional conflict directories from directory attribute, create and rename conflicts (issue #54) remain.
+
 ## 2026-12-29: #43: option 1 with Preserve entry (B) and restore-if-newer-or-unseen (A), chosen by Claude
 
 **Issue:** [#43](https://github.com/oliverclaude/syncfs/issues/43). Status: decided, not yet merged.
