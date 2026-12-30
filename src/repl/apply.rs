@@ -974,9 +974,9 @@ impl Repl {
                 }
                 let moved = self.backing.stat(&src).ok();
                 self.backing.rename(&src, to, 0).map_err(skip)?;
+                self.note_moved(&src, moved.as_ref());
                 self.invalidate_entry(&src);
                 self.invalidate_entry(to);
-                self.note_moved(&src, moved.as_ref());
                 let mut st = self.state();
                 st.index.rename(&src, to);
                 self.cv.notify_all();
@@ -1169,12 +1169,13 @@ impl Repl {
                     }
                     return Err(skip(e));
                 }
-                self.invalidate_entry(&src);
-                self.invalidate_entry(to);
                 // The kernel may still reach both files under their old
-                // names; the next open, unlink or rename there gets ESTALE.
+                // names; every open, unlink or rename there gets ESTALE until
+                // inval_entry finishes (#8).
                 self.note_moved(&src, moved.as_ref());
                 self.note_moved(to, replaced.as_ref());
+                self.invalidate_entry(&src);
+                self.invalidate_entry(to);
                 let mut st = self.state();
                 // Issue #105: remember where a renamed directory went.
                 if moved_dir && *flags & libc::RENAME_EXCHANGE == 0 {

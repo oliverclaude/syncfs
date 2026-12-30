@@ -365,9 +365,9 @@ impl Repl {
             Err(e) => return Err(e),
         };
         self.backing.rename(path, &name, libc::RENAME_NOREPLACE)?;
+        self.note_moved(path, Some(&moved));
         self.invalidate_entry(path);
         self.invalidate_entry(&name);
-        self.note_moved(path, Some(&moved));
         let mut st = self.state();
         if st.index.get(path).is_none() {
             st.index.insert(path, id);
@@ -424,9 +424,9 @@ impl Repl {
                     Ok(moved) => {
                         self.backing
                             .rename(&source, &target, libc::RENAME_NOREPLACE)?;
+                        self.note_moved(&source, Some(&moved));
                         self.invalidate_entry(&source);
                         self.invalidate_entry(&target);
-                        self.note_moved(&source, Some(&moved));
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
