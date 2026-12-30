@@ -1415,11 +1415,15 @@ fn locks_quorum_loss_is_erofs_while_reads_work() {
     assert_eq!(s, "one\nial\n");
     assert!(std::fs::read_dir(&mnt).unwrap().count() >= 2);
 
-    // Heal: writes work again, including on the open handle.
+    // Heal: writing to the handle whose lease lapsed returns EIO (#139);
+    // reopening acquires a fresh lease and writes work again.
     c.node(2).signal(libc::SIGCONT);
     c.node(3).signal(libc::SIGCONT);
     c.converge("healed");
-    eventually("write after heal", || open.write_all(b"three\n"));
+    assert_eq!(errno(open.write_all(b"three\n")), Some(libc::EIO));
+    drop(open);
+    let mut open = open_rw(&mnt.join("f")).unwrap();
+    open.write_all(b"three\n").unwrap();
     std::fs::write(mnt.join("g"), b"x").unwrap();
     // Restarted voters wait one lease before voting again.
     c.node(2).kill();
@@ -4748,8 +4752,12 @@ fn repro69_lease_lapses_between_reserved_lock_and_open_of_a_create() {
     c.node(2).signal(libc::SIGCONT);
     c.node(3).signal(libc::SIGCONT);
     c.converge("healed");
-    // Once the quorum is back, the lease is taken again and writes work.
-    eventually("write after the heal", || f.write_all(b"after heal\n"));
+    // Once the quorum is back, writing on the lapsed handle returns EIO (#139);
+    // reopening acquires a fresh lease and writes work.
+    assert_eq!(errno(f.write_all(b"after heal\n")), Some(libc::EIO));
+    drop(f);
+    let mut f = open_rw(&mnt.join("n69")).unwrap();
+    f.write_all(b"after heal\n").unwrap();
     f.sync_all().unwrap();
     drop(f);
     std::thread::sleep(LEASE + Duration::from_millis(500));
