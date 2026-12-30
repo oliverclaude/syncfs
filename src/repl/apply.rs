@@ -367,6 +367,30 @@ impl Repl {
         Ok(true)
     }
 
+    /// Protocol 9: a versioned removal of a versioned file is decided by
+    /// content history. A path that holds another file keeps the previous
+    /// behaviour (issue #141 is separate).
+    fn content_decides_remove(
+        &self,
+        id: Option<FileId>,
+        path: &[u8],
+        dir: bool,
+        version: Option<Version>,
+        last_link: bool,
+    ) -> bool {
+        let Some(id) = id else { return false };
+        if dir || version.is_none_or(|v| v.seq == 0) {
+            return false;
+        }
+        let st = self.state();
+        if st.index.get(path).is_some_and(|k| k != id) {
+            return false;
+        }
+        st.index.rec(&id).is_some_and(|r| {
+            r.version.is_some_and(|v| v.seq > 0) && (last_link || r.paths.len() <= 1)
+        })
+    }
+
     /// Whether the file at `path` here had a change `origin`'s entry
     /// being applied was made without (see [`Repl::unseen`]).
     fn late_at(&self, origin: NodeId, path: &[u8]) -> bool {
@@ -742,7 +766,17 @@ impl Repl {
                 }
                 Ok(false)
             }
-            Entry::Remove { path, .. } if self.late_at(origin, path) => {
+            Entry::Remove {
+                id,
+                path,
+                dir,
+                version,
+                last_link,
+                ..
+            } if !(self.preserve_enabled()
+                && self.content_decides_remove(*id, path, *dir, *version, *last_link))
+                && self.late_at(origin, path) =>
+            {
                 // Issue #54: the file here was changed after what the
                 // remover saw (a handoff gap): the newer change stays.
                 log::warn!(
@@ -762,9 +796,38 @@ impl Repl {
                 dir: false,
                 version: Some(version),
                 lineage,
-                ..
+                last_link,
             } => {
                 let _g = self.hold(*id);
+                if self.preserve_enabled()
+                    && self.content_decides_remove(
+                        Some(*id),
+                        path,
+                        false,
+                        Some(*version),
+                        *last_link,
+                    )
+                {
+                    let (lv, stamp) = {
+                        let st = self.state();
+                        let rec = st.index.rec(id).expect("content rule has a live file");
+                        (rec.version, rec.stamp)
+                    };
+                    let d = super::files::Deletion {
+                        version: Some(*version),
+                        lineage: lineage.clone(),
+                        seen: DEPS.with(|d| d.borrow().clone()),
+                    };
+                    if self.should_restore(*id, &d, lv, stamp) {
+                        log::warn!(
+                            "replication: remove of {} from node {origin} was made without the change here; keeping the file",
+                            String::from_utf8_lossy(path)
+                        );
+                        drop(_g);
+                        self.announce_preserved(*id);
+                        return Ok(false);
+                    }
+                }
                 if self.superseded(id, *version) || self.state().index.tombstone(id).is_some() {
                     // Written again here since (or removed already).
                     drop(_g);
@@ -3842,14 +3905,33 @@ mod tests {
         );
         assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
 
-        // The deleter's journal dependencies lack the kept file's last
-        // change, although its version is not older.
+        // The deletion saw this content version. A newer journal stamp
+        // alone does not bring versioned content back (issue #137).
         let h = start43(9);
         ok43(
             h.repl
                 .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
         );
         ok43(h.repl.apply(2, 2, &preserve43(3)));
+        assert_eq!(
+            read(&h, &conflict(b"f", X43)),
+            None,
+            "{:?}",
+            names_in(h.backing.path())
+        );
+
+        // For a versionless file the journal stamps still decide.
+        let h = start43(9);
+        ok43(
+            h.repl
+                .apply_with_deps(3, 3, &[(2, 4)], &remove43(X43, 4, &[1, 3])),
+        );
+        let mut e = preserve43(3);
+        if let Entry::Preserve(k) = &mut e {
+            k.version = None;
+            k.lineage.clear();
+        }
+        ok43(h.repl.apply(2, 2, &e));
         assert_eq!(
             read(&h, &conflict(b"f", X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())

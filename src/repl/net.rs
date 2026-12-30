@@ -594,6 +594,18 @@ impl Repl {
                 st.index.tombstone(&file).is_some(),
             )
         };
+        // A deletion made without fetching the newest version lacks that
+        // version's ancestry. Send what this node knows of it in the same
+        // field (issue #131).
+        let lineage = if self.preserve_enabled() && removed {
+            let d = self.state().index.deletion(&file);
+            match d {
+                Some(d) if d.version == version => self.complete_deletion(file, &d).lineage,
+                _ => lineage,
+            }
+        } else {
+            lineage
+        };
         let creating = {
             let st = self.state();
             self.create_in_flight(&st, file)

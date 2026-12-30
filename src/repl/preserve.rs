@@ -26,27 +26,22 @@ pub(crate) fn kept_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
 }
 
 /// Whether a file this node deleted comes back for kept content.
+/// Versioned content: by the deletion's content history only. Journal
+/// stamps decide only where the content or the deletion has no version.
 pub(crate) fn restores(
     d: &Deletion,
     version: Option<Version>,
     changed: Option<(NodeId, u64)>,
 ) -> bool {
-    if let Some(v) = version.filter(|v| v.seq > 0) {
-        match d.version {
-            Some(del) => {
-                if v > del {
-                    return true;
-                }
-                let included = v == del
-                    || d.lineage.contains(&v)
-                    // Older than everything a full lineage remembers.
-                    || (d.lineage.len() >= LINEAGE && d.lineage.first().is_some_and(|f| v < *f));
-                if !included {
-                    return true;
-                }
-            }
-            None => return true,
+    if let (Some(v), Some(del)) = (version.filter(|v| v.seq > 0), d.version) {
+        if v > del {
+            return true;
         }
+        let included = v == del
+            || d.lineage.contains(&v)
+            // Older than everything a full lineage remembers.
+            || (d.lineage.len() >= LINEAGE && d.lineage.first().is_some_and(|f| v < *f));
+        return !included;
     }
     if let (Some((o, q)), Some(seen)) = (changed, d.seen.as_ref()) {
         if seen.iter().find(|(n, _)| *n == o).map_or(0, |(_, s)| *s) < q {
@@ -54,6 +49,38 @@ pub(crate) fn restores(
         }
     }
     false
+}
+
+fn deletion_closure(
+    d: &Deletion,
+    history: &[(Version, Vec<Version>)],
+) -> std::collections::BTreeSet<Version> {
+    let mut seen: std::collections::BTreeSet<Version> = d.lineage.iter().copied().collect();
+    let Some(del) = d.version else {
+        return seen;
+    };
+    seen.insert(del);
+    loop {
+        let before = seen.len();
+        for (v, ancestors) in history {
+            if seen.contains(v) {
+                for a in ancestors {
+                    if *a < del {
+                        seen.insert(*a);
+                    }
+                }
+            }
+        }
+        if seen.len() == before {
+            break;
+        }
+    }
+    seen.remove(&del);
+    seen
+}
+
+fn descends_over(d: &Deletion, v: Version, history: &[(Version, Vec<Version>)]) -> bool {
+    deletion_closure(d, history).contains(&v)
 }
 
 pub(crate) struct Removing {
@@ -64,6 +91,140 @@ pub(crate) struct Removing {
 }
 
 impl Repl {
+    /// Versions and the versions each of them descends from, as recorded
+    /// here or still queued.
+    pub(crate) fn local_history(&self, id: FileId) -> Vec<(Version, Vec<Version>)> {
+        fn add(out: &mut Vec<(Version, Vec<Version>)>, id: FileId, e: &Entry) {
+            match e {
+                Entry::Data {
+                    id: fid,
+                    version,
+                    lineage,
+                    ..
+                }
+                | Entry::Attr {
+                    id: fid,
+                    version,
+                    lineage,
+                    ..
+                } if *fid == id => out.push((*version, lineage.clone())),
+                Entry::Preserve(k) if k.id == id => {
+                    if let Some(v) = k.version {
+                        out.push((v, k.lineage.clone()));
+                    }
+                }
+                Entry::Remove {
+                    id: Some(fid),
+                    version: Some(v),
+                    lineage,
+                    ..
+                } if *fid == id => out.push((*v, lineage.clone())),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        {
+            let st = self.state();
+            if let Some(rec) = st.index.rec(&id) {
+                if let Some(v) = rec.version {
+                    out.push((v, rec.lineage.clone()));
+                }
+            } else if let Some(rec) = st.index.snapshot(&id) {
+                // A tombstone's own lineage may hold a local version the
+                // deleter had not seen; only its deletion record says what
+                // the deleter knew.
+                if let Some(d) = rec.deletion {
+                    if let Some(v) = d.version {
+                        out.push((v, d.lineage));
+                    }
+                }
+            }
+            for (_, r) in st.journal.entries() {
+                add(&mut out, id, &r.entry);
+            }
+            for e in st.relay.all_entries() {
+                add(&mut out, id, e);
+            }
+        }
+        {
+            let inbox = crate::repl::core::lock(&self.inbox);
+            for ib in inbox.values() {
+                for q in ib.queue.values() {
+                    add(&mut out, id, &q.entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the deletion saw version, or the content is to come back.
+    /// When the deletion's lineage is incomplete, look for the missing
+    /// ancestry in local and queued entries, then at peers.
+    pub(crate) fn should_restore(
+        &self,
+        id: FileId,
+        d: &Deletion,
+        version: Option<Version>,
+        changed: Option<(NodeId, u64)>,
+    ) -> bool {
+        if !restores(d, version, changed) {
+            return false;
+        }
+        let (Some(v), Some(del)) = (version.filter(|v| v.seq > 0), d.version) else {
+            return true;
+        };
+        if v > del {
+            return true;
+        }
+        let mut history = self.local_history(id);
+        if descends_over(d, v, &history) {
+            return false;
+        }
+        let mut peers = self.data_peers_up();
+        for &peer in &self.peers {
+            if peer != self.me && !peers.contains(&peer) && self.net.session_of(peer) != 0 {
+                peers.push(peer);
+            }
+        }
+        for peer in peers {
+            match self.remote_hashes(peer, id) {
+                Ok(remote) => {
+                    if let Some(rv) = remote.version {
+                        history.push((rv, remote.lineage));
+                    }
+                    if descends_over(d, v, &history) {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("replication: history of {id} from node {peer}: {e}");
+                }
+            }
+        }
+        true
+    }
+
+    /// Completes a deletion whose deleter knew only the newest version,
+    /// without asking peers.
+    pub(crate) fn complete_deletion(&self, id: FileId, d: &Deletion) -> Deletion {
+        let history = self.local_history(id);
+        let mut out = d.clone();
+        let mut seen = deletion_closure(d, &history);
+        if let Some(del) = d.version {
+            seen.retain(|v| *v < del);
+        }
+        let mut lineage: Vec<Version> = seen.into_iter().collect();
+        lineage.sort();
+        if lineage.len() > LINEAGE {
+            // Keep the newest ones, as a recorded lineage does.
+            lineage.drain(..lineage.len() - LINEAGE);
+        }
+        if lineage.len() >= out.lineage.len() {
+            out.lineage = lineage;
+        }
+        out
+    }
+
     /// For a move that overwrites nothing where it was made.
     pub(crate) fn replaced_nothing(&self) -> Option<crate::net::wire::Replaced> {
         self.preserve_enabled()
@@ -320,7 +481,7 @@ impl Repl {
             st.index.deletion(id)
         };
         let target = if let Some(d) = deleted {
-            if !restores(&d, *version, *changed) {
+            if !self.should_restore(*id, &d, *version, *changed) {
                 log::info!(
                     "replication: {id} kept by node {origin} was deleted here after its writer had seen that content; it stays deleted"
                 );
@@ -548,7 +709,7 @@ impl Repl {
         }
         let d = self.state().index.deletion(&id)?;
         let current = DEPS_ENTRY.with(|d| d.get());
-        if !restores(&d, Some(version), current) {
+        if !self.should_restore(id, &d, Some(version), current) {
             if origin != self.me {
                 self.discard(origin, id, version);
             }
