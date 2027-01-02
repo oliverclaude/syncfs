@@ -71,6 +71,9 @@ impl Repl {
     /// is logged once.
     pub(crate) fn place_winners(&self, logged: &mut HashSet<(Vec<u8>, &'static str)>) -> Pass {
         self.rename_old_kept_copies();
+        self.drop_kept_copies_live_elsewhere();
+        self.drop_kept_copies_the_deleter_saw();
+        self.restore_kept_copies_live_on_a_peer();
         let pairs: Vec<(Vec<u8>, FileId, Vec<u8>)> = {
             let st = self.state();
             st.index
@@ -302,6 +305,331 @@ impl Repl {
             String::from_utf8_lossy(&loser_to)
         );
         Outcome::Moved(2)
+    }
+
+    /// Whether `p` is a name a kept copy can have: in .syncfs-conflicts,
+    /// a FileId conflict name, or the old root-level kept name.
+    fn is_kept_name(p: &[u8], id: FileId) -> bool {
+        let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
+        p.starts_with(b".syncfs-conflicts/")
+            || p == crate::repl::apply::preserve::root_kept_name(id)
+            || (p.len() > suffix.len() && p.ends_with(&suffix))
+    }
+
+    fn same_bytes(&self, a: &[u8], b: &[u8]) -> bool {
+        use std::io::Read as _;
+        let read = |p: &[u8]| -> std::io::Result<Vec<u8>> {
+            let mut v = Vec::new();
+            self.backing.open_read(p)?.read_to_end(&mut v)?;
+            Ok(v)
+        };
+        matches!((read(a), read(b)), (Ok(x), Ok(y)) if x == y)
+    }
+
+    /// Issue #149 case 1 (chosen by Claude). A file kept across a deletion
+    /// can also be live under another name here, as the same inode (a hard
+    /// link) or as a second copy with the same bytes. If the kept copy's
+    /// content is exactly the live file's, the kept name is dropped: the
+    /// content stays at the live path. A kept copy whose content differs
+    /// stays. Local only; nothing is journaled.
+    pub(crate) fn drop_kept_copies_live_elsewhere(&self) {
+        if !self.preserve_enabled() {
+            return;
+        }
+        let candidates: Vec<(FileId, Vec<Vec<u8>>)> = {
+            let st = self.state();
+            st.index
+                .files()
+                .filter(|(id, _)| st.index.kept_after(id).is_some())
+                .filter(|(_, r)| r.paths.len() > 1)
+                .map(|(id, r)| (*id, r.paths.clone()))
+                .collect()
+        };
+        for (id, paths) in candidates {
+            let kept: Vec<&Vec<u8>> = paths.iter().filter(|p| Self::is_kept_name(p, id)).collect();
+            let live: Vec<&Vec<u8>> = paths
+                .iter()
+                .filter(|p| !Self::is_kept_name(p, id))
+                .collect();
+            if kept.is_empty() || live.is_empty() {
+                continue;
+            }
+            let Some(_held) = self.try_hold_both(id, None) else {
+                continue;
+            };
+            {
+                let st = self.state();
+                if st.index.rec(&id).is_none_or(|r| r.paths != paths)
+                    || st.locked_here.contains_key(&id)
+                    || st.sessions.contains_key(&id)
+                    || st.inflight.is_some()
+                {
+                    continue;
+                }
+            }
+            let regular = |p: &[u8]| {
+                self.backing
+                    .stat(p)
+                    .is_ok_and(|s| kind_of(&s) == NodeKind::File)
+            };
+            let Some(live) = live.iter().find(|p| regular(p)) else {
+                continue;
+            };
+            for k in kept {
+                if !regular(k) || !self.same_bytes(k, live) {
+                    continue;
+                }
+                if self.backing.remove(k, false).is_err() {
+                    continue;
+                }
+                let mut st = self.state();
+                if st.index.get(k) == Some(id) {
+                    st.index.remove_path(k);
+                }
+                drop(st);
+                self.invalidate_entry(k);
+                log::info!(
+                    "replication: dropped kept copy {}: {id} is live at {} with the same content",
+                    String::from_utf8_lossy(k),
+                    String::from_utf8_lossy(live)
+                );
+            }
+        }
+    }
+
+    /// Issue #149 case 2, option A (chosen by Claude). A kept copy that is
+    /// the file's only name here stays while other nodes deleted the file.
+    /// When every connected data peer has removed the file, and one of
+    /// those deletions covers the kept content's version (its version or
+    /// its history includes it), the deleter had seen that content: drop
+    /// the kept copy. Content newer than the deletion, or outside its
+    /// history, stays. No protocol change: this uses the hash request.
+    pub(crate) fn drop_kept_copies_the_deleter_saw(&self) {
+        if !self.preserve_enabled() || self.rebuilding.load(Ordering::SeqCst) {
+            return;
+        }
+        let candidates: Vec<(FileId, Vec<u8>, Option<Version>)> = {
+            let st = self.state();
+            st.index
+                .files()
+                .filter(|(id, r)| {
+                    r.paths.len() == 1
+                        && Self::is_kept_name(&r.paths[0], **id)
+                        && st.index.kept_after(id).is_some()
+                })
+                .map(|(id, r)| (*id, r.paths[0].clone(), r.version))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let peers = self.data_peers_up();
+        if peers.is_empty() {
+            return;
+        }
+        for (id, path, version) in candidates {
+            let mut deletions = Vec::new();
+            let mut all_removed = true;
+            for &p in &peers {
+                match self.remote_hashes(p, id) {
+                    Ok(remote) if remote.removed => deletions.push(crate::repl::files::Deletion {
+                        version: remote.version,
+                        lineage: remote.lineage,
+                        seen: None,
+                    }),
+                    _ => {
+                        all_removed = false;
+                        break;
+                    }
+                }
+            }
+            if !all_removed {
+                continue;
+            }
+            let stamp = self.state().index.rec(&id).and_then(|r| r.stamp);
+            let covered = deletions
+                .iter()
+                .any(|d| !self.should_restore(id, d, version, stamp));
+            if !covered {
+                continue;
+            }
+            let Some(_held) = self.try_hold_both(id, None) else {
+                continue;
+            };
+            {
+                let st = self.state();
+                if st
+                    .index
+                    .rec(&id)
+                    .is_none_or(|r| r.paths != vec![path.clone()])
+                    || st.locked_here.contains_key(&id)
+                    || st.sessions.contains_key(&id)
+                {
+                    continue;
+                }
+            }
+            if self.backing.remove(&path, false).is_err() && self.backing.exists(&path) {
+                continue;
+            }
+            let mut st = self.state();
+            st.index.remove_path(&path);
+            st.dirty.forget(id);
+            drop(st);
+            self.invalidate_entry(&path);
+            self.cv.notify_all();
+            log::info!(
+                "replication: dropped kept copy {}: every connected node deleted {id}, and the deletion covered its content",
+                String::from_utf8_lossy(&path)
+            );
+        }
+    }
+
+    /// Issue #155 option 1 (chosen by Claude). This node has a file only
+    /// as a kept copy in .syncfs-conflicts, while a connected peer has the
+    /// same file live at a path, with exactly the same bytes. The kept
+    /// copy is renamed to that live path and the kept marker is cleared.
+    /// Nothing is transferred and no message is added: the peer's tree
+    /// listing gives the path, and the hash request compares the bytes.
+    /// If something else occupies the live path here, the copy stays and
+    /// this is logged.
+    ///
+    /// No ping-pong: afterwards the file is at a live path here, so it is
+    /// no longer a candidate, and the #149 case 1 drop needs a kept name
+    /// beside a live name of the same file, which is gone. Placement's
+    /// kept_after rule only holds back conflict copies, and a live path is
+    /// not one.
+    pub(crate) fn restore_kept_copies_live_on_a_peer(&self) {
+        if !self.preserve_enabled() || self.rebuilding.load(Ordering::SeqCst) {
+            return;
+        }
+        let candidates: Vec<(FileId, Vec<u8>)> = {
+            let st = self.state();
+            st.index
+                .files()
+                .filter(|(id, r)| {
+                    r.paths.len() == 1
+                        && r.paths[0].starts_with(b".syncfs-conflicts/")
+                        && st.index.kept_after(id).is_some()
+                })
+                .map(|(id, r)| (*id, r.paths[0].clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let peers: Vec<crate::config::NodeId> = self
+            .peers
+            .iter()
+            .copied()
+            .filter(|&p| p != self.me && self.net.session_of(p) != 0)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        let mut trees: Vec<(crate::config::NodeId, Vec<crate::net::wire::TreeNode>)> = Vec::new();
+        for &p in &peers {
+            if let Ok(Some((_, nodes))) = self.fetch_tree(p) {
+                trees.push((p, nodes));
+            }
+        }
+        for (id, kept) in candidates {
+            let mut target: Option<(crate::config::NodeId, Vec<u8>)> = None;
+            'peers: for (p, nodes) in &trees {
+                for n in nodes {
+                    if n.id == id
+                        && n.kind == NodeKind::File
+                        && !Self::is_kept_name(&n.path, id)
+                        && !n.path.starts_with(b".syncfs/")
+                    {
+                        target = Some((*p, n.path.clone()));
+                        break 'peers;
+                    }
+                }
+            }
+            let Some((peer, live)) = target else {
+                continue;
+            };
+            // Exactly the same bytes: same size, and every block hash.
+            let same = match (self.remote_hashes(peer, id), self.backing.stat(&kept)) {
+                (Ok(remote), Ok(local))
+                    if !remote.removed && remote.size == local.st_size as u64 =>
+                {
+                    self.whole_file_matches(peer, id, &kept).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if !same {
+                continue;
+            }
+            let Some(_held) = self.try_hold_both(id, self.state().index.get(&live)) else {
+                continue;
+            };
+            {
+                let st = self.state();
+                if st
+                    .index
+                    .rec(&id)
+                    .is_none_or(|r| r.paths != vec![kept.clone()])
+                    || st.locked_here.contains_key(&id)
+                    || st.sessions.contains_key(&id)
+                    || st.inflight.is_some()
+                {
+                    continue;
+                }
+                if st.index.get(&live).is_some() {
+                    drop(st);
+                    log::info!(
+                        "replication: kept copy {} stays: {} is taken here",
+                        String::from_utf8_lossy(&kept),
+                        String::from_utf8_lossy(&live)
+                    );
+                    continue;
+                }
+            }
+            if let Some(i) = live.iter().rposition(|b| *b == b'/') {
+                let parent = &live[..i];
+                let parent_is_dir = self
+                    .backing
+                    .stat(parent)
+                    .is_ok_and(|s| kind_of(&s) == NodeKind::Dir);
+                if !parent_is_dir {
+                    log::info!(
+                        "replication: kept copy {} stays: the directory of {} is not here",
+                        String::from_utf8_lossy(&kept),
+                        String::from_utf8_lossy(&live)
+                    );
+                    continue;
+                }
+            }
+            if self.backing.exists(&live) {
+                log::info!(
+                    "replication: kept copy {} stays: {} exists here but is not indexed",
+                    String::from_utf8_lossy(&kept),
+                    String::from_utf8_lossy(&live)
+                );
+                continue;
+            }
+            if let Err(e) = self.backing.rename(&kept, &live, NOREPLACE) {
+                log::info!(
+                    "replication: kept copy {} stays: cannot move it to {}: {e}",
+                    String::from_utf8_lossy(&kept),
+                    String::from_utf8_lossy(&live)
+                );
+                continue;
+            }
+            let mut st = self.state();
+            st.index.rename(&kept, &live);
+            st.index.clear_kept_after(id);
+            drop(st);
+            self.invalidate_entry(&kept);
+            self.invalidate_entry(&live);
+            self.cv.notify_all();
+            log::info!(
+                "replication: moved kept copy {} to {}: node {peer} has {id} live there with the same content",
+                String::from_utf8_lossy(&kept),
+                String::from_utf8_lossy(&live)
+            );
+        }
     }
 
     /// Tells every voter that this node no longer holds the files it has

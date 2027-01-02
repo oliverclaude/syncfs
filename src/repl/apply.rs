@@ -1572,7 +1572,12 @@ impl Repl {
 
     /// Whether the local bytes at `path` already match `source`'s whole
     /// file for `id` (every block hash, and no extra trailing blocks).
-    fn whole_file_matches(&self, source: NodeId, id: FileId, path: &[u8]) -> io::Result<bool> {
+    pub(crate) fn whole_file_matches(
+        &self,
+        source: NodeId,
+        id: FileId,
+        path: &[u8],
+    ) -> io::Result<bool> {
         let remote = self.remote_hashes(source, id)?;
         if remote.removed {
             return Ok(false);
@@ -4793,6 +4798,226 @@ mod tests {
         assert!(
             names.iter().any(|n| n == &want),
             "issue #152: peer lost the kept copy: {names:?}"
+        );
+    }
+
+    /// Issue #153. A Create of another FileId at b/f0 meets the local
+    /// file there, and the conflict name that file would be sidelined to
+    /// already exists on disk but is not indexed. The Create must not
+    /// fail with EEXIST and retry forever.
+    #[test]
+    fn p153_create_at_taken_path_when_sideline_name_exists_unindexed() {
+        let h = start43(9);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        put(&h, b"b/f0", X43, None, b"");
+        let side = crate::repl::conflict::fileid_conflict_name(b"b/f0", X43);
+        std::fs::write(
+            h.backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
+            b"",
+        )
+        .unwrap();
+        let create = Entry::Create {
+            id: Y43,
+            path: b"b/f0".to_vec(),
+            kind: NodeKind::File,
+            attrs: Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            target: Vec::new(),
+        };
+        let r = h.repl.apply(3, 3, &create);
+        eprintln!(
+            "p153 apply {} names {:?}",
+            show(&r),
+            p146_walk(h.backing.path())
+        );
+        assert!(
+            r.is_ok(),
+            "issue #153: create at a taken path kept failing: {}",
+            show(&r)
+        );
+    }
+
+    /// Issue #149 (partition,kill 0x2 r1 shape). A file kept across a
+    /// deletion sits at its conflict name, and the same FileId is also at
+    /// a live path. A rename of that live path must not leave the kept
+    /// copy behind as a second, different inode of the same file.
+    #[test]
+    fn p149_kept_copy_beside_the_same_file_at_a_live_path() {
+        let h = start43(9);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        let side = crate::repl::conflict::fileid_conflict_name(b"f1", X43);
+        put(&h, &side, X43, Some(ver(11)), b"same");
+        // Same inode under the live name, as a hard link.
+        std::fs::hard_link(
+            h.backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
+            h.backing.path().join("b/f1"),
+        )
+        .unwrap();
+        h.repl.state().index.insert(b"b/f1", X43);
+        h.repl.state().index.mark_kept_after(
+            X43,
+            crate::repl::files::Deletion {
+                version: Some(ver(2)),
+                lineage: vec![ver(1)],
+                seen: None,
+            },
+        );
+        let rename = Entry::Rename {
+            id: Some(X43),
+            from: b"b/f1".to_vec(),
+            to: b"b/f2".to_vec(),
+            flags: 0,
+            replaced: Some(crate::net::wire::Replaced::Nothing),
+        };
+        let r = h.repl.apply(1, 1, &rename);
+        place(&h);
+        let names = p146_walk(h.backing.path());
+        eprintln!("p149 apply {} names {names:?}", show(&r));
+        let side_s = String::from_utf8(side).unwrap();
+        let live = h.backing.path().join("b/f2");
+        let kept = h.backing.path().join(&side_s);
+        if live.exists() && kept.exists() {
+            use std::os::unix::fs::MetadataExt;
+            let a = std::fs::metadata(&live).unwrap().ino();
+            let b = std::fs::metadata(&kept).unwrap().ino();
+            eprintln!("p149 inodes live {a} kept {b}");
+        }
+        let kept_left = names.iter().any(|n| {
+            n != "b/f2" && (n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/"))
+        });
+        assert!(
+            !(live.exists() && kept_left),
+            "issue #149: kept copy {side_s} stayed beside the live file: {names:?}"
+        );
+    }
+
+    /// Issue #149 (partition,kill 0x7 r1 shape). The keeper has the file
+    /// at its kept conflict name and at a live name. Unlinking the live
+    /// name here leaves the kept copy. A peer that only knows the live
+    /// name removes the file entirely.
+    #[test]
+    fn p149_unlink_of_live_name_leaves_kept_copy_only_here() {
+        let keeper = start43(9);
+        let side = crate::repl::conflict::fileid_conflict_name(b"a/f1", X43);
+        std::fs::create_dir(keeper.backing.path().join("a")).unwrap();
+        put(&keeper, &side, X43, Some(ver(3)), b"kept");
+        std::fs::hard_link(
+            keeper
+                .backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
+            keeper.backing.path().join("f2"),
+        )
+        .unwrap();
+        keeper.repl.state().index.insert(b"f2", X43);
+        keeper.repl.state().index.mark_kept_after(
+            X43,
+            crate::repl::files::Deletion {
+                version: Some(ver(1)),
+                lineage: vec![],
+                seen: None,
+            },
+        );
+        // Local unlink of f2, as the keeper did.
+        std::fs::remove_file(keeper.backing.path().join("f2")).unwrap();
+        keeper.repl.state().index.remove_path(b"f2");
+        // The keeper learns that the file was deleted at version 4,
+        // whose history includes the kept content (version 3).
+        keeper.repl.remove_local(X43, ver(3), &[ver(3)]).unwrap();
+        eprintln!(
+            "p149b keeper after learning {:?}",
+            p146_walk(keeper.backing.path())
+        );
+
+        let peer = start43(9);
+        put(&peer, b"f2", X43, Some(ver(3)), b"kept");
+        let remove = Entry::Remove {
+            id: Some(X43),
+            path: b"f2".to_vec(),
+            dir: false,
+            version: Some(ver(4)),
+            lineage: vec![ver(3)],
+            last_link: true,
+        };
+        let r = peer.repl.apply(1, 1, &remove);
+        let kn = p146_walk(keeper.backing.path());
+        let pn = p146_walk(peer.backing.path());
+        eprintln!("p149b apply {} keeper {kn:?} peer {pn:?}", show(&r));
+        let side_s = String::from_utf8(side).unwrap();
+        let keeper_has = kn.iter().any(|n| n == &side_s);
+        let peer_has = pn.iter().any(|n| n.contains("syncfs-conflict"));
+        assert!(
+            keeper_has == peer_has,
+            "issue #149: kept copy only on the keeper: keeper {kn:?} peer {pn:?}"
+        );
+    }
+
+    /// Issue #149 case 1: a kept copy whose content differs from the same
+    /// file live under another name is not dropped.
+    #[test]
+    fn p149_kept_copy_with_different_content_beside_the_live_file_stays() {
+        let h = start43(9);
+        std::fs::create_dir(h.backing.path().join("b")).unwrap();
+        let side = crate::repl::conflict::fileid_conflict_name(b"f1", X43);
+        put(&h, &side, X43, Some(ver(2)), b"kept old");
+        put(&h, b"b/f2", X43, Some(ver(11)), b"newer live");
+        h.repl.state().index.mark_kept_after(
+            X43,
+            crate::repl::files::Deletion {
+                version: Some(ver(2)),
+                lineage: vec![ver(1)],
+                seen: None,
+            },
+        );
+        place(&h);
+        let names = p146_walk(h.backing.path());
+        assert!(
+            names
+                .iter()
+                .any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/"))
+                && names.contains(&"b/f2".to_string()),
+            "issue #149: kept copy with different content dropped: {names:?}"
+        );
+    }
+
+    /// Issue #149 case 2: a kept copy whose content the deleter had not
+    /// seen (newer than the deletion and not in its history) stays.
+    #[test]
+    fn p149_kept_copy_not_seen_by_the_deleter_stays() {
+        let keeper = start43(9);
+        let side = crate::repl::conflict::fileid_conflict_name(b"a/f1", X43);
+        std::fs::create_dir(keeper.backing.path().join("a")).unwrap();
+        put(&keeper, &side, X43, Some(ver(3)), b"kept");
+        keeper.repl.state().index.mark_kept_after(
+            X43,
+            crate::repl::files::Deletion {
+                version: Some(ver(1)),
+                lineage: vec![],
+                seen: None,
+            },
+        );
+        keeper.repl.remove_local(X43, ver(2), &[ver(1)]).unwrap();
+        place(&keeper);
+        let names = p146_walk(keeper.backing.path());
+        assert!(
+            names
+                .iter()
+                .any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/")),
+            "issue #149: kept copy the deleter had not seen was dropped: {names:?}"
+        );
+        let announced = journals43(&keeper)
+            .iter()
+            .any(|e| matches!(e, Entry::Preserve(k) if k.id == X43));
+        assert!(
+            announced,
+            "issue #149: kept copy the deleter had not seen was not announced"
         );
     }
 }

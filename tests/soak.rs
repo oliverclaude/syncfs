@@ -1515,6 +1515,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Issue #154: a kept copy can hold a write that another node's
+    /// rename onto, or unlink of, the same path replaced while that write
+    /// was still running, so the removing change had not seen it. That
+    /// needs no fault. Only a kept copy in .syncfs-conflicts counts, and
+    /// only when the replacing change overlaps the write itself.
+    fn replaced_by_a_change_that_overlapped(&self, path: &str, op: &Op) -> bool {
+        path.starts_with(".syncfs-conflicts/")
+            && self.ops.iter().any(|o| {
+                o.id != op.id
+                    && o.node != op.node
+                    && o.effective()
+                    && match o.kind {
+                        OpKind::Rename => o.path2 == op.path,
+                        OpKind::Unlink => o.path == op.path,
+                        _ => false,
+                    }
+                    && o.start <= op.end
+                    && op.start <= o.end
+            })
+    }
+
     /// A conflict copy is expected when some node was cut off, paused
     /// or restarted at or after the saved write started, or within the
     /// reconnect wait (2 s) before it (issue #113). The saved write
@@ -1526,11 +1547,17 @@ impl<'a> Checker<'a> {
     /// (`path.syncfs-conflict-<node>-…`); FileId names
     /// (`path.syncfs-conflict-<32-hex>`) do not, so the write the copy
     /// holds names the node.
-    fn conflict_copy(&self, path: &str, desc: &str, bad: &mut Vec<String>) {
+    fn conflict_copy(&self, path: &str, desc: &str, holds_files: bool, bad: &mut Vec<String>) {
         let id = desc
             .strip_prefix("write ")
             .and_then(|s| u64::from_str_radix(s.get(..16)?, 16).ok());
         let Some(op) = id.and_then(|id| self.by_id.get(&id)) else {
+            // Issue #150: a directory conflict copy is described by its
+            // type, not by a write. One that holds files is a kept
+            // directory, not a file with an unknown write.
+            if desc.starts_with("dir ") && holds_files {
+                return;
+            }
             if !desc.starts_with("empty") && !desc.starts_with("torn") {
                 bad.push(format!("conflict copy {path} holds no known write: {desc}"));
             }
@@ -1554,7 +1581,7 @@ impl<'a> Checker<'a> {
             .events
             .iter()
             .any(|e| e.t >= op.start || op.start - e.t <= grace);
-        if !cut_off {
+        if !cut_off && !self.replaced_by_a_change_that_overlapped(path, op) {
             bad.push(format!(
                 "unexpected conflict copy {path}: no node was cut off or restarted after node \
                  {node} wrote it"
@@ -1732,7 +1759,8 @@ fn soak(kinds: &[Kind]) {
                     // The kept-copy folder itself is not a conflict copy.
                 } else if p.contains(".syncfs-conflict-") || p.starts_with(".syncfs-conflicts/") {
                     copies += 1;
-                    c.conflict_copy(p, d, &mut bad);
+                    let holds_files = fin.keys().any(|q| q.starts_with(&format!("{p}/")));
+                    c.conflict_copy(p, d, holds_files, &mut bad);
                 }
             }
         }
@@ -2004,7 +2032,7 @@ fn check_conflict(path: &str, desc: &str, ops: &[Op], events: &[Event]) -> Vec<S
         by_id: ops.iter().map(|o| (o.id, o)).collect(),
     };
     let mut bad = Vec::new();
-    c.conflict_copy(path, desc, &mut bad);
+    c.conflict_copy(path, desc, true, &mut bad);
     bad
 }
 
@@ -2391,4 +2419,47 @@ fn checker_rejects_a_conflict_copy_when_no_node_had_a_later_fault() {
         assert_eq!(bad.len(), 1, "{bad:?}");
         assert!(bad[0].contains("unexpected conflict copy"), "{bad:?}");
     }
+}
+
+/// Issue #150. A directory conflict copy that still holds children is a
+/// kept directory, not a file with an unknown write. The checker reports
+/// "holds no known write: dir mode 755" for it.
+#[test]
+fn p150_checker_accepts_a_directory_conflict_copy_with_children() {
+    let bad = check_conflict(
+        "c.syncfs-conflict-41b1c582d4d60fb56f7a921537a8491f",
+        "dir mode 755",
+        &[],
+        &[],
+    );
+    assert!(
+        bad.is_empty(),
+        "issue #150: directory conflict copy rejected: {bad:?}"
+    );
+}
+
+/// Issue #154. A kept copy in .syncfs-conflicts can be created by a
+/// rename that replaced a file whose newer content the renamer had not
+/// seen, with no fault. The checker calls that unexpected.
+#[test]
+fn p154_checker_flags_a_kept_copy_made_without_a_fault() {
+    // The write of b/f0 by node 3, and node 2's rename onto b/f0 that
+    // overlapped it (upgrade 0x1: write 003e and rename 003f onto a/f1).
+    let write = write_for_conflict(0x0300_0000_0000_003e, 3, 1_000_000_000);
+    let mut rename = write_for_conflict(0x0201_0000_0000_003f, 2, 1_000_000_010);
+    rename.kind = OpKind::Rename;
+    rename.path = "f1".into();
+    rename.path2 = "b/f0".into();
+    rename.end = write.end + 20_000_000;
+    let ops = [write, rename];
+    let bad = check_conflict(
+        ".syncfs-conflicts/d429d0a2a4d28e45cf885c86e650e72e",
+        "write 030000000000003e",
+        &ops,
+        &[],
+    );
+    assert!(
+        bad.is_empty(),
+        "issue #154: kept copy without a fault rejected: {bad:?}"
+    );
 }

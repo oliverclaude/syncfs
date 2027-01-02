@@ -18,6 +18,32 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2027-01-02: #155: file live on one node, only its kept copy on the others, option 1 chosen by Claude
+
+**Issue:** [#155](https://github.com/oliverclaude/syncfs/issues/155). Status: decided, not yet merged. Chosen by Claude 2027-01-02 13:09 SAST. No protocol change.
+
+- 1. When a node has a file only as a kept copy in `.syncfs-conflicts`, and a connected peer has the same file live at a path with exactly the same bytes, the node renames its kept copy to that live path and clears the kept marker. No transfer.
+- 2. Same condition, but the node drops its kept copy and copies the live file from the peer. Extra transfer.
+- 3. Leave it for now.
+- **Chosen by Claude: option 1.** If something else occupies the live path here, or its directory is missing here, the copy stays and this is logged.
+
+## 2027-01-02: #149, #150, #153, #154: kept copies left on one node and soak leftovers
+
+**Issues:** [#149](https://github.com/oliverclaude/syncfs/issues/149), [#150](https://github.com/oliverclaude/syncfs/issues/150), [#153](https://github.com/oliverclaude/syncfs/issues/153), [#154](https://github.com/oliverclaude/syncfs/issues/154). Status: decided, not yet merged. No protocol change.
+
+**#149 case 1 (partition,kill 0x2 r1): a kept copy beside the same file live under another name.** Chosen by Claude (2027-01-02 08:55 SAST, confirmed 10:09 SAST): drop the kept copy only when its content matches the live file exactly. If one inode has both names (a hard link), removing the kept name is enough.
+
+**#149 case 2 (partition,kill 0x7 r1): a kept copy that is the only name left here, while the other nodes deleted the file.**
+- Earlier option 3 (08:55 SAST): the keeper re-announces the copy so every node restores it.
+- Option A (10:09 SAST): instead of re-announcing, the keeper drops its kept copy once it learns that the deletion covered or saw that content version. Same "the deleter saw it" rule as #43 D2 A and group 1 D1 A, applied in reverse. Content newer than the deletion, or outside its history, stays.
+- **Chosen by Claude: option A, 2027-01-02 10:09 SAST.** The re-announce was dropped because the deleters had seen the content: in 0x7 the kept copy and the deletion are both version 3.3, and a Preserve of that version does not restore a file deleted at the same version.
+
+**#153:** plain fix. When the conflict name a file is sidelined to already exists on disk but is not indexed, reuse it if it has exactly the same bytes, otherwise move it aside under `.syncfs/`, then finish the create.
+
+**#150:** plain fix, soak checker only. Accept a directory conflict copy that holds files.
+
+**#154:** plain fix, soak checker only. Accept a kept copy in `.syncfs-conflicts` whose content is a known write replaced by another node's rename onto, or unlink of, the same path while the write was running, even with no fault.
+
 ## 2027-01-02: #146: name collision for the kept-copy folder .syncfs-conflicts, options 2+3 chosen by Claude
 
 **Issue:** [#146](https://github.com/oliverclaude/syncfs/issues/146). Status: decided, not yet merged. Answer given around 2026-12-30/2027-01-02, recorded 2027-01-02. No protocol change.

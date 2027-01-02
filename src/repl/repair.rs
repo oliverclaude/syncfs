@@ -295,7 +295,7 @@ enum Done {
 /// start, and then at most every [`PASS_EVERY`]. Waits on the condition
 /// variable (with a timeout, so shutdown is seen), no busy rescan.
 pub(crate) fn repair_loop(weak: Weak<Repl>) {
-    let mut logged = HashSet::new();
+    let mut logged = std::collections::HashSet::new();
     let mut last: Option<Instant> = None;
     loop {
         let Some(r) = weak.upgrade() else { return };
@@ -833,5 +833,161 @@ mod tests {
             restored.is_empty(),
             "restored content whose history shows the deletion saw it: {restored:?}"
         );
+    }
+
+    fn names155(root: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                let rel = p.strip_prefix(root).unwrap().display().to_string();
+                if rel == ".syncfs" {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn kept155(n: &Node, id: FileId, body: &[u8]) -> Vec<u8> {
+        let kept = b".syncfs-conflicts/".to_vec();
+        std::fs::create_dir_all(n.backing.path().join(".syncfs-conflicts")).unwrap();
+        let mut name = kept;
+        name.extend_from_slice(
+            &id.0
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into_bytes(),
+        );
+        std::fs::write(
+            n.backing
+                .path()
+                .join(String::from_utf8_lossy(&name).as_ref()),
+            body,
+        )
+        .unwrap();
+        let mut st = n.repl.state();
+        st.index.insert(&name, id);
+        st.index.take_version(id, v(18, 3), &[]);
+        st.index.mark_kept_after(
+            id,
+            crate::repl::files::Deletion {
+                version: Some(v(18, 3)),
+                lineage: vec![],
+                seen: None,
+            },
+        );
+        name
+    }
+
+    /// Issue #155 (partition,kill 0x4 shape). Node 1 has the file live at
+    /// b/f0. Node 2 has the same file, same bytes, only as its kept copy.
+    /// Node 2 renames the kept copy to b/f0 and clears the kept marker.
+    #[test]
+    fn p155_kept_copy_moves_to_the_live_path_a_peer_has_with_the_same_bytes() {
+        let (a, b) = two();
+        a.net.set_protocol_for_test(9);
+        b.net.set_protocol_for_test(9);
+        let id = FileId([0x6b; 16]);
+        std::fs::create_dir(a.backing.path().join("b")).unwrap();
+        std::fs::write(a.backing.path().join("b/f0"), b"same content").unwrap();
+        {
+            let mut st = a.repl.state();
+            st.index.insert(b"b/f0", id);
+            st.index.take_version(id, v(18, 3), &[]);
+        }
+        kept155(&b, id, b"same content");
+        std::fs::create_dir(b.backing.path().join("b")).unwrap();
+        let mut logged = std::collections::HashSet::new();
+        b.repl.place_winners(&mut logged);
+        let names = names155(b.backing.path());
+        eprintln!("p155 node 2 names {names:?}");
+        assert!(
+            b.backing.path().join("b/f0").exists(),
+            "issue #155: kept copy not moved to the live path: {names:?}"
+        );
+        assert_eq!(
+            std::fs::read(b.backing.path().join("b/f0")).unwrap(),
+            b"same content"
+        );
+        assert_eq!(b.repl.state().index.get(b"b/f0"), Some(id));
+        assert!(
+            b.repl.state().index.kept_after(&id).is_none(),
+            "issue #155: kept marker not cleared"
+        );
+        // Running again changes nothing: no ping-pong.
+        b.repl.place_winners(&mut logged);
+        a.repl.place_winners(&mut logged);
+        assert!(b.backing.path().join("b/f0").exists());
+        assert!(a.backing.path().join("b/f0").exists());
+    }
+
+    /// Issue #155: if another file occupies the live path here, the kept
+    /// copy stays.
+    #[test]
+    fn p155_kept_copy_stays_when_the_live_path_is_taken_here() {
+        let (a, b) = two();
+        a.net.set_protocol_for_test(9);
+        b.net.set_protocol_for_test(9);
+        let id = FileId([0x6b; 16]);
+        let other = FileId([0x6c; 16]);
+        std::fs::create_dir(a.backing.path().join("b")).unwrap();
+        std::fs::write(a.backing.path().join("b/f0"), b"same content").unwrap();
+        {
+            let mut st = a.repl.state();
+            st.index.insert(b"b/f0", id);
+            st.index.take_version(id, v(18, 3), &[]);
+        }
+        let kept = kept155(&b, id, b"same content");
+        std::fs::create_dir(b.backing.path().join("b")).unwrap();
+        std::fs::write(b.backing.path().join("b/f0"), b"other file").unwrap();
+        b.repl.state().index.insert(b"b/f0", other);
+        b.repl.place_winners(&mut std::collections::HashSet::new());
+        assert!(
+            b.backing
+                .path()
+                .join(String::from_utf8_lossy(&kept).as_ref())
+                .exists(),
+            "issue #155: kept copy moved onto an occupied path"
+        );
+        assert_eq!(
+            std::fs::read(b.backing.path().join("b/f0")).unwrap(),
+            b"other file"
+        );
+    }
+
+    /// Issue #155: a peer's live copy with different bytes does not move
+    /// the kept copy.
+    #[test]
+    fn p155_kept_copy_stays_when_the_peers_live_file_differs() {
+        let (a, b) = two();
+        a.net.set_protocol_for_test(9);
+        b.net.set_protocol_for_test(9);
+        let id = FileId([0x6b; 16]);
+        std::fs::create_dir(a.backing.path().join("b")).unwrap();
+        std::fs::write(a.backing.path().join("b/f0"), b"different content").unwrap();
+        {
+            let mut st = a.repl.state();
+            st.index.insert(b"b/f0", id);
+            st.index.take_version(id, v(18, 3), &[]);
+        }
+        let kept = kept155(&b, id, b"same content");
+        b.repl.place_winners(&mut std::collections::HashSet::new());
+        assert!(
+            b.backing
+                .path()
+                .join(String::from_utf8_lossy(&kept).as_ref())
+                .exists(),
+            "issue #155: kept copy moved although the peer's file differs"
+        );
+        assert!(!b.backing.path().join("b/f0").exists());
     }
 }
