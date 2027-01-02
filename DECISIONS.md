@@ -18,6 +18,15 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2027-01-02: #155: file live on one node, only its kept copy on the others, option 1 chosen by Claude
+
+**Issue:** [#155](https://github.com/oliverclaude/syncfs/issues/155). Status: decided, not yet merged. Chosen by Claude 2027-01-02 13:09 SAST. No protocol change.
+
+- 1. When a node has a file only as a kept copy in `.syncfs-conflicts`, and a connected peer has the same file live at a path with exactly the same bytes, the node renames its kept copy to that live path and clears the kept marker. No transfer.
+- 2. Same condition, but the node drops its kept copy and copies the live file from the peer. Extra transfer.
+- 3. Leave it for now.
+- **Chosen by Claude: option 1.** If something else occupies the live path here, or its directory is missing here, the copy stays and this is logged.
+
 ## 2027-01-02: #149, #150, #153, #154: kept copies left on one node and soak leftovers
 
 **Issues:** [#149](https://github.com/oliverclaude/syncfs/issues/149), [#150](https://github.com/oliverclaude/syncfs/issues/150), [#153](https://github.com/oliverclaude/syncfs/issues/153), [#154](https://github.com/oliverclaude/syncfs/issues/154). Status: decided, not yet merged. No protocol change.
