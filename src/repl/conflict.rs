@@ -264,6 +264,7 @@ impl Repl {
             self.cv.notify_all();
             return Ok(name);
         } else if self.backing.exists(path) {
+            self.clear_unindexed_sideline(path, &name)?;
             self.backing.copy_file(path, &name)?;
             if let Err(e) = self.backing.remove(path, false) {
                 if e.kind() != io::ErrorKind::NotFound {
@@ -293,6 +294,61 @@ impl Repl {
         drop(st);
         self.cv.notify_all();
         Ok(name)
+    }
+
+    /// Issue #153. The conflict name a file is sidelined to can already
+    /// exist on disk without being indexed (a leftover). Copying onto it
+    /// fails with EEXIST and the entry is retried forever. If the leftover
+    /// is a regular file with exactly the bytes of `path`, it is the same
+    /// leftover: remove it, and the copy puts the same bytes back. Any
+    /// other unindexed file at that name is moved aside, so nothing is
+    /// lost, and the copy can be made.
+    fn clear_unindexed_sideline(&self, path: &[u8], name: &[u8]) -> io::Result<()> {
+        if self.state().index.get(name).is_some() || !self.backing.exists(name) {
+            return Ok(());
+        }
+        let kind = self
+            .backing
+            .stat(name)
+            .ok()
+            .as_ref()
+            .map(super::backing::kind_of);
+        let same = kind == Some(NodeKind::File)
+            && matches!(
+                (self.read_all(path), self.read_all(name)),
+                (Ok(a), Ok(b)) if a == b
+            );
+        if same {
+            self.backing.remove(name, false)?;
+        } else {
+            // Under .syncfs, which the soak checker and users do not list,
+            // so a leftover only this node has does not stop convergence.
+            let base = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
+            let mut aside = b".syncfs/unindexed-".to_vec();
+            aside.extend_from_slice(base);
+            let mut n = 0;
+            while self.backing.exists(&aside) || self.state().index.get(&aside).is_some() {
+                n += 1;
+                aside = b".syncfs/unindexed-".to_vec();
+                aside.extend_from_slice(base);
+                aside.extend_from_slice(format!("-{n}").as_bytes());
+            }
+            self.backing.rename(name, &aside, libc::RENAME_NOREPLACE)?;
+            log::warn!(
+                "replication: moved unindexed {} aside to {}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(&aside)
+            );
+        }
+        self.invalidate_entry(name);
+        Ok(())
+    }
+
+    fn read_all(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut v = Vec::new();
+        self.backing.open_read(path)?.read_to_end(&mut v)?;
+        Ok(v)
     }
 
     /// `path` already names another file: pick a winner by Version (seq,
