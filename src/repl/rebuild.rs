@@ -481,8 +481,10 @@ impl Repl {
                     return true;
                 }
                 Err(e) if super::fresh::is_removed(&e) => {
-                    self.rebuild_file_done(&id);
-                    return true;
+                    // Gone on this peer, but another data peer may still
+                    // hold it. Count it as absent and keep looking.
+                    absent += 1;
+                    log::debug!("rebuild: {id} from node {s}: {e}");
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     absent += 1;
@@ -491,9 +493,10 @@ impl Repl {
                 Err(e) => log::debug!("rebuild: {id} from node {s}: {e}"),
             }
         }
-        if absent > 0 && absent == sources.len() {
-            // Gone everywhere since the listing; a later entry says what
-            // happened.
+        if absent > 0 && absent == sources.len() && self.every_data_peer_connected() {
+            // Gone on every data peer, and every data peer is connected
+            // and said so. Drop the unfetched placeholder (issue #147).
+            self.drop_rebuild_placeholder(&id);
             self.rebuild_file_done(&id);
             return true;
         }
@@ -641,6 +644,53 @@ fn fill(weak: Weak<Repl>, queue: std::sync::Arc<std::sync::Mutex<VecDeque<FileId
                 drop(r);
                 std::thread::sleep(Duration::from_millis(500));
             }
+        }
+    }
+}
+
+impl Repl {
+    /// Every configured peer that stores data has a session. A peer whose
+    /// role is not known yet counts as a data peer.
+    fn every_data_peer_connected(&self) -> bool {
+        let snap = self.net.snapshot();
+        self.peers.iter().all(|p| {
+            let role = snap.peers.iter().find(|x| x.id == *p).and_then(|x| x.role);
+            if role.is_some_and(|r| !r.data) {
+                return true;
+            }
+            self.net.session_of(*p) != 0
+        })
+    }
+
+    /// Removes the sparse placeholder of a file no data peer has.
+    fn drop_rebuild_placeholder(&self, id: &FileId) {
+        if !self.rebuild_missing(id) {
+            return;
+        }
+        let paths = self
+            .state()
+            .index
+            .rec(id)
+            .map(|r| r.paths.clone())
+            .unwrap_or_default();
+        for path in paths {
+            match self.backing.remove(&path, false) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    log::debug!(
+                        "rebuild: cannot remove placeholder {}: {e}",
+                        String::from_utf8_lossy(&path)
+                    );
+                    continue;
+                }
+            }
+            self.state().index.remove_path(&path);
+            self.invalidate_entry(&path);
+            log::info!(
+                "rebuild: removed unfetched placeholder {}",
+                String::from_utf8_lossy(&path)
+            );
         }
     }
 }

@@ -18,6 +18,36 @@ known. Each entry should have:
 Do not invent options or reasons. If a choice is not in `main` yet,
 say so (`decided, not yet merged` or `decided, not yet implemented`).
 
+## 2027-01-02: #146: name collision for the kept-copy folder .syncfs-conflicts, options 2+3 chosen by Claude
+
+**Issue:** [#146](https://github.com/oliverclaude/syncfs/issues/146). Status: decided, not yet merged. Answer given around 2026-12-30/2027-01-02, recorded 2027-01-02. No protocol change.
+
+**Location (2026-12-30 13:16):** kept copies of deleted files go in the hidden folder `.syncfs-conflicts/` at the mount root, as `.syncfs-conflicts/<file id hex>`. Rename, link and create conflict copies stay unchanged.
+
+**If a user file or symlink named `.syncfs-conflicts` already exists at the root:**
+- 1. Leave the user's file alone and keep the old kept-copy names while the name is taken.
+- 2. Rename the user's file aside deterministically on every node, to `.syncfs-conflicts.syncfs-conflict-<its file id hex>`, journaled so it replicates, and log a warning.
+- 3. Reserve the name from now on: creating, renaming onto, linking, mkdir or symlinking `.syncfs-conflicts` at the root by users fails with an error, the same way as the reserved `.syncfs`.
+- **Chosen by Claude: 2+3.** An existing user directory with that name is used as the folder.
+
+## 2026-12-30: #140, #146, #147, #148: kept conflict names and rebuild placeholders, #146 B and #147 A chosen by Claude
+
+**Issues:** [#140](https://github.com/oliverclaude/syncfs/issues/140), [#146](https://github.com/oliverclaude/syncfs/issues/146), [#147](https://github.com/oliverclaude/syncfs/issues/147), [#148](https://github.com/oliverclaude/syncfs/issues/148). Status: decided, not yet merged. Decided 2026-12-30 12:25 SAST. No protocol change.
+
+**#146: kept copies of one file ending up under different conflict names.**
+- A. Carry the keeper's chosen name in the Preserve entry. Does not cover restores from Data, and adding a field is a protocol change.
+- B. Name kept conflict copies from the FileId only (`syncfs-conflict-<file id hex>` at the root; location chosen by Claude 2026-12-30 13:16: hidden `.syncfs-conflicts/` folder, so `.syncfs-conflicts/<file id hex>`). Keep the `kept_after` marker so placement never moves them back. Existing old-style kept copies are renamed once, locally, the same way on every node.
+- C. Restorers rename later. Extra visible rename; depends on Preserve carrying the keeper's name.
+- **Chosen by Claude: B.**
+
+**#147: leftover conflict copies after partition and upgrade soaks.**
+- A. Fix the known parts now and file a new issue for the two unexplained partition cases (0x2 r1, 0x7 r1).
+- **Chosen by Claude: A.** The unexplained cases are #149.
+
+**#147 upgrade: plain fix.** A rebuild placeholder is deleted only when every data peer is connected and says the file is absent or removed.
+
+**#148 / #140: plain fix.** The soak harness opens files with `O_CLOEXEC`, so a restarted daemon does not inherit an open descriptor and keep its lock.
+
 ## 2026-12-30: #8, #126, #139, #142: Stale locked reads and rename races, Q1 A, Q2 A and Q3 A chosen by Claude
 
 **Issues:** [#8](https://github.com/oliverclaude/syncfs/issues/8), [#126](https://github.com/oliverclaude/syncfs/issues/126), [#139](https://github.com/oliverclaude/syncfs/issues/139), [#142](https://github.com/oliverclaude/syncfs/issues/142). Status: decided, not yet merged. Decided 2026-12-30 07:19 SAST. Applies to protocol 9; no protocol change.

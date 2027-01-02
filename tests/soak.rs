@@ -644,7 +644,7 @@ fn run_op(root: &OwnedFd, op: &mut Op, rng: &mut Rng) {
             match rustix::fs::openat(
                 d,
                 &op.path,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
                 mode,
             ) {
                 Err(e) => first(e),
@@ -654,32 +654,36 @@ fn run_op(root: &OwnedFd, op: &mut Op, rng: &mut Rng) {
                 },
             }
         }
-        OpKind::Rmw => match rustix::fs::openat(d, &op.path, OFlags::RDWR, mode) {
-            Err(e) => first(e),
-            Ok(fd) => {
-                let r = read_all(&fd).and_then(|data| {
-                    op.seen = Some(identify(&data));
-                    let new = content(op.id);
-                    write_all(&fd, &new, rng)?;
-                    rustix::fs::ftruncate(&fd, new.len() as u64)
-                });
-                match r.and_then(|_| close(fd)) {
-                    Ok(()) => Outcome::Ok,
-                    Err(e) => later(e),
+        OpKind::Rmw => {
+            match rustix::fs::openat(d, &op.path, OFlags::RDWR | OFlags::CLOEXEC, mode) {
+                Err(e) => first(e),
+                Ok(fd) => {
+                    let r = read_all(&fd).and_then(|data| {
+                        op.seen = Some(identify(&data));
+                        let new = content(op.id);
+                        write_all(&fd, &new, rng)?;
+                        rustix::fs::ftruncate(&fd, new.len() as u64)
+                    });
+                    match r.and_then(|_| close(fd)) {
+                        Ok(()) => Outcome::Ok,
+                        Err(e) => later(e),
+                    }
                 }
             }
-        },
-        OpKind::Read => match rustix::fs::openat(d, &op.path, OFlags::RDONLY, mode) {
-            Err(e) => Outcome::NoEffect(e),
-            Ok(fd) => match read_all(&fd) {
-                Ok(data) => {
-                    op.seen = Some(identify(&data));
-                    let _ = close(fd);
-                    Outcome::Ok
-                }
+        }
+        OpKind::Read => {
+            match rustix::fs::openat(d, &op.path, OFlags::RDONLY | OFlags::CLOEXEC, mode) {
                 Err(e) => Outcome::NoEffect(e),
-            },
-        },
+                Ok(fd) => match read_all(&fd) {
+                    Ok(data) => {
+                        op.seen = Some(identify(&data));
+                        let _ = close(fd);
+                        Outcome::Ok
+                    }
+                    Err(e) => Outcome::NoEffect(e),
+                },
+            }
+        }
         OpKind::Unlink => match rustix::fs::unlinkat(d, &op.path, rustix::fs::AtFlags::empty()) {
             Ok(()) => Outcome::Ok,
             Err(e) => first(e),
@@ -1724,7 +1728,9 @@ fn soak(kinds: &[Kind]) {
             }
             for (p, d) in fin {
                 c.intact(p, d, &mut bad);
-                if p.contains(".syncfs-conflict-") {
+                if p == ".syncfs-conflicts" {
+                    // The kept-copy folder itself is not a conflict copy.
+                } else if p.contains(".syncfs-conflict-") || p.starts_with(".syncfs-conflicts/") {
                     copies += 1;
                     c.conflict_copy(p, d, &mut bad);
                 }

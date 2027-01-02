@@ -1878,6 +1878,11 @@ mod tests {
         }
     }
 
+    /// Kept across a deletion: named from the FileId only (#146 B).
+    fn kept_name(id: FileId) -> Vec<u8> {
+        super::preserve::kept_conflict_name(b"", id)
+    }
+
     fn conflict(path: &[u8], id: FileId) -> Vec<u8> {
         super::super::conflict::fileid_conflict_name(path, id)
     }
@@ -3495,6 +3500,19 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n != ".syncfs")
             .collect();
+        // The kept-copy folder is listed by its entries
+        // (.syncfs-conflicts/<file id hex>), not as itself.
+        if let Some(i) = names.iter().position(|n| n == ".syncfs-conflicts") {
+            names.remove(i);
+            if let Ok(rd) = std::fs::read_dir(b.join(".syncfs-conflicts")) {
+                for e in rd.flatten() {
+                    names.push(format!(
+                        ".syncfs-conflicts/{}",
+                        e.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
         names.sort();
         names
     }
@@ -3941,7 +3959,7 @@ mod tests {
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(read(&h, b"f").as_deref(), Some(b"other file".as_slice()));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
         assert_eq!(h.repl.state().index.tombstone(&X43), None);
@@ -3952,7 +3970,7 @@ mod tests {
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 4, &[1])));
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
         assert_eq!(h.repl.state().index.version(&X43), Some(ver(3)));
@@ -3966,7 +3984,7 @@ mod tests {
         );
         ok43(h.repl.apply(2, 2, &preserve43(3)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)),
+            read(&h, &kept_name(X43)),
             None,
             "{:?}",
             names_in(h.backing.path())
@@ -3985,7 +4003,7 @@ mod tests {
         }
         ok43(h.repl.apply(2, 2, &e));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 3\n".as_slice())
         );
     }
@@ -3997,7 +4015,7 @@ mod tests {
         h.repl.state().index.set_stamp(X43, 1, 9);
         ok43(h.repl.apply_with_deps(3, 3, &[], &remove43(X43, 3, &[1])));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"changed here".as_slice())
         );
         let p = preserved43(&h);
@@ -4012,7 +4030,7 @@ mod tests {
         );
         ok43(deleter.repl.apply(1, 1, &p[0]));
         assert_eq!(
-            read(&deleter, &conflict(b"f", X43)).as_deref(),
+            read(&deleter, &kept_name(X43)).as_deref(),
             Some(b"changed here".as_slice())
         );
 
@@ -4161,7 +4179,7 @@ mod tests {
         // Version 4 is not in that deleter's lineage, nor is newer version 7.
         ok43(h.repl.apply(2, 2, &preserve43(4)));
         assert_eq!(
-            read(&h, &conflict(b"f", X43)).as_deref(),
+            read(&h, &kept_name(X43)).as_deref(),
             Some(b"kept version 4\n".as_slice())
         );
     }
@@ -4614,6 +4632,167 @@ mod tests {
             observed,
             Some(Some(v1)),
             "issue #126: apply_data recorded v2 before calling invalidate(&path)"
+        );
+    }
+
+    fn p146_walk(root: &std::path::Path) -> Vec<String> {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let p = e.path();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                if rel == ".syncfs" {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Issue #146. The node that still has the file learns of the deletion
+    /// from a Remove whose path is not the path the file has here, so it
+    /// keeps the file under the conflict name of the Remove path. A node
+    /// that had already deleted the file restores it from a Preserve or
+    /// Data that names the path the keeper had, so it uses that path's
+    /// conflict name.
+    #[test]
+    fn p146_kept_file_gets_one_conflict_name_when_local_path_differs() {
+        use crate::net::wire::PreservedContent;
+        let remove = Entry::Remove {
+            id: Some(X43),
+            path: b"f3".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: vec![ver(1)],
+            last_link: true,
+        };
+
+        let keeper = start43(9);
+        put(&keeper, b"b/f1", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        let keeper_names = p146_walk(keeper.backing.path());
+        eprintln!("keeper {keeper_names:?}");
+
+        let other = start43(9);
+        put(&other, b"f3", X43, Some(ver(1)), b"old");
+        ok43(other.repl.apply_with_deps(3, 3, &[], &remove));
+        eprintln!("other after remove {:?}", p146_walk(other.backing.path()));
+        std::fs::create_dir_all(other.backing.path().join("b")).unwrap();
+        let preserve = Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+            id: X43,
+            path: b"b/f1".to_vec(),
+            version: Some(ver(2)),
+            lineage: vec![ver(1)],
+            changed: Some((1, 9)),
+            kind: NodeKind::File,
+            attrs: Attrs {
+                mode: 0o644,
+                ..Attrs::default()
+            },
+            rdev: 0,
+            xattrs: Vec::new(),
+            content: PreservedContent::Inline(b"kept".to_vec()),
+        }));
+        ok43(other.repl.apply(1, 1, &preserve));
+        let other_names = p146_walk(other.backing.path());
+        eprintln!("other {other_names:?}");
+        let kc: Vec<_> = keeper_names
+            .iter()
+            .filter(|n| n.contains("syncfs-conflict"))
+            .cloned()
+            .collect();
+        let oc: Vec<_> = other_names
+            .iter()
+            .filter(|n| n.contains("syncfs-conflict"))
+            .cloned()
+            .collect();
+        assert_eq!(kc, oc, "issue #146: kept file has different conflict names");
+    }
+
+    /// Issue #152. A peer that still has the file when the Preserve
+    /// arrives leaves it at its live path. If that path is later replaced,
+    /// the kept content must still be in .syncfs-conflicts.
+    #[test]
+    fn p152_peer_that_still_has_the_file_keeps_the_preserved_copy() {
+        use crate::net::wire::PreservedContent;
+        let remove = Entry::Remove {
+            id: Some(X43),
+            path: b"b/f1".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: vec![ver(1)],
+            last_link: true,
+        };
+        let keeper = start43(9);
+        put(&keeper, b"b/f1", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        let preserved = preserved43(&keeper);
+        eprintln!(
+            "keeper {:?} preserves {}",
+            p146_walk(keeper.backing.path()),
+            preserved.len()
+        );
+
+        let peer = start43(9);
+        put(&peer, b"b/f1", X43, Some(ver(2)), b"kept");
+        peer.repl.state().index.set_stamp(X43, 1, 9);
+        let preserve = if let Some(e) = preserved.first() {
+            e.clone()
+        } else {
+            Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+                id: X43,
+                path: kept_name(X43),
+                version: Some(ver(2)),
+                lineage: vec![ver(1)],
+                changed: Some((1, 9)),
+                kind: NodeKind::File,
+                attrs: Attrs {
+                    mode: 0o644,
+                    ..Attrs::default()
+                },
+                rdev: 0,
+                xattrs: Vec::new(),
+                content: PreservedContent::Inline(b"kept".to_vec()),
+            }))
+        };
+        ok43(peer.repl.apply(1, 1, &preserve));
+        eprintln!("peer after preserve {:?}", p146_walk(peer.backing.path()));
+        // Later b/f1 is replaced by a rename of b/f0.
+        put(&peer, b"b/f0", Y43, Some(ver(4)), b"other");
+        let rename = Entry::Rename {
+            id: Some(Y43),
+            from: b"b/f0".to_vec(),
+            to: b"b/f1".to_vec(),
+            flags: 0,
+            replaced: Some(crate::net::wire::Replaced::File(X43)),
+        };
+        ok43(peer.repl.apply_with_deps(1, 5, &[], &rename));
+        let names = p146_walk(peer.backing.path());
+        eprintln!("peer after rename {:?}", names);
+        put(&keeper, b"b/f0", Y43, Some(ver(4)), b"other");
+        let rename_k = Entry::Rename {
+            id: Some(Y43),
+            from: b"b/f0".to_vec(),
+            to: b"b/f1".to_vec(),
+            flags: 0,
+            replaced: Some(crate::net::wire::Replaced::File(X43)),
+        };
+        ok43(keeper.repl.apply_with_deps(1, 5, &[], &rename_k));
+        eprintln!("keeper after rename {:?}", p146_walk(keeper.backing.path()));
+        let want = String::from_utf8(kept_name(X43)).unwrap();
+        assert!(
+            names.iter().any(|n| n == &want),
+            "issue #152: peer lost the kept copy: {names:?}"
         );
     }
 }

@@ -70,6 +70,7 @@ impl Repl {
     /// `logged`: what was logged already, so a pair that stays deferred
     /// is logged once.
     pub(crate) fn place_winners(&self, logged: &mut HashSet<(Vec<u8>, &'static str)>) -> Pass {
+        self.rename_old_kept_copies();
         let pairs: Vec<(Vec<u8>, FileId, Vec<u8>)> = {
             let st = self.state();
             st.index
@@ -429,6 +430,81 @@ pub(crate) fn placement_loop(weak: Weak<Repl>) {
             }
         } else {
             retry = false;
+        }
+    }
+}
+
+impl Repl {
+    /// Old kept copies sit at path.syncfs-conflict-fileid. Their
+    /// name depends on the path this node knew, so nodes can disagree
+    /// (issue #146). Move each one kept across a deletion (kept_after)
+    /// to syncfs-conflict-fileid at the root, once. Every node does
+    /// the same locally; nothing is journaled.
+    fn rename_old_kept_copies(&self) {
+        let jobs: Vec<(FileId, Vec<u8>)> = {
+            let st = self.state();
+            st.index
+                .files()
+                .filter_map(|(id, rec)| {
+                    st.index.kept_after(id)?;
+                    let suffix = fileid_conflict_name(b"", *id);
+                    let root = crate::repl::apply::preserve::root_kept_name(*id);
+                    rec.paths.iter().find_map(|p| {
+                        let old_style = p.len() > suffix.len() && p.ends_with(&suffix);
+                        (old_style || *p == root).then(|| (*id, p.clone()))
+                    })
+                })
+                .collect()
+        };
+        for (id, from) in jobs {
+            let to = crate::repl::apply::preserve::kept_conflict_name(b"", id);
+            let Some(_g) = self.try_hold_both(id, None) else {
+                continue;
+            };
+            {
+                let st = self.state();
+                if st.locked_here.contains_key(&id) || st.sessions.contains_key(&id) {
+                    continue;
+                }
+            }
+            if let Err(e) = self.ensure_kept_dir() {
+                log::debug!("replication: cannot make the kept-copy folder: {e}");
+                return;
+            }
+            {
+                let st = self.state();
+                if st.index.get(&to).is_some_and(|k| k != id) {
+                    continue;
+                }
+            }
+            if self.backing.exists(&to) && self.state().index.get(&to) != Some(id) {
+                continue;
+            }
+            match self.backing.rename(&from, &to, libc::RENAME_NOREPLACE) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    log::debug!(
+                        "replication: cannot rename kept copy {} to {}: {e}",
+                        String::from_utf8_lossy(&from),
+                        String::from_utf8_lossy(&to)
+                    );
+                    continue;
+                }
+            }
+            self.note_moved(&from, None);
+            self.invalidate_entry(&from);
+            self.invalidate_entry(&to);
+            let mut st = self.state();
+            st.index.insert(&to, id);
+            if st.index.get(&from) == Some(id) {
+                st.index.remove_path(&from);
+            }
+            log::info!(
+                "replication: renamed kept copy {} to {}",
+                String::from_utf8_lossy(&from),
+                String::from_utf8_lossy(&to)
+            );
         }
     }
 }

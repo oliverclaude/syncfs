@@ -233,6 +233,12 @@ impl<H: WriteHooks> SyncFs<H> {
     fn guard(parent: INodeNo, name: &OsStr) -> Res<()> {
         if virt::is_entry(parent.0, name) {
             Err(Errno::EROFS)
+        } else if parent.0 == ROOT && name.as_bytes() == b".syncfs-conflicts" {
+            // Reserved for content kept across a deletion (#146). Only
+            // user requests come through here; the daemon makes the
+            // folder on the backing directory, and replication applies
+            // remote entries there too.
+            Err(Errno::EROFS)
         } else {
             Ok(())
         }

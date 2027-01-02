@@ -4019,7 +4019,12 @@ fn kept(c: &Cluster, n: u16, name: &str) -> Vec<String> {
     let t = contents(&c.nodes[n as usize - 1].backing());
     let mut v: Vec<String> = t
         .iter()
-        .filter(|(k, _)| *k == name || k.starts_with(&format!("{name}.syncfs-conflict-")))
+        .filter(|(k, _)| {
+            *k == name
+                || k.starts_with(&format!("{name}.syncfs-conflict-"))
+                || (k.starts_with("syncfs-conflict-") && !k.contains('/'))
+                || k.starts_with(".syncfs-conflicts/")
+        })
         .map(|(_, v)| v.clone())
         .collect();
     v.sort();
@@ -5210,4 +5215,271 @@ fn overwrite_after_create_is_visible_under_lock() {
         got2, "from-node-1\n",
         "stale read under lock on node 2: saw {got2:?}"
     );
+}
+
+/// Issue #140: the soak opens files without O_CLOEXEC. A node restarted
+/// while such a descriptor is open inherits it, so the writer's close does
+/// not release the handle. A later rename then moves the still-held path
+/// lock to the destination. After the application closes and renames, no
+/// write session and no path lock should remain.
+#[test]
+fn p140_restarted_node_does_not_keep_a_closed_writers_lock_after_rename() {
+    require_fuse!();
+    use std::os::fd::AsRawFd;
+    use Kind::Mount;
+    let mut c = Cluster::new(&[Mount, Mount, Mount]);
+    c.converge("start");
+    let m1 = c.node(1).mnt();
+    std::fs::write(m1.join("f0"), b"hello").unwrap();
+    c.converge("created");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(m1.join("f0"))
+        .unwrap();
+    // Opened the way tests/soak.rs opens files now: with O_CLOEXEC, so a
+    // restarted daemon does not inherit this descriptor (issue #148).
+    let fd = f.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0);
+    assert_ne!(flags & libc::FD_CLOEXEC, 0, "std opens are close-on-exec");
+    let soak = include_str!("soak.rs");
+    for call in [
+        "OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC",
+        "OFlags::RDWR | OFlags::CLOEXEC",
+        "OFlags::RDONLY | OFlags::CLOEXEC",
+    ] {
+        assert!(
+            soak.contains(call),
+            "issue #148: tests/soak.rs must open with O_CLOEXEC: {call}"
+        );
+    }
+    use std::io::Write;
+    (&f).write_all(b"world").unwrap();
+
+    c.node(3).stop();
+    c.node(3).start();
+    c.converge("node 3 restarted");
+
+    drop(f);
+    std::fs::rename(m1.join("f0"), m1.join("f1")).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+
+    let st = c.node(1).status("replication").unwrap();
+    let sessions = st["open_sessions"].as_u64().unwrap_or(0);
+    assert_eq!(
+        sessions, 0,
+        "issue #140: write session still open after close and rename: {st}"
+    );
+    assert_eq!(st["in_sync"], true, "issue #140: node 1 not in sync: {st}");
+}
+
+/// Issue #147 upgrade: a conflict copy listed in the rebuild tree, then
+/// gone on every peer before it is copied, must not stay as a zero-filled
+/// placeholder on the upgraded node.
+#[test]
+fn p147_upgrade_rebuild_does_not_leave_an_unfetched_conflict_copy() {
+    require_fuse!();
+    use Kind::{Daemon, Mount};
+    let mut c = lock_cluster(&[Mount, Mount, Daemon], "5s", &["f"]);
+    c.node(2).signal(libc::SIGSTOP);
+    std::fs::write(c.node(1).mnt().join("f"), b"from node 1\n").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    c.node(1).kill();
+    c.node(2).signal(libc::SIGCONT);
+    let m2 = c.node(2).mnt();
+    eventually("write on node 2", || {
+        std::fs::write(m2.join("f"), b"from node 2\n")
+    });
+    c.node(1).start();
+    c.converge("node 1 back");
+    wait_same_tree(&c, 1, 2);
+
+    let conflicts = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("syncfs-conflict"))
+            .collect()
+    };
+    let before = conflicts(&c.node(1).backing());
+    assert!(!before.is_empty(), "setup did not make a conflict copy");
+
+    c.node(3).stop();
+    c.node(3).kind = Mount;
+    c.node(3)
+        .env
+        .push(("SYNCFS_TEST_REBUILD_DELAY_MS".into(), "2500".into()));
+    c.node(3).start();
+    // Remove the conflict copies while the upgraded node is still copying.
+    for n in [1u16, 2] {
+        for name in conflicts(&c.node(n).backing()) {
+            let _ = std::fs::remove_file(c.node(n).backing().join(name));
+        }
+    }
+    eventually("rebuild finishes", || {
+        let r = c.node(3).status("replication").unwrap();
+        (r["rebuild"]["active"] == false)
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("still rebuilding"))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let left = conflicts(&c.node(3).backing());
+    let peers: Vec<_> = [1u16, 2]
+        .into_iter()
+        .map(|n| conflicts(&c.node(n).backing()))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "issue #147: upgraded node kept conflict copy {left:?}; peers {peers:?}"
+    );
+}
+
+/// The reserved name .syncfs-conflicts at the mount root refuses user
+/// create, rename, link, mkdir, symlink and remove with EROFS. The
+/// daemon still makes the folder itself, and peers apply that.
+#[test]
+fn reserved_kept_folder_name_refuses_user_changes() {
+    require_fuse!();
+    let mut c = lock_cluster(&[Kind::Mount, Kind::Mount, Kind::Mount], "5s", &["f"]);
+    let m = c.node(1).mnt();
+    let reserved = m.join(".syncfs-conflicts");
+    let erofs = Some(libc::EROFS);
+    assert_eq!(errno(std::fs::write(&reserved, b"user\n")), erofs, "create");
+    assert_eq!(errno(std::fs::create_dir(&reserved)), erofs, "mkdir");
+    assert_eq!(
+        errno(std::os::unix::fs::symlink("f", &reserved)),
+        erofs,
+        "symlink"
+    );
+    assert_eq!(
+        errno(std::fs::rename(m.join("f"), &reserved)),
+        erofs,
+        "rename onto"
+    );
+    assert_eq!(
+        errno(std::fs::hard_link(m.join("f"), &reserved)),
+        erofs,
+        "link"
+    );
+    assert!(
+        m.join("f").exists(),
+        "rename onto the reserved name moved f"
+    );
+
+    // The daemon makes the folder when it keeps a file, and peers apply it.
+    let mut c2 = late_entry(
+        |m| std::fs::remove_file(m.join("f")).unwrap(),
+        |m| std::fs::write(m.join("f"), b"written\n"),
+    );
+    // The folder exists now, so a user remove reaches the name.
+    let m2 = c2.node(1).mnt();
+    let reserved2 = m2.join(".syncfs-conflicts");
+    assert!(reserved2.is_dir(), "folder visible in the mount");
+    assert_eq!(errno(std::fs::remove_dir(&reserved2)), erofs, "rmdir");
+    assert_eq!(
+        errno(std::fs::rename(&reserved2, m2.join("moved"))),
+        erofs,
+        "rename away"
+    );
+    assert!(reserved2.is_dir(), "user remove deleted the folder");
+    for n in [1u16, 2] {
+        let folder = c2.nodes[n as usize - 1].backing().join(".syncfs-conflicts");
+        assert!(folder.is_dir(), "node {n} has no kept-copy folder");
+        let copies: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(!copies.is_empty(), "node {n} folder is empty");
+    }
+    let _ = &mut c;
+}
+
+fn aside_names(backing: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(backing)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".syncfs-conflicts.syncfs-conflict-"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// An existing user file or symlink named .syncfs-conflicts is renamed
+/// aside to the same name on every node, content kept, warning logged.
+#[test]
+fn existing_user_file_named_kept_folder_is_renamed_aside() {
+    require_fuse!();
+    for symlink in [false, true] {
+        let mut c = Cluster::build(
+            &[Kind::Mount, Kind::Mount, Kind::Daemon],
+            &[
+                "--lock-lease-timeout",
+                "1s",
+                "--lock-wait",
+                "5s",
+                "--freshness-timeout",
+                "2s",
+            ],
+        );
+        for n in &c.nodes {
+            let b = n.backing();
+            std::fs::write(b.join("f"), b"initial\n").unwrap();
+            if symlink {
+                std::os::unix::fs::symlink("target-of-user", b.join(".syncfs-conflicts")).unwrap();
+            } else {
+                std::fs::write(b.join(".syncfs-conflicts"), b"user content\n").unwrap();
+            }
+        }
+        c.start_all();
+        c.converge("start");
+        std::thread::sleep(LEASE + Duration::from_millis(100));
+        let gate = c.node(2).dir.join("hold-apply");
+        c.node(2).stop();
+        c.node(2).args.push("--handoff-gap-timeout".into());
+        c.node(2).args.push("2s".into());
+        c.node(2)
+            .env
+            .push(("SYNCFS_TEST_HOLD_APPLY".into(), gate.display().to_string()));
+        c.node(2).start();
+        c.converge("node 2 back");
+        std::thread::sleep(LEASE + Duration::from_millis(100));
+        let (m1, m2) = (c.node(1).mnt(), c.node(2).mnt());
+        std::fs::write(&gate, b"1").unwrap();
+        std::fs::remove_file(m1.join("f")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        c.node(1).stop();
+        eventually("node 2's change after the gap", || {
+            std::fs::write(m2.join("f"), b"written\n")
+        });
+        std::fs::remove_file(&gate).unwrap();
+        c.node(1).start();
+        c.converge("node 1 back");
+        wait_same_tree(&c, 1, 2);
+
+        let mut names = Vec::new();
+        for n in [1u16, 2] {
+            let b = c.nodes[n as usize - 1].backing();
+            let aside = aside_names(&b);
+            assert_eq!(aside.len(), 1, "symlink={symlink} node {n}: {aside:?}");
+            let p = b.join(&aside[0]);
+            if symlink {
+                assert_eq!(
+                    std::fs::read_link(&p).unwrap(),
+                    std::path::Path::new("target-of-user"),
+                    "symlink={symlink} node {n}"
+                );
+            } else {
+                assert_eq!(std::fs::read(&p).unwrap(), b"user content\n", "node {n}");
+            }
+            assert!(b.join(".syncfs-conflicts").is_dir(), "node {n} folder");
+            names.push(aside);
+        }
+        assert_eq!(names[0], names[1], "symlink={symlink}");
+        let warned = (1..=2).any(|n| {
+            c.node(n)
+                .log_text()
+                .contains("is not a directory; moved it to")
+        });
+        assert!(warned, "symlink={symlink}: no warning logged");
+    }
 }

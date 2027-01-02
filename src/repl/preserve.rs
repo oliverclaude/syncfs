@@ -16,13 +16,33 @@ use crate::repl::net::ApplyError;
 const INLINE_MAX: u64 = 64 * 1024;
 
 /// The FileId conflict name of path, without adding the same suffix twice.
-pub(crate) fn kept_conflict_name(path: &[u8], id: FileId) -> Vec<u8> {
-    let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
-    if path.ends_with(&suffix) {
-        path.to_vec()
-    } else {
-        crate::repl::conflict::fileid_conflict_name(path, id)
-    }
+/// Folder at the mount root that holds content kept across a deletion.
+pub(crate) const KEPT_DIR: &[u8] = b".syncfs-conflicts";
+
+/// Where content kept across a deletion lives:
+/// .syncfs-conflicts/<file id hex>. The name comes from the FileId
+/// only, so every node picks the same name even when the path it knows
+/// differs (issue #146, option B).
+pub(crate) fn kept_conflict_name(_path: &[u8], id: FileId) -> Vec<u8> {
+    let mut out = KEPT_DIR.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(&hex_of(id));
+    out
+}
+
+fn hex_of(id: FileId) -> Vec<u8> {
+    id.0.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// The root-level name this branch used before the folder:
+/// syncfs-conflict-<file id hex>.
+pub(crate) fn root_kept_name(id: FileId) -> Vec<u8> {
+    let mut out = b"syncfs-conflict-".to_vec();
+    out.extend_from_slice(&hex_of(id));
+    out
 }
 
 /// Whether a file this node deleted comes back for kept content.
@@ -387,6 +407,7 @@ impl Repl {
         d: Deletion,
     ) -> io::Result<()> {
         let target = kept_conflict_name(deleted_path, id);
+        self.ensure_kept_dir()?;
         let source = {
             let st = self.state();
             let Some(rec) = st.index.rec(&id) else {
@@ -404,7 +425,8 @@ impl Repl {
             // Already at another conflict name of its own: stay there if
             // it was kept across an earlier deletion.
             let suffix = crate::repl::conflict::fileid_conflict_name(b"", id);
-            let already = source.ends_with(&suffix) && self.state().index.kept_after(&id).is_some();
+            let already = (source.ends_with(&suffix) || source == root_kept_name(id))
+                && self.state().index.kept_after(&id).is_some();
             if !already {
                 {
                     let st = self.state();
@@ -558,8 +580,63 @@ impl Repl {
             let st = self.state();
             if let Some(rec) = st.index.rec(id) {
                 if rec.paths.iter().any(|p| self.backing.exists(p)) {
-                    // Already here: leave it as it is.
-                    return Ok(false);
+                    // Already at the kept name: leave it.
+                    // Still at a live path: the peer has not applied the
+                    // deletion, but another node kept the file across it.
+                    // Move it to the kept name so a later replacement of
+                    // the live path cannot drop the kept content (#152).
+                    let kept = kept_conflict_name(path, *id);
+                    // Only a copy kept across a deletion is announced
+                    // under the folder name. A rename or create conflict
+                    // copy is announced under its own conflict name and
+                    // stays where it is.
+                    if path.as_slice() != kept.as_slice() {
+                        return Ok(false);
+                    }
+                    let here: Vec<Vec<u8>> = rec
+                        .paths
+                        .iter()
+                        .filter(|p| self.backing.exists(p))
+                        .cloned()
+                        .collect();
+                    if here.iter().any(|p| p == &kept) {
+                        return Ok(false);
+                    }
+                    drop(st);
+                    let source = here[0].clone();
+                    if let Err(e) = self.ensure_kept_dir() {
+                        return Err(ApplyError::Retry(e));
+                    }
+                    if self.backing.exists(&kept)
+                        || self.state().index.get(&kept).is_some_and(|k| k != *id)
+                    {
+                        return Ok(false);
+                    }
+                    match self.backing.stat(&source) {
+                        Ok(moved) => {
+                            self.backing
+                                .rename(&source, &kept, libc::RENAME_NOREPLACE)
+                                .map_err(ApplyError::Retry)?;
+                            self.note_moved(&source, Some(&moved));
+                            self.invalidate_entry(&source);
+                            self.invalidate_entry(&kept);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                        Err(e) => return Err(ApplyError::Retry(e)),
+                    }
+                    let d = self.state().index.deletion(id).unwrap_or(Deletion {
+                        version: *version,
+                        lineage: lineage.clone(),
+                        seen: None,
+                    });
+                    let mut st = self.state();
+                    st.index.insert(&kept, *id);
+                    if st.index.get(&source) == Some(*id) {
+                        st.index.remove_path(&source);
+                    }
+                    st.index.mark_kept_after(*id, d);
+                    self.cv.notify_all();
+                    return Ok(true);
                 }
             }
             st.index.deletion(id)
@@ -576,7 +653,7 @@ impl Repl {
                     .map(|s| crate::repl::backing::kind_of(&s));
                 match existing {
                     Some(NodeKind::Dir) => {
-                        let leftover = kept_conflict_name(path, *id);
+                        let leftover = crate::repl::conflict::fileid_conflict_name(path, *id);
                         drop(_g);
                         self.clean_empty_conflict_dir(&leftover, *id, path);
                         return Ok(false);
@@ -642,6 +719,11 @@ impl Repl {
                 kept_conflict_name(path, *id)
             }
         };
+        if target.starts_with(b".syncfs-conflicts/") {
+            if let Err(e) = self.ensure_kept_dir() {
+                return Err(ApplyError::Retry(e));
+            }
+        }
         self.restore_kept(&Restore {
             id: *id,
             target: &target,
@@ -991,6 +1073,9 @@ impl Repl {
             return Some(Ok(false));
         }
         let target = kept_conflict_name(path, id);
+        if let Err(e) = self.ensure_kept_dir() {
+            return Some(Err(ApplyError::Retry(e)));
+        }
         let r = self.restore_kept(&Restore {
             id,
             target: &target,
@@ -1034,4 +1119,112 @@ struct Restore<'a> {
     xattrs: &'a [(Vec<u8>, Vec<u8>)],
     content: &'a PreservedContent,
     sources: [NodeId; 3],
+}
+
+impl Repl {
+    /// Makes sure the kept-copy folder .syncfs-conflicts exists at the
+    /// root, the same way on every node (issue #146).
+    ///
+    /// - Missing: made here with the id derived from its path, so nodes
+    ///   that make it at the same time agree it is one directory. The
+    ///   Create is journaled, so it replicates.
+    /// - A directory: used as it is.
+    /// - A file or symlink (made before the name was reserved): renamed
+    ///   aside to .syncfs-conflicts.syncfs-conflict-<its file id hex>,
+    ///   journaled, with a warning; then the folder is made.
+    pub(crate) fn ensure_kept_dir(&self) -> io::Result<()> {
+        let dir = KEPT_DIR;
+        match self.backing.stat(dir) {
+            Ok(st) if crate::repl::backing::kind_of(&st) == NodeKind::Dir => {
+                let mut st = self.state();
+                if st.index.get(dir).is_none() {
+                    st.index.id_at(dir);
+                }
+                return Ok(());
+            }
+            Ok(_) => self.move_aside_kept_dir_occupant()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let id = FileId::adopted(dir);
+        let attrs = Attrs {
+            mode: 0o755,
+            ..Attrs::default()
+        };
+        {
+            let mut st = self.state();
+            st.index.insert(dir, id);
+            self.append(
+                &mut st,
+                Entry::Create {
+                    id,
+                    path: dir.to_vec(),
+                    kind: NodeKind::Dir,
+                    attrs,
+                    rdev: 0,
+                    target: Vec::new(),
+                },
+            );
+        }
+        match self.backing.create(dir, NodeKind::Dir, &attrs, 0, &[]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !self
+                    .backing
+                    .stat(dir)
+                    .is_ok_and(|st| crate::repl::backing::kind_of(&st) == NodeKind::Dir)
+                {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.invalidate_entry(dir);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn move_aside_kept_dir_occupant(&self) -> io::Result<()> {
+        let dir = KEPT_DIR;
+        let id = self.state().index.id_at(dir);
+        let mut aside = dir.to_vec();
+        aside.extend_from_slice(b".syncfs-conflict-");
+        aside.extend_from_slice(&hex_of(id));
+        if self.backing.exists(&aside) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is taken; cannot move {} aside",
+                    String::from_utf8_lossy(&aside),
+                    String::from_utf8_lossy(dir)
+                ),
+            ));
+        }
+        {
+            let mut st = self.state();
+            self.append(
+                &mut st,
+                Entry::Rename {
+                    id: Some(id),
+                    from: dir.to_vec(),
+                    to: aside.clone(),
+                    flags: 0,
+                    replaced: None,
+                },
+            );
+            st.index.insert(&aside, id);
+            if st.index.get(dir) == Some(id) {
+                st.index.remove_path(dir);
+            }
+        }
+        self.backing.rename(dir, &aside, libc::RENAME_NOREPLACE)?;
+        self.invalidate_entry(dir);
+        self.invalidate_entry(&aside);
+        log::warn!(
+            "replication: {} at the mount root is not a directory; moved it to {} so kept copies can go in the folder",
+            String::from_utf8_lossy(dir),
+            String::from_utf8_lossy(&aside)
+        );
+        Ok(())
+    }
 }
