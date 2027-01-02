@@ -448,12 +448,10 @@ impl Repl {
                 .filter_map(|(id, rec)| {
                     st.index.kept_after(id)?;
                     let suffix = fileid_conflict_name(b"", *id);
-                    let want = crate::repl::apply::preserve::kept_conflict_name(b"", *id);
+                    let root = crate::repl::apply::preserve::root_kept_name(*id);
                     rec.paths.iter().find_map(|p| {
-                        (p.as_slice() != want.as_slice()
-                            && p.len() > suffix.len()
-                            && p.ends_with(&suffix))
-                        .then(|| (*id, p.clone()))
+                        let old_style = p.len() > suffix.len() && p.ends_with(&suffix);
+                        (old_style || *p == root).then(|| (*id, p.clone()))
                     })
                 })
                 .collect()
@@ -468,6 +466,13 @@ impl Repl {
                 if st.locked_here.contains_key(&id) || st.sessions.contains_key(&id) {
                     continue;
                 }
+            }
+            if let Err(e) = self.ensure_kept_dir() {
+                log::debug!("replication: cannot make the kept-copy folder: {e}");
+                return;
+            }
+            {
+                let st = self.state();
                 if st.index.get(&to).is_some_and(|k| k != id) {
                     continue;
                 }
