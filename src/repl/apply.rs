@@ -3500,6 +3500,19 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n != ".syncfs")
             .collect();
+        // The kept-copy folder is listed by its entries
+        // (.syncfs-conflicts/<file id hex>), not as itself.
+        if let Some(i) = names.iter().position(|n| n == ".syncfs-conflicts") {
+            names.remove(i);
+            if let Ok(rd) = std::fs::read_dir(b.join(".syncfs-conflicts")) {
+                for e in rd.flatten() {
+                    names.push(format!(
+                        ".syncfs-conflicts/{}",
+                        e.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
         names.sort();
         names
     }

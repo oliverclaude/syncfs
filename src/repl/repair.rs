@@ -731,7 +731,10 @@ mod tests {
             assert_eq!(
                 std::fs::read_dir(a.backing.path())
                     .unwrap()
-                    .filter(|e| { e.as_ref().unwrap().file_name() != ".syncfs" })
+                    .filter(|e| {
+                        let n = e.as_ref().unwrap().file_name();
+                        n != ".syncfs" && n != ".syncfs-conflicts"
+                    })
                     .count(),
                 0
             );

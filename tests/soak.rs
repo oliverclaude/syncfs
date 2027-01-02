@@ -1728,7 +1728,9 @@ fn soak(kinds: &[Kind]) {
             }
             for (p, d) in fin {
                 c.intact(p, d, &mut bad);
-                if p.contains(".syncfs-conflict-") {
+                if p == ".syncfs-conflicts" {
+                    // The kept-copy folder itself is not a conflict copy.
+                } else if p.contains(".syncfs-conflict-") || p.starts_with(".syncfs-conflicts/") {
                     copies += 1;
                     c.conflict_copy(p, d, &mut bad);
                 }

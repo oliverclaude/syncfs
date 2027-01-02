@@ -4023,6 +4023,7 @@ fn kept(c: &Cluster, n: u16, name: &str) -> Vec<String> {
             *k == name
                 || k.starts_with(&format!("{name}.syncfs-conflict-"))
                 || (k.starts_with("syncfs-conflict-") && !k.contains('/'))
+                || k.starts_with(".syncfs-conflicts/")
         })
         .map(|(_, v)| v.clone())
         .collect();
