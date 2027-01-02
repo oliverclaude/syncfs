@@ -534,6 +534,16 @@ impl Index {
         self.rec(id)?.kept_after.as_deref().cloned()
     }
 
+    /// Clears the kept marker: the file is live again (issue #155).
+    pub fn clear_kept_after(&mut self, id: FileId) {
+        if let Some(r) = self.files.get_mut(&id) {
+            if r.kept_after.is_some() {
+                r.kept_after = None;
+                self.changed.insert(id);
+            }
+        }
+    }
+
     pub fn mark_kept_after(&mut self, id: FileId, d: Deletion) {
         if let Some(r) = self.files.get_mut(&id) {
             if !r.paths.is_empty() && r.kept_after.as_deref() != Some(&d) {

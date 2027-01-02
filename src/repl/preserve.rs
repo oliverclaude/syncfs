@@ -761,7 +761,7 @@ impl Repl {
     }
 
     /// Connected peers that can hold file contents.
-    fn content_peers_connected(&self) -> Vec<NodeId> {
+    pub(crate) fn content_peers_connected(&self) -> Vec<NodeId> {
         let snap = self.net.snapshot();
         let mut out = Vec::new();
         for p in &snap.peers {

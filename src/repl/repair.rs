@@ -905,6 +905,7 @@ mod tests {
             st.index.take_version(id, v(18, 3), &[]);
         }
         kept155(&b, id, b"same content");
+        std::fs::create_dir(b.backing.path().join("b")).unwrap();
         let mut logged = std::collections::HashSet::new();
         b.repl.place_winners(&mut logged);
         let names = names155(b.backing.path());

@@ -1572,7 +1572,12 @@ impl Repl {
 
     /// Whether the local bytes at `path` already match `source`'s whole
     /// file for `id` (every block hash, and no extra trailing blocks).
-    fn whole_file_matches(&self, source: NodeId, id: FileId, path: &[u8]) -> io::Result<bool> {
+    pub(crate) fn whole_file_matches(
+        &self,
+        source: NodeId,
+        id: FileId,
+        path: &[u8],
+    ) -> io::Result<bool> {
         let remote = self.remote_hashes(source, id)?;
         if remote.removed {
             return Ok(false);
