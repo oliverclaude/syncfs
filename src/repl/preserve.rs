@@ -580,8 +580,63 @@ impl Repl {
             let st = self.state();
             if let Some(rec) = st.index.rec(id) {
                 if rec.paths.iter().any(|p| self.backing.exists(p)) {
-                    // Already here: leave it as it is.
-                    return Ok(false);
+                    // Already at the kept name: leave it.
+                    // Still at a live path: the peer has not applied the
+                    // deletion, but another node kept the file across it.
+                    // Move it to the kept name so a later replacement of
+                    // the live path cannot drop the kept content (#152).
+                    let kept = kept_conflict_name(path, *id);
+                    // Only a copy kept across a deletion is announced
+                    // under the folder name. A rename or create conflict
+                    // copy is announced under its own conflict name and
+                    // stays where it is.
+                    if path.as_slice() != kept.as_slice() {
+                        return Ok(false);
+                    }
+                    let here: Vec<Vec<u8>> = rec
+                        .paths
+                        .iter()
+                        .filter(|p| self.backing.exists(p))
+                        .cloned()
+                        .collect();
+                    if here.iter().any(|p| p == &kept) {
+                        return Ok(false);
+                    }
+                    drop(st);
+                    let source = here[0].clone();
+                    if let Err(e) = self.ensure_kept_dir() {
+                        return Err(ApplyError::Retry(e));
+                    }
+                    if self.backing.exists(&kept)
+                        || self.state().index.get(&kept).is_some_and(|k| k != *id)
+                    {
+                        return Ok(false);
+                    }
+                    match self.backing.stat(&source) {
+                        Ok(moved) => {
+                            self.backing
+                                .rename(&source, &kept, libc::RENAME_NOREPLACE)
+                                .map_err(ApplyError::Retry)?;
+                            self.note_moved(&source, Some(&moved));
+                            self.invalidate_entry(&source);
+                            self.invalidate_entry(&kept);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                        Err(e) => return Err(ApplyError::Retry(e)),
+                    }
+                    let d = self.state().index.deletion(id).unwrap_or(Deletion {
+                        version: *version,
+                        lineage: lineage.clone(),
+                        seen: None,
+                    });
+                    let mut st = self.state();
+                    st.index.insert(&kept, *id);
+                    if st.index.get(&source) == Some(*id) {
+                        st.index.remove_path(&source);
+                    }
+                    st.index.mark_kept_after(*id, d);
+                    self.cv.notify_all();
+                    return Ok(true);
                 }
             }
             st.index.deletion(id)
