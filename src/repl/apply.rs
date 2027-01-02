@@ -4717,4 +4717,82 @@ mod tests {
             .collect();
         assert_eq!(kc, oc, "issue #146: kept file has different conflict names");
     }
+
+    /// Issue #152. A peer that still has the file when the Preserve
+    /// arrives leaves it at its live path. If that path is later replaced,
+    /// the kept content must still be in .syncfs-conflicts.
+    #[test]
+    fn p152_peer_that_still_has_the_file_keeps_the_preserved_copy() {
+        use crate::net::wire::PreservedContent;
+        let remove = Entry::Remove {
+            id: Some(X43),
+            path: b"b/f1".to_vec(),
+            dir: false,
+            version: Some(ver(3)),
+            lineage: vec![ver(1)],
+            last_link: true,
+        };
+        let keeper = start43(9);
+        put(&keeper, b"b/f1", X43, Some(ver(2)), b"kept");
+        keeper.repl.state().index.set_stamp(X43, 1, 9);
+        ok43(keeper.repl.apply_with_deps(3, 3, &[], &remove));
+        let preserved = preserved43(&keeper);
+        eprintln!(
+            "keeper {:?} preserves {}",
+            p146_walk(keeper.backing.path()),
+            preserved.len()
+        );
+
+        let peer = start43(9);
+        put(&peer, b"b/f1", X43, Some(ver(2)), b"kept");
+        peer.repl.state().index.set_stamp(X43, 1, 9);
+        let preserve = if let Some(e) = preserved.first() {
+            e.clone()
+        } else {
+            Entry::Preserve(Box::new(crate::net::wire::PreservedFile {
+                id: X43,
+                path: kept_name(X43),
+                version: Some(ver(2)),
+                lineage: vec![ver(1)],
+                changed: Some((1, 9)),
+                kind: NodeKind::File,
+                attrs: Attrs {
+                    mode: 0o644,
+                    ..Attrs::default()
+                },
+                rdev: 0,
+                xattrs: Vec::new(),
+                content: PreservedContent::Inline(b"kept".to_vec()),
+            }))
+        };
+        ok43(peer.repl.apply(1, 1, &preserve));
+        eprintln!("peer after preserve {:?}", p146_walk(peer.backing.path()));
+        // Later b/f1 is replaced by a rename of b/f0.
+        put(&peer, b"b/f0", Y43, Some(ver(4)), b"other");
+        let rename = Entry::Rename {
+            id: Some(Y43),
+            from: b"b/f0".to_vec(),
+            to: b"b/f1".to_vec(),
+            flags: 0,
+            replaced: Some(crate::net::wire::Replaced::File(X43)),
+        };
+        ok43(peer.repl.apply_with_deps(1, 5, &[], &rename));
+        let names = p146_walk(peer.backing.path());
+        eprintln!("peer after rename {:?}", names);
+        put(&keeper, b"b/f0", Y43, Some(ver(4)), b"other");
+        let rename_k = Entry::Rename {
+            id: Some(Y43),
+            from: b"b/f0".to_vec(),
+            to: b"b/f1".to_vec(),
+            flags: 0,
+            replaced: Some(crate::net::wire::Replaced::File(X43)),
+        };
+        ok43(keeper.repl.apply_with_deps(1, 5, &[], &rename_k));
+        eprintln!("keeper after rename {:?}", p146_walk(keeper.backing.path()));
+        let want = String::from_utf8(kept_name(X43)).unwrap();
+        assert!(
+            names.iter().any(|n| n == &want),
+            "issue #152: peer lost the kept copy: {names:?}"
+        );
+    }
 }
