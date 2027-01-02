@@ -4825,14 +4825,17 @@ mod tests {
             target: Vec::new(),
         };
         let r = h.repl.apply(3, 3, &create);
-        eprintln!("p153 apply {} names {:?}", show(&r), p146_walk(h.backing.path()));
+        eprintln!(
+            "p153 apply {} names {:?}",
+            show(&r),
+            p146_walk(h.backing.path())
+        );
         assert!(
             r.is_ok(),
             "issue #153: create at a taken path kept failing: {}",
             show(&r)
         );
     }
-
 
     /// Issue #149 (partition,kill 0x2 r1 shape). A file kept across a
     /// deletion sits at its conflict name, and the same FileId is also at
@@ -4846,7 +4849,9 @@ mod tests {
         put(&h, &side, X43, Some(ver(11)), b"same");
         // Same inode under the live name, as a hard link.
         std::fs::hard_link(
-            h.backing.path().join(String::from_utf8_lossy(&side).as_ref()),
+            h.backing
+                .path()
+                .join(String::from_utf8_lossy(&side).as_ref()),
             h.backing.path().join("b/f1"),
         )
         .unwrap();
@@ -4888,7 +4893,6 @@ mod tests {
         );
     }
 
-
     /// Issue #149 (partition,kill 0x7 r1 shape). The keeper has the file
     /// at its kept conflict name and at a live name. Unlinking the live
     /// name here leaves the kept copy. A peer that only knows the live
@@ -4922,7 +4926,10 @@ mod tests {
         // The keeper learns that the file was deleted at version 4,
         // whose history includes the kept content (version 3).
         keeper.repl.remove_local(X43, ver(3), &[ver(3)]).unwrap();
-        eprintln!("p149b keeper after learning {:?}", p146_walk(keeper.backing.path()));
+        eprintln!(
+            "p149b keeper after learning {:?}",
+            p146_walk(keeper.backing.path())
+        );
 
         let peer = start43(9);
         put(&peer, b"f2", X43, Some(ver(3)), b"kept");
@@ -4947,7 +4954,6 @@ mod tests {
         );
     }
 
-
     /// Issue #149 case 1: a kept copy whose content differs from the same
     /// file live under another name is not dropped.
     #[test]
@@ -4968,7 +4974,9 @@ mod tests {
         place(&h);
         let names = p146_walk(h.backing.path());
         assert!(
-            names.iter().any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/"))
+            names
+                .iter()
+                .any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/"))
                 && names.contains(&"b/f2".to_string()),
             "issue #149: kept copy with different content dropped: {names:?}"
         );
@@ -4994,7 +5002,9 @@ mod tests {
         place(&keeper);
         let names = p146_walk(keeper.backing.path());
         assert!(
-            names.iter().any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/")),
+            names
+                .iter()
+                .any(|n| n.contains("syncfs-conflict") || n.starts_with(".syncfs-conflicts/")),
             "issue #149: kept copy the deleter had not seen was dropped: {names:?}"
         );
         let announced = journals43(&keeper)

@@ -1759,9 +1759,7 @@ fn soak(kinds: &[Kind]) {
                     // The kept-copy folder itself is not a conflict copy.
                 } else if p.contains(".syncfs-conflict-") || p.starts_with(".syncfs-conflicts/") {
                     copies += 1;
-                    let holds_files = fin
-                        .keys()
-                        .any(|q| q.starts_with(&format!("{p}/")));
+                    let holds_files = fin.keys().any(|q| q.starts_with(&format!("{p}/")));
                     c.conflict_copy(p, d, holds_files, &mut bad);
                 }
             }

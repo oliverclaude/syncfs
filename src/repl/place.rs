@@ -306,7 +306,6 @@ impl Repl {
         Outcome::Moved(2)
     }
 
-
     /// Whether `p` is a name a kept copy can have: in .syncfs-conflicts,
     /// a FileId conflict name, or the old root-level kept name.
     fn is_kept_name(p: &[u8], id: FileId) -> bool {
@@ -347,7 +346,10 @@ impl Repl {
         };
         for (id, paths) in candidates {
             let kept: Vec<&Vec<u8>> = paths.iter().filter(|p| Self::is_kept_name(p, id)).collect();
-            let live: Vec<&Vec<u8>> = paths.iter().filter(|p| !Self::is_kept_name(p, id)).collect();
+            let live: Vec<&Vec<u8>> = paths
+                .iter()
+                .filter(|p| !Self::is_kept_name(p, id))
+                .collect();
             if kept.is_empty() || live.is_empty() {
                 continue;
             }
@@ -405,7 +407,7 @@ impl Repl {
         if !self.preserve_enabled() || self.rebuilding.load(Ordering::SeqCst) {
             return;
         }
-        let candidates: Vec<(FileId, Vec<u8>, Option<Version>, Option<crate::repl::files::Deletion>)> = {
+        let candidates: Vec<(FileId, Vec<u8>, Option<Version>)> = {
             let st = self.state();
             st.index
                 .files()
@@ -414,7 +416,7 @@ impl Repl {
                         && Self::is_kept_name(&r.paths[0], **id)
                         && st.index.kept_after(id).is_some()
                 })
-                .map(|(id, r)| (*id, r.paths[0].clone(), r.version, st.index.kept_after(id)))
+                .map(|(id, r)| (*id, r.paths[0].clone(), r.version))
                 .collect()
         };
         if candidates.is_empty() {
@@ -424,7 +426,7 @@ impl Repl {
         if peers.is_empty() {
             return;
         }
-        for (id, path, version, _kept) in candidates {
+        for (id, path, version) in candidates {
             let mut deletions = Vec::new();
             let mut all_removed = true;
             for &p in &peers {
@@ -455,7 +457,10 @@ impl Repl {
             };
             {
                 let st = self.state();
-                if st.index.rec(&id).is_none_or(|r| r.paths != vec![path.clone()])
+                if st
+                    .index
+                    .rec(&id)
+                    .is_none_or(|r| r.paths != vec![path.clone()])
                     || st.locked_here.contains_key(&id)
                     || st.sessions.contains_key(&id)
                 {
