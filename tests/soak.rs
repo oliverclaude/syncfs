@@ -2392,3 +2392,38 @@ fn checker_rejects_a_conflict_copy_when_no_node_had_a_later_fault() {
         assert!(bad[0].contains("unexpected conflict copy"), "{bad:?}");
     }
 }
+
+/// Issue #150. A directory conflict copy that still holds children is a
+/// kept directory, not a file with an unknown write. The checker reports
+/// "holds no known write: dir mode 755" for it.
+#[test]
+fn p150_checker_accepts_a_directory_conflict_copy_with_children() {
+    let bad = check_conflict(
+        "c.syncfs-conflict-41b1c582d4d60fb56f7a921537a8491f",
+        "dir mode 755",
+        &[],
+        &[],
+    );
+    assert!(
+        bad.is_empty(),
+        "issue #150: directory conflict copy rejected: {bad:?}"
+    );
+}
+
+/// Issue #154. A kept copy in .syncfs-conflicts can be created by a
+/// rename that replaced a file whose newer content the renamer had not
+/// seen, with no fault. The checker calls that unexpected.
+#[test]
+fn p154_checker_flags_a_kept_copy_made_without_a_fault() {
+    let ops = [write_for_conflict(0x0300_0000_0000_003e, 3, 1_000_000_000)];
+    let bad = check_conflict(
+        ".syncfs-conflicts/d429d0a2a4d28e45cf885c86e650e72e",
+        "write 030000000000003e",
+        &ops,
+        &[],
+    );
+    assert!(
+        bad.is_empty(),
+        "issue #154: kept copy without a fault rejected: {bad:?}"
+    );
+}
